@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://flutter.dev"><img alt="Flutter" src="https://img.shields.io/badge/Flutter-3.44-02569B?logo=flutter&logoColor=white"></a>
   <a href="https://dart.dev"><img alt="Dart" src="https://img.shields.io/badge/Dart-3-0175C2?logo=dart&logoColor=white"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20macOS%20%7C%20Windows-3DDC84">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20macOS%20%7C%20Linux%20%7C%20Windows-3DDC84">
   <img alt="Planka" src="https://img.shields.io/badge/Planka-2.x-4675A4">
 </p>
 
@@ -59,6 +59,33 @@ flutter run --flavor github   # Android only; other platforms take plain `flutte
 Android builds in two flavors: `github` (the sideloaded APK, with the in-app
 updater) and `store` (Google Play and F-Droid, which forbid self-updating
 apps). See [docs/store/publishing.md](docs/store/publishing.md).
+
+### Linux
+
+Build and run the desktop app with `flutter run -d linux`. The release
+tarball `planka-linux-x64.tar.gz` unpacks to a directory holding the
+`planka_app` binary; run it from there.
+
+Building needs the GTK 3 and libsecret development packages, plus the
+toolchain Flutter's Linux build uses:
+
+```bash
+sudo apt-get install clang cmake ninja-build pkg-config \
+  libgtk-3-dev libsecret-1-dev liblzma-dev
+```
+
+Running needs `libgtk-3-0`, `libsecret-1-0`, and `xdg-utils` (which opens
+downloaded attachments). The plugins use these Linux implementations:
+
+| Plugin | Linux implementation | System packages |
+| --- | --- | --- |
+| `file_selector` | `file_selector_linux` (GTK file chooser) | `libgtk-3-0` |
+| `flutter_secure_storage` | `flutter_secure_storage_linux` (libsecret) | `libsecret-1-0` |
+| `url_launcher` | `url_launcher_linux` (GTK) | `libgtk-3-0` |
+| `open_filex` | none; runs `xdg-open` through `Process` | `xdg-utils` |
+
+On desktop the app keeps its account store in owner-only files rather than
+the keyring, so `flutter_secure_storage` is linked but not called there.
 
 Sign in with your server URL (e.g. `https://planka.example.com`), email or username, and password.
 
