@@ -12,7 +12,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  FLUTTER_VERSION: 3.44.4
   PLANKA_VERSION: 2.2.1
 
 jobs:
@@ -29,7 +28,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: subosito/flutter-action@v2.23.0
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-version-file: .fvmrc
           channel: stable
           cache: true
       - run: flutter pub get
@@ -114,7 +113,7 @@ jobs:
           node-version: 24
       - uses: subosito/flutter-action@v2.23.0
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-version-file: .fvmrc
           channel: stable
           cache: true
       - run: flutter pub get
