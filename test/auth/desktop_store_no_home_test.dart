@@ -68,31 +68,34 @@ void main() {
       });
     }
 
-    test('sign-in adds no account and keeps no session', () async {
-      final container = ProviderContainer(
-        overrides: [
-          accountStoreProvider.overrideWithValue(
-            AccountStore(desktopKeyValueStoreFor(const {})),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
+    test('sign-in adds no account and keeps no session', () {
+      return _withPrivateSystemTemp((tempRoot) async {
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(desktopKeyValueStoreFor(const {})),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await container.read(accountsProvider.future);
-      final account = Account(
-        serverUrl: 'https://no-home.example',
-        token: 'no-home-token',
-        userId: 'u1',
-        displayName: 'No Home',
-      );
+        await container.read(accountsProvider.future);
+        final account = Account(
+          serverUrl: 'https://no-home.example',
+          token: 'no-home-token',
+          userId: 'u1',
+          displayName: 'No Home',
+        );
 
-      await expectLater(
-        container.read(accountsProvider.notifier).upsert(account),
-        throwsA(isA<AccountStorageUnavailableException>()),
-      );
+        await expectLater(
+          container.read(accountsProvider.notifier).upsert(account),
+          throwsA(isA<AccountStorageUnavailableException>()),
+        );
 
-      expect(container.read(accountsProvider).value, isEmpty);
-      expect(container.read(currentAccountProvider), isNull);
+        expect(tempRoot.listSync(), isEmpty);
+        expect(container.read(accountsProvider).value, isEmpty);
+        expect(container.read(currentAccountProvider), isNull);
+      });
     });
 
     test('a home directory keeps accounts in the owner-only store', () async {
