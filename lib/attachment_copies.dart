@@ -1,55 +1,158 @@
 import 'dart:io';
+import 'dart:math';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+final attachmentCopiesProvider = Provider<AttachmentCopies>(
+  (ref) => AttachmentCopies(),
+);
+
 /// Owner-only copies of card attachments, handed to the platform's default app.
 ///
-/// Copies live in a `700` directory under the application support directory,
-/// not the temp dir: on Linux the temp dir is the shared `/tmp`, where other
-/// local users can read or pre-create the path. Each copy is `600`. Copies are
-/// not deleted after opening, because the default app may still be reading
-/// them; [purgeStale] removes them at the next launch.
+/// Each app run gets its own `700` directory under the application support
+/// directory, not the temp dir: on Linux the temp dir is the shared `/tmp`,
+/// where other local users can read or pre-create the path. Each copy is `600`
+/// on Linux and macOS; other platforms keep their sandbox permissions.
+///
+/// A run holds an exclusive lock on the `.lock` file in its directory for as
+/// long as it is alive. [purgeStale] removes only the directories whose lock is
+/// free, so a second instance never deletes copies a running instance may
+/// still be reading. Copies are not deleted after opening, because the default
+/// app may still be reading them.
 class AttachmentCopies {
-  AttachmentCopies({Future<Directory> Function()? supportDirectory})
-    : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory;
+  AttachmentCopies({
+    Future<Directory> Function()? supportDirectory,
+    bool Function()? usesPosixModes,
+    Future<ProcessResult> Function(String, List<String>)? runProcess,
+  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+       _usesPosixModes =
+           usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
+       _runProcess = runProcess ?? Process.run;
+
+  static const _lockName = '.lock';
+
+  /// Locks of runs alive in this process. Advisory file locks belong to the
+  /// process, so a purge in the same process must check this set itself.
+  static final Map<String, RandomAccessFile> _liveRuns = {};
 
   final Future<Directory> Function() _supportDirectory;
+  final bool Function() _usesPosixModes;
+  final Future<ProcessResult> Function(String, List<String>) _runProcess;
+
+  Future<Directory>? _run;
+  bool _purgeFailed = false;
 
   Future<Directory> _root() async {
     final support = await _supportDirectory();
     return Directory(p.join(support.path, 'opened_attachments'));
   }
 
-  /// Deletes every copy left by earlier runs. Call once at launch, before any
-  /// attachment is opened, so this run never deletes a copy it made.
+  /// Removes the copies of every earlier run that has exited. Runs that are
+  /// still alive are left alone. Call once at launch, before any attachment is
+  /// opened. If a stale run cannot be removed, [prepare] refuses to create new
+  /// copies for the rest of this run, so the failure is shown when the owner
+  /// opens an attachment.
   Future<void> purgeStale() async {
-    final root = await _root();
-    if (await root.exists()) await root.delete(recursive: true);
+    try {
+      final root = await _root();
+      if (!await root.exists()) return;
+      await for (final entry in root.list()) {
+        if (entry is! Directory || _liveRuns.containsKey(entry.path)) continue;
+        final lockFile = File(p.join(entry.path, _lockName));
+        // No lock file means the run is still being created; leave it.
+        if (!await lockFile.exists()) continue;
+        final lock = await lockFile.open(mode: FileMode.write);
+        try {
+          await lock.lock(FileLock.exclusive);
+        } on FileSystemException {
+          // Held by a running instance. Any failure to take the lock is treated
+          // the same way, so a live run's copies are never deleted.
+          await lock.close();
+          continue;
+        }
+        await lock.close();
+        if (await entry.exists()) await entry.delete(recursive: true);
+      }
+    } catch (_) {
+      _purgeFailed = true;
+      rethrow;
+    }
   }
 
-  /// Returns a path for a new copy of attachment [id] named [name], with its
-  /// directory at `700` and the file at `600`. Throws if the modes cannot be
-  /// set, so nothing is downloaded into a readable file.
+  /// Ends this run's hold on its copies, so a later purge may remove them. The
+  /// process does the same on exit.
+  Future<void> close() async {
+    final run = _run;
+    _run = null;
+    if (run == null) return;
+    final path = (await run).path;
+    final lock = _liveRuns.remove(path);
+    await lock?.close();
+  }
+
+  /// Returns a path for a new copy of attachment [id] named [name], inside this
+  /// run's directory, with the file at `600` on Linux and macOS. Throws if the
+  /// modes cannot be set, so nothing is downloaded into a readable file.
   Future<String> prepare(String id, String name) async {
-    final root = await _root();
-    await root.create(recursive: true);
-    await _chmod(root.path, '700');
+    if (_purgeFailed) {
+      throw FileSystemException(
+        'Earlier attachment copies could not be removed; '
+        'opening attachments is unavailable until the next launch',
+      );
+    }
+    final run = await _runDir();
     // Attachment names are user-supplied; strip path separators so they can't
     // escape the copy directory.
     final safeName = name.replaceAll(RegExp(r'[/\\]'), '_');
-    final path = p.join(root.path, 'planka-$id-$safeName');
+    final path = p.join(run.path, 'planka-$id-$safeName');
     await File(path).create();
     await _chmod(path, '600');
     return path;
   }
 
+  Future<Directory> _runDir() {
+    return _run ??= _createRun().catchError((Object e) {
+      _run = null;
+      throw e;
+    });
+  }
+
+  Future<Directory> _createRun() async {
+    final root = await _root();
+    await root.create(recursive: true);
+    await _chmod(root.path, '700');
+    final random = Random.secure();
+    final token = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final run = Directory(p.join(root.path, 'run-$token'));
+    await run.create();
+    await _chmod(run.path, '700');
+    final lockFile = File(p.join(run.path, _lockName));
+    await lockFile.create();
+    await _chmod(lockFile.path, '600');
+    final lock = await lockFile.open(mode: FileMode.write);
+    try {
+      await lock.lock(FileLock.exclusive);
+    } catch (_) {
+      await lock.close();
+      rethrow;
+    }
+    _liveRuns[run.path] = lock;
+    return run;
+  }
+
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in
-  // FileKeyValueStore, a failure here must stop the download. No-op on Windows,
-  // which uses ACLs instead.
+  // FileKeyValueStore, a failure here must stop the download. Only Linux and
+  // macOS have POSIX modes that apply here; Windows uses ACLs, and iOS and
+  // Android keep copies in the app sandbox, where launching chmod is not
+  // allowed.
   Future<void> _chmod(String path, String mode) async {
-    if (Platform.isWindows) return;
-    final result = await Process.run('chmod', [mode, path]);
+    if (!_usesPosixModes()) return;
+    final result = await _runProcess('chmod', [mode, path]);
     if (result.exitCode != 0) {
       throw FileSystemException('chmod $mode failed', path);
     }

@@ -11,9 +11,10 @@ import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final container = ProviderContainer();
   // Before anything can open an attachment, drop copies from earlier runs.
   try {
-    await AttachmentCopies().purgeStale();
+    await container.read(attachmentCopiesProvider).purgeStale();
   } catch (e) {
     developer.log(
       'purging attachment copies failed',
@@ -21,14 +22,12 @@ Future<void> main() async {
       error: e,
     );
   }
-  final container = ProviderContainer();
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.
   await container.read(currentAccountProvider.notifier).restore();
-  runApp(UncontrolledProviderScope(
-    container: container,
-    child: const PlankaApp(),
-  ));
+  runApp(
+    UncontrolledProviderScope(container: container, child: const PlankaApp()),
+  );
 }
 
 class PlankaApp extends ConsumerWidget {

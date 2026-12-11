@@ -191,7 +191,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     PlankaApi api,
     PlankaAttachment a,
   ) async {
-    final path = await AttachmentCopies().prepare(a.id, a.name);
+    final path = await ref.read(attachmentCopiesProvider).prepare(a.id, a.name);
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,

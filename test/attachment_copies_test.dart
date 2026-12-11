@@ -57,20 +57,34 @@ void main() {
   );
 
   test('a name with path separators stays inside the copy directory', () async {
-    final path = await copies().prepare('a1', '../../escape/../x.pdf');
+    final copy = copies();
+    final path = await copy.prepare('a1', '../../escape/../x.pdf');
 
-    expect(p.dirname(path), p.dirname(await copies().prepare('a2', 'y')));
+    expect(p.dirname(path), p.dirname(await copy.prepare('a2', 'y')));
     expect(p.isWithin(support.path, path), isTrue);
   });
 
-  test('purge at the next launch deletes copies from earlier runs', () async {
-    final earlier = await copies().prepare('a1', 'report.pdf');
-    File(earlier).writeAsStringSync('pdf');
+  test('purge removes copies of a run that has exited', () async {
+    final earlier = copies();
+    final path = await earlier.prepare('a1', 'report.pdf');
+    File(path).writeAsStringSync('pdf');
+    await earlier.close();
 
     await copies().purgeStale();
 
-    expect(File(earlier).existsSync(), isFalse);
-    expect(Directory(p.dirname(earlier)).existsSync(), isFalse);
+    expect(File(path).existsSync(), isFalse);
+    expect(Directory(p.dirname(path)).existsSync(), isFalse);
+  });
+
+  test('purge keeps copies of a run that is still alive', () async {
+    final live = copies();
+    final path = await live.prepare('a1', 'report.pdf');
+    File(path).writeAsStringSync('pdf');
+
+    await copies().purgeStale();
+
+    expect(File(path).existsSync(), isTrue);
+    await live.close();
   });
 
   test('purge with no copies yet does nothing', () async {
@@ -78,4 +92,49 @@ void main() {
 
     expect(support.existsSync(), isTrue);
   });
+
+  test(
+    'a stale run that cannot be removed stops new copies',
+    () async {
+      final root = Directory(p.join(support.path, 'opened_attachments'));
+      final stale = Directory(p.join(root.path, 'run-stale'))
+        ..createSync(recursive: true);
+      File(p.join(stale.path, '.lock')).createSync();
+      File(p.join(stale.path, 'planka-a0-old.pdf')).writeAsStringSync('pdf');
+      // Entries cannot be removed from a directory the owner cannot write to.
+      Process.runSync('chmod', ['500', root.path]);
+      addTearDown(() => Process.runSync('chmod', ['700', root.path]));
+      final copy = copies();
+
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+    },
+    skip: Platform.isWindows || _isRoot()
+        ? 'needs a non-root POSIX user to make a directory read-only'
+        : false,
+  );
+
+  test('copies on iOS and Android never launch chmod', () async {
+    final launched = <String>[];
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      usesPosixModes: () => false,
+      runProcess: (executable, arguments) async {
+        launched.add(executable);
+        return ProcessResult(0, 0, '', '');
+      },
+    );
+
+    final path = await copy.prepare('a1', 'report.pdf');
+
+    expect(File(path).existsSync(), isTrue);
+    expect(launched, isEmpty);
+  });
 }
+
+bool _isRoot() =>
+    !Platform.isWindows &&
+    Process.runSync('id', ['-u']).stdout.toString().trim() == '0';
