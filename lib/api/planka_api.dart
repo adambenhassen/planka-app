@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:io' as io;
 
@@ -388,36 +389,51 @@ Future<Directory> defaultImageCacheDirectory() => Platform.isLinux
 /// They are not migrated: the server is the source of truth, so images are
 /// fetched again. Links are removed, never followed, because the temporary
 /// directory is shared with other local users.
+///
+/// Every matching entry is attempted. Entries that still cannot be removed,
+/// such as another user's leftovers, make the call throw so the caller can
+/// report them; they are retried on the next launch.
 Future<void> removeLegacyImageCache(Directory temporary) async {
-  try {
-    await for (final entry in temporary.list(followLinks: false)) {
-      if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
-      try {
-        if (entry is Link) {
-          await entry.delete();
-        } else if (entry is Directory) {
-          await entry.delete(recursive: true);
-        } else if (entry is File) {
-          await entry.delete();
-        }
-      } catch (_) {
-        // Another user's entry cannot be removed; it is not ours to keep.
+  if (!await temporary.exists()) return;
+  Object? firstFailure;
+  StackTrace? firstFailureStack;
+  await for (final entry in temporary.list(followLinks: false)) {
+    if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
+    try {
+      if (entry is Link) {
+        await entry.delete();
+      } else if (entry is Directory) {
+        await entry.delete(recursive: true);
+      } else if (entry is File) {
+        await entry.delete();
       }
+    } catch (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
     }
-  } catch (_) {
-    // A missing or unlistable temporary directory has no legacy cache.
+  }
+  if (firstFailure != null) {
+    throw CachePurgeException(
+      'legacy',
+      firstFailure,
+      firstFailureStack ?? StackTrace.current,
+    );
   }
 }
 
-/// Runs [removeLegacyImageCache] for the platform's legacy location. Safe to
-/// call on every launch: after the first successful pass there is nothing left
-/// to delete.
+/// Runs [removeLegacyImageCache] for the platform's legacy location. Awaited
+/// at startup so the purge has finished before the first frame. Safe to call
+/// on every launch: after the first successful pass there is nothing left to
+/// delete. A failure is logged here and retried on the next launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
   try {
     await removeLegacyImageCache(await getTemporaryDirectory());
-  } catch (_) {
-    // Startup must not fail on cleanup of a cache that is not used anymore.
+  } catch (e) {
+    developer.log(
+      'legacy image cache purge incomplete: ${redactDiagnostic(e)}',
+      name: 'cache',
+    );
   }
 }
 
@@ -758,6 +774,13 @@ class AccountImageCacheManager {
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
+    } else if (directory == null && cachePermissionsApply) {
+      baseConfig = Config(
+        namespace,
+        repo: _OwnerOnlyCacheInfoRepository(namespace),
+        fileSystem: accountFileSystem,
+        fileService: accountFileService,
+      );
     } else if (directory == null) {
       baseConfig = Config(
         namespace,
@@ -918,6 +941,100 @@ class AccountImageCacheManager {
       }
     }
   }
+}
+
+/// Metadata store for the default image cache on Linux and macOS.
+///
+/// flutter_cache_manager keeps its index in the application support directory
+/// with default permissions: a JSON file on Linux, an sqflite database (with
+/// journal sidecars) on macOS. This store resolves that location on first use,
+/// makes the directory owner-only before the index is created in it, and
+/// restricts the index and its sidecars each time it opens. Files created later
+/// sit in the owner-only directory, so other local users cannot reach them.
+class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
+  _OwnerOnlyCacheInfoRepository(this._namespace);
+
+  final String _namespace;
+  String? _index;
+  late final Future<CacheInfoRepository> _store = _createStore();
+
+  Future<CacheInfoRepository> _createStore() async {
+    final support = await getApplicationSupportDirectory();
+    await support.create(recursive: true);
+    await restrictCacheDirectory(support.path);
+    final index = p.join(
+      support.path,
+      Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
+    );
+    _index = index;
+    return Platform.isMacOS
+        ? CacheObjectProvider(path: index)
+        : JsonCacheInfoRepository.withFile(File(index));
+  }
+
+  Future<void> _restrictIndex() async {
+    final index = _index;
+    if (index == null) return;
+    for (final suffix in const ['', '-journal', '-wal', '-shm']) {
+      await restrictCacheFile('$index$suffix');
+    }
+  }
+
+  @override
+  Future<bool> exists() async => (await _store).exists();
+
+  @override
+  Future<bool> open() async {
+    final opened = await (await _store).open();
+    await _restrictIndex();
+    return opened;
+  }
+
+  @override
+  Future<dynamic> updateOrInsert(CacheObject cacheObject) async =>
+      (await _store).updateOrInsert(cacheObject);
+
+  @override
+  Future<CacheObject> insert(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async =>
+      (await _store).insert(cacheObject, setTouchedToNow: setTouchedToNow);
+
+  @override
+  Future<CacheObject?> get(String key) async => (await _store).get(key);
+
+  @override
+  Future<int> delete(int id) async => (await _store).delete(id);
+
+  @override
+  Future<int> deleteAll(Iterable<int> ids) async =>
+      (await _store).deleteAll(ids);
+
+  @override
+  Future<int> update(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async =>
+      (await _store).update(cacheObject, setTouchedToNow: setTouchedToNow);
+
+  @override
+  Future<List<CacheObject>> getAllObjects() async =>
+      (await _store).getAllObjects();
+
+  @override
+  Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async =>
+      (await _store).getObjectsOverCapacity(capacity);
+
+  @override
+  Future<List<CacheObject>> getOldObjects(Duration maxAge) async =>
+      (await _store).getOldObjects(maxAge);
+
+  @override
+  Future<bool> close() async => (await _store).close();
+
+  @override
+  Future<void> deleteDataFile() async => (await _store).deleteDataFile();
 }
 
 /// Tracks cache metadata writes that flutter_cache_manager starts without

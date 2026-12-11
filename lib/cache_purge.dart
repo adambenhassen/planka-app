@@ -24,7 +24,7 @@ class CachePurgeException implements Exception {
   String toString() => 'CachePurgeException($cacheName)';
 
   static String _safeName(String value) => switch (value) {
-    'account' || 'envelopes' || 'media' => value,
+    'account' || 'envelopes' || 'legacy' || 'media' => value,
     _ => 'cache',
   };
 }

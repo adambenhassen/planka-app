@@ -1224,6 +1224,103 @@ void main() {
   });
 
   test(
+    'a legacy image cache that cannot be deleted is reported, not swallowed',
+    () async {
+      if (!Platform.isLinux) return;
+      final id = await Process.run('id', ['-u']);
+      if (id.stdout.toString().trim() == '0') return;
+      final tmp = await Directory.systemTemp.createTemp('media_legacy_locked');
+      addTearDown(() => tmp.delete(recursive: true));
+      final sha = sha256.convert(utf8.encode('https://planka.example#locked'));
+      final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
+        ..createSync();
+      final locked = Directory(p.join(legacy.path, 'locked'))..createSync();
+      File(p.join(locked.path, 'image.bin')).writeAsStringSync('cached');
+      await Process.run('chmod', ['500', locked.path]);
+      addTearDown(() => Process.run('chmod', ['700', locked.path]));
+
+      await expectLater(
+        removeLegacyImageCache(tmp),
+        throwsA(isA<CachePurgeException>()),
+      );
+    },
+  );
+
+  test(
+    'the startup legacy purge completes without throwing when a delete fails',
+    () async {
+      if (!Platform.isLinux) return;
+      final id = await Process.run('id', ['-u']);
+      if (id.stdout.toString().trim() == '0') return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tmp = await Directory.systemTemp.createTemp('media_legacy_startup');
+      addTearDown(() => tmp.delete(recursive: true));
+      final sha = sha256.convert(utf8.encode('https://planka.example#startup'));
+      final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
+        ..createSync();
+      final locked = Directory(p.join(legacy.path, 'locked'))..createSync();
+      File(p.join(locked.path, 'image.bin')).writeAsStringSync('cached');
+      await Process.run('chmod', ['500', locked.path]);
+      addTearDown(() => Process.run('chmod', ['700', locked.path]));
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getTemporaryDirectory' => tmp.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await expectLater(purgeLegacyLinuxImageCache(), completes);
+    },
+  );
+
+  test(
+    'the default metadata index is owner-only in the application support directory',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await Directory.systemTemp.createTemp(
+        'media_metadata_modes',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      await Process.run('chmod', ['755', support.path]);
+      const account = 'https://planka.example#default-metadata';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = File(p.join(support.path, '$namespace.json'))
+        ..writeAsStringSync('[]');
+      await Process.run('chmod', ['644', index.path]);
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/4/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      expect(FileStat.statSync(support.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(index.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
     'production filesystem holds a pre-admitted write across removal',
     () async {
       const accountA = 'https://planka.example#filesystem-a';
