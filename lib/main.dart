@@ -1,6 +1,9 @@
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'attachment_copies.dart';
 import 'auth/auth_providers.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
@@ -8,6 +11,16 @@ import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Before anything can open an attachment, drop copies from earlier runs.
+  try {
+    await AttachmentCopies().purgeStale();
+  } catch (e) {
+    developer.log(
+      'purging attachment copies failed',
+      name: 'attachments',
+      error: e,
+    );
+  }
   final container = ProviderContainer();
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.
