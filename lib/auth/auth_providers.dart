@@ -18,14 +18,27 @@ final accountStoreProvider = Provider<AccountStore>((ref) {
   // fall back to an owner-only file under the app's home dir instead.
   final SecureKeyValueStore store = (Platform.isAndroid || Platform.isIOS)
       ? const FlutterSecureKeyValueStore()
-      : FileKeyValueStore(Directory('${_desktopHome()}/.planka_app'));
+      : desktopKeyValueStoreFor(Platform.environment);
   return AccountStore(store);
 });
 
-String _desktopHome() =>
-    Platform.environment['HOME'] ??
-    Platform.environment['USERPROFILE'] ??
-    Directory.systemTemp.path;
+/// Desktop store for [environment]. With no home directory it persists nothing,
+/// rather than falling back to the system temp directory, where another local
+/// user could pre-create the account file.
+SecureKeyValueStore desktopKeyValueStoreFor(Map<String, String> environment) {
+  final home = _desktopHome(environment);
+  if (home == null) return const NoHomeKeyValueStore();
+  return FileKeyValueStore(Directory('$home/.planka_app'));
+}
+
+/// HOME, then USERPROFILE. Null when neither is set to a non-empty value.
+String? _desktopHome(Map<String, String> environment) {
+  for (final key in const ['HOME', 'USERPROFILE']) {
+    final value = environment[key];
+    if (value != null && value.isNotEmpty) return value;
+  }
+  return null;
+}
 
 final accountsProvider = AsyncNotifierProvider<AccountsNotifier, List<Account>>(
   AccountsNotifier.new,
