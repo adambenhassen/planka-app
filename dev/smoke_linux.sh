@@ -31,7 +31,9 @@ screen_is_sign_in() {
   convert "$WORK/screen.png" -colorspace Gray -resize 200% "$WORK/ocr.png" ||
     return 1
   tesseract "$WORK/ocr.png" "$WORK/ocr" --psm 11 >/dev/null 2>&1 || return 1
-  OCR_TEXT=$(cat "$WORK/ocr.txt")
+  # tesseract breaks lines at word boundaries, so "Server URL" can come out
+  # split across two lines. Join them before matching a phrase.
+  OCR_TEXT=$(tr '\n' ' ' <"$WORK/ocr.txt")
   grep -qi 'sign in to your server' <<<"$OCR_TEXT" &&
     grep -qi 'server url' <<<"$OCR_TEXT"
 }
