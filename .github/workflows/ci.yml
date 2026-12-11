@@ -103,7 +103,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config \
             libgtk-3-dev libsecret-1-dev liblzma-dev \
-            libgtk-3-0 libsecret-1-0 xdg-utils xvfb xdotool
+            libgtk-3-0 libsecret-1-0 xdg-utils xvfb xdotool \
+            imagemagick tesseract-ocr tesseract-ocr-eng fonts-dejavu-core
       - run: flutter pub get
       - run: flutter build linux --release
       - name: Package Linux bundle
