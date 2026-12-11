@@ -163,15 +163,45 @@ jobs:
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath planka-windows-x64.zip
           gh release upload $env:GITHUB_REF_NAME planka-windows-x64.zip --clobber
 
+  # Hash the files users download from the release and attach SHA256SUMS.
+  # The sums are taken from downloaded release assets, not the build outputs,
+  # so they cover the bytes users get.
+  checksums:
+    needs: [android, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write and attach SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern planka-android.apk \
+            --pattern planka-macos-universal.zip \
+            --pattern planka-linux-x64.tar.gz \
+            --pattern planka-windows-x64.zip
+          sha256sum planka-android.apk planka-macos-universal.zip \
+            planka-linux-x64.tar.gz planka-windows-x64.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
+
   # Publish only once every platform artifact is attached. `ios` is included
   # even though its archive is a workflow artifact rather than a release asset:
   # a release must not go public on a head whose iOS build is broken.
+  # The gate also refuses a release without SHA256SUMS, or with any artifact
+  # that SHA256SUMS lists missing from the release.
   publish-release:
-    needs: [android, ios, linux, macos, windows]
+    needs: [android, ios, checksums, linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' > published.txt
+          grep -qxF SHA256SUMS published.txt || { echo "::error::SHA256SUMS is not on the release"; exit 1; }
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --clobber
+          while read -r name; do
+            grep -qxF "$name" published.txt || { echo "::error::$name is listed in SHA256SUMS but is not on the release"; exit 1; }
+          done < <(awk '{ print $2 }' SHA256SUMS)
+          gh release edit "$GITHUB_REF_NAME" --draft=false
