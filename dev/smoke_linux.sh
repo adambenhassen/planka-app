@@ -25,17 +25,16 @@ window_shown() {
 }
 
 # Sets OCR_TEXT to what the screen shows and succeeds when it is the sign-in
-# screen: its subtitle and the server URL field label.
+# screen. The subtitle is matched alone: the "Server URL" field label sits on
+# the outlined field's border, and tesseract reads it in pieces.
 screen_is_sign_in() {
   import -window root "$WORK/screen.png" 2>/dev/null || return 1
   convert "$WORK/screen.png" -colorspace Gray -resize 200% "$WORK/ocr.png" ||
     return 1
   tesseract "$WORK/ocr.png" "$WORK/ocr" --psm 11 >/dev/null 2>&1 || return 1
-  # tesseract breaks lines at word boundaries, so "Server URL" can come out
-  # split across two lines. Join them before matching a phrase.
+  # tesseract can break lines at word boundaries, so join them before matching.
   OCR_TEXT=$(tr '\n' ' ' <"$WORK/ocr.txt")
-  grep -qi 'sign in to your server' <<<"$OCR_TEXT" &&
-    grep -qi 'server url' <<<"$OCR_TEXT"
+  grep -qi 'sign in to your server' <<<"$OCR_TEXT"
 }
 
 for _ in $(seq 1 60); do
