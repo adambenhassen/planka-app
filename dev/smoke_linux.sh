@@ -16,6 +16,8 @@ export HOME=$WORK/home XDG_DATA_HOME=$WORK/data \
 mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
 
 LOG=$WORK/app.log
+# stderr of the screenshot and OCR tools, printed when the sign-in check fails.
+TOOLS_LOG=$WORK/tools.log
 "$BIN" >"$LOG" 2>&1 &
 PID=$!
 trap 'kill "$PID" 2>/dev/null || true' EXIT
@@ -28,10 +30,11 @@ window_shown() {
 # screen. The subtitle is matched alone: the "Server URL" field label sits on
 # the outlined field's border, and tesseract reads it in pieces.
 screen_is_sign_in() {
-  import -window root "$WORK/screen.png" 2>/dev/null || return 1
+  import -window root "$WORK/screen.png" 2>>"$TOOLS_LOG" || return 1
   convert "$WORK/screen.png" -colorspace Gray -resize 200% "$WORK/ocr.png" ||
     return 1
-  tesseract "$WORK/ocr.png" "$WORK/ocr" --psm 11 >/dev/null 2>&1 || return 1
+  tesseract "$WORK/ocr.png" "$WORK/ocr" --psm 11 >/dev/null 2>>"$TOOLS_LOG" ||
+    return 1
   # tesseract can break lines at word boundaries, so join them before matching.
   OCR_TEXT=$(tr '\n' ' ' <"$WORK/ocr.txt")
   grep -qi 'sign in to your server' <<<"$OCR_TEXT"
@@ -66,6 +69,8 @@ done
 if ! screen_is_sign_in; then
   echo "no sign-in screen within 30s of the window; screen text:"
   cat "$WORK/ocr.txt" 2>/dev/null || true
+  echo "screenshot and OCR tool stderr:"
+  cat "$TOOLS_LOG" 2>/dev/null || true
   cat "$LOG"
   exit 1
 fi
@@ -79,6 +84,8 @@ fi
 if ! screen_is_sign_in; then
   echo "sign-in screen gone after 15s; screen text:"
   cat "$WORK/ocr.txt" 2>/dev/null || true
+  echo "screenshot and OCR tool stderr:"
+  cat "$TOOLS_LOG" 2>/dev/null || true
   cat "$LOG"
   exit 1
 fi
