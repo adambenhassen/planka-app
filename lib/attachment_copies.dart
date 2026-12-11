@@ -28,15 +28,20 @@ class AttachmentCopies {
     bool Function()? usesPosixModes,
     Future<ProcessResult> Function(String, List<String>)? runProcess,
     Future<void> Function(RandomAccessFile lock)? lockExclusive,
+    Future<Directory> Function()? temporaryDirectory,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
        _lockExclusive =
-           lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive));
+           lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive)),
+       _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory;
 
   static const _lockName = '.lock';
   static const _readyName = '.ready';
+
+  /// Name prefix of copies that earlier versions wrote to the temp directory.
+  static const _legacyPrefix = 'planka-';
 
   /// Locks of runs alive in this process. Advisory file locks belong to the
   /// process, so a purge in the same process must check this set itself.
@@ -46,6 +51,7 @@ class AttachmentCopies {
   final bool Function() _usesPosixModes;
   final Future<ProcessResult> Function(String, List<String>) _runProcess;
   final Future<void> Function(RandomAccessFile lock) _lockExclusive;
+  final Future<Directory> Function() _temporaryDirectory;
 
   Future<Directory>? _run;
   bool _purgeFailed = false;
@@ -55,41 +61,66 @@ class AttachmentCopies {
     return Directory(p.join(support.path, 'opened_attachments'));
   }
 
-  /// Removes the copies of every earlier run that has exited. Runs that are
-  /// still alive are left alone. Call once at launch, before any attachment is
+  /// Removes the copies of every earlier run that has exited, and the legacy
+  /// copies in the temp directory. Runs that are still alive are left alone.
+  /// Call once at launch, before any attachment is
   /// opened. If a stale run cannot be removed, [prepare] refuses to create new
   /// copies for the rest of this run, so the failure is shown when the owner
   /// opens an attachment.
   Future<void> purgeStale() async {
     try {
-      final root = await _root();
-      if (!await root.exists()) return;
-      await for (final entry in root.list()) {
-        if (entry is! Directory) continue;
-        // Checked before the live set: a run registers itself in that set
-        // before it is published, so a published run is always in one of them.
-        // No marker means the run is still being created; leave it.
-        if (!await File(p.join(entry.path, _readyName)).exists()) continue;
-        if (_liveRuns.containsKey(entry.path)) continue;
-        final lock = await File(
-          p.join(entry.path, _lockName),
-        ).open(mode: FileMode.write);
-        try {
-          await _lockExclusive(lock);
-        } catch (e) {
-          await lock.close();
-          // Another running instance holds the lock, so its copies stay. Any
-          // other failure stops the purge, so stale copies are never left
-          // behind without a notice.
-          if (e is FileSystemException && _isLockContention(e)) continue;
-          rethrow;
-        }
-        await lock.close();
-        if (await entry.exists()) await entry.delete(recursive: true);
-      }
+      await _purgeRuns();
+      await _purgeLegacy();
     } catch (_) {
       _purgeFailed = true;
       rethrow;
+    }
+  }
+
+  Future<void> _purgeRuns() async {
+    final root = await _root();
+    if (!await root.exists()) return;
+    await for (final entry in root.list()) {
+      if (entry is! Directory) continue;
+      // Checked before the live set: a run registers itself in that set before
+      // it is published, so a published run is always in one of them. No marker
+      // means the run is still being created; leave it.
+      if (!await File(p.join(entry.path, _readyName)).exists()) continue;
+      if (_liveRuns.containsKey(entry.path)) continue;
+      final lock = await File(
+        p.join(entry.path, _lockName),
+      ).open(mode: FileMode.write);
+      try {
+        await _lockExclusive(lock);
+      } catch (e) {
+        await lock.close();
+        // Another running instance holds the lock, so its copies stay. Any
+        // other failure stops the purge, so stale copies are never left behind
+        // without a notice.
+        if (e is FileSystemException && _isLockContention(e)) continue;
+        rethrow;
+      }
+      await lock.close();
+      if (await entry.exists()) await entry.delete(recursive: true);
+    }
+  }
+
+  /// Removes copies that earlier versions wrote to the temp directory, which on
+  /// Linux is the shared `/tmp`. Only regular files with the legacy name are
+  /// touched, and links are never followed. A file that cannot be removed, such
+  /// as another user's file in `/tmp`, is not this app's to remove, so it is
+  /// skipped.
+  Future<void> _purgeLegacy() async {
+    final temp = await _temporaryDirectory();
+    if (!await temp.exists()) return;
+    await for (final entry in temp.list(followLinks: false)) {
+      if (entry is! File) continue;
+      if (!p.basename(entry.path).startsWith(_legacyPrefix)) continue;
+      try {
+        await entry.delete();
+      } on FileSystemException {
+        continue;
+      }
     }
   }
 

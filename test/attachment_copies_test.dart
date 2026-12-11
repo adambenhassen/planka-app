@@ -7,17 +7,22 @@ import 'package:planka_app/attachment_copies.dart';
 
 void main() {
   late Directory support;
+  late Directory temp;
 
   setUp(() {
     support = Directory.systemTemp.createTempSync('planka-attachment-copies');
+    temp = Directory.systemTemp.createTempSync('planka-temp-dir');
   });
 
   tearDown(() {
     if (support.existsSync()) support.deleteSync(recursive: true);
+    if (temp.existsSync()) temp.deleteSync(recursive: true);
   });
 
-  AttachmentCopies copies() =>
-      AttachmentCopies(supportDirectory: () async => support);
+  AttachmentCopies copies() => AttachmentCopies(
+    supportDirectory: () async => support,
+    temporaryDirectory: () async => temp,
+  );
 
   int mode(String path) => FileStat.statSync(path).mode & 0x1ff;
 
@@ -104,6 +109,29 @@ void main() {
     await live.close();
   });
 
+  test('purge removes legacy copies left in the temp directory', () async {
+    // Earlier versions wrote copies here, shared with other local users on Linux.
+    final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      ..writeAsStringSync('pdf');
+    final unrelated = File(p.join(temp.path, 'notes.txt'))
+      ..writeAsStringSync('keep');
+
+    await copies().purgeStale();
+
+    expect(legacy.existsSync(), isFalse);
+    expect(unrelated.existsSync(), isTrue);
+  });
+
+  test('purge never follows a legacy link out of the temp directory', () async {
+    final target = File(p.join(support.path, 'target.txt'))
+      ..writeAsStringSync('keep');
+    Link(p.join(temp.path, 'planka-a1-link.pdf')).createSync(target.path);
+
+    await copies().purgeStale();
+
+    expect(target.existsSync(), isTrue);
+  });
+
   test('purge with no copies yet does nothing', () async {
     await copies().purgeStale();
 
@@ -148,6 +176,7 @@ void main() {
     final stale = staleRun('held');
     final copy = AttachmentCopies(
       supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
       lockExclusive: (_) async => throw FileSystemException(
         'lock failed',
         '',
@@ -164,6 +193,7 @@ void main() {
     final stale = staleRun('broken');
     final copy = AttachmentCopies(
       supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
       lockExclusive: (_) async => throw FileSystemException(
         'lock failed',
         '',
@@ -183,6 +213,7 @@ void main() {
     final launched = <String>[];
     final copy = AttachmentCopies(
       supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
       usesPosixModes: () => false,
       runProcess: (executable, arguments) async {
         launched.add(executable);
