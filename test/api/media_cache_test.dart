@@ -11,6 +11,7 @@ import 'package:file/local.dart' as local;
 import 'package:file/memory.dart' as file_memory;
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter/painting.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
@@ -1047,7 +1048,7 @@ void main() {
       );
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
         fileService: service,
       );
@@ -1091,7 +1092,7 @@ void main() {
       await cache.dispose();
       final cold = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
       );
       addTearDown(cold.dispose);
@@ -1103,6 +1104,124 @@ void main() {
       );
     },
   );
+
+  test(
+    'image cache directories are owner-only and every cached file is 0600',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final root = await Directory.systemTemp.createTemp('media_modes');
+      addTearDown(() => root.delete(recursive: true));
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$namespace.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#modes';
+      const imageUrl = 'https://planka.example/attachments/1/cover.png';
+      final handle = cache.forAccount(account);
+      final namespace = Directory(
+        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      );
+
+      final streamed = await handle.getSingleFile(
+        imageUrl,
+        key: plankaImageCacheKey(account, imageUrl),
+      );
+      final bytes = await handle.putFile(
+        'https://planka.example/attachments/2/bytes.png',
+        Uint8List.fromList([1, 2, 3]),
+        key: plankaImageCacheKey(account, 'bytes'),
+      );
+
+      expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(streamed.path).mode & 0x1FF, 0x180);
+      expect(FileStat.statSync(bytes.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'an existing world-readable image cache file is restricted on first use',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final root = await Directory.systemTemp.createTemp('media_legacy_modes');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#legacy-modes';
+      final namespace = Directory(
+        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      )..createSync(recursive: true);
+      final legacy = File(p.join(namespace.path, 'legacy.bin'))
+        ..writeAsStringSync('old');
+      await Process.run('chmod', ['755', namespace.path]);
+      await Process.run('chmod', ['644', legacy.path]);
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (ns) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$ns.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/3/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test('the default image cache leaves the temporary directory on Linux', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance
+        .defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => '/app-support',
+        'getTemporaryDirectory' => '/shared-temp',
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final base = await defaultImageCacheDirectory();
+
+    expect(base.path, Platform.isLinux ? '/app-support' : '/shared-temp');
+  });
+
+  test('legacy image caches in the temporary directory are deleted', () async {
+    final tmp = await Directory.systemTemp.createTemp('media_legacy_tmp');
+    addTearDown(() => tmp.delete(recursive: true));
+    final sha = sha256.convert(utf8.encode('https://planka.example#legacy'));
+    final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
+      ..createSync();
+    File(p.join(legacy.path, 'image.bin')).writeAsStringSync('cached');
+    final unrelated = Directory(p.join(tmp.path, 'unrelated'))..createSync();
+    final victim = Directory(p.join(tmp.path, 'victim'))..createSync();
+    File(p.join(victim.path, 'keep.txt')).writeAsStringSync('keep');
+    final link = p.join(tmp.path, 'planka-images-${'0' * 64}');
+    Link(link).createSync(victim.path);
+
+    await removeLegacyImageCache(tmp);
+
+    expect(legacy.existsSync(), isFalse);
+    expect(unrelated.existsSync(), isTrue);
+    expect(
+      FileSystemEntity.typeSync(link, followLinks: false),
+      FileSystemEntityType.notFound,
+    );
+    expect(File(p.join(victim.path, 'keep.txt')).existsSync(), isTrue);
+  });
 
   test(
     'production filesystem holds a pre-admitted write across removal',
@@ -1465,7 +1584,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
         fileService: _RecordingFileService(),
       );
@@ -1554,14 +1673,14 @@ void main() {
         );
 
     final cache = AccountImageCacheManager(
-      temporaryDirectory: () async => productionRoot,
+      cacheBaseDirectory: () async => productionRoot,
       createRepository: createRepository,
     );
     await cache.purgeAccount(account);
     expect(await orphan.exists(), isFalse);
 
     final cold = AccountImageCacheManager(
-      temporaryDirectory: () async => productionRoot,
+      cacheBaseDirectory: () async => productionRoot,
       createRepository: createRepository,
     );
     final handle = cold.forAccount(account);
@@ -1593,7 +1712,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
       );
       final handle = cache.forAccount(account);
@@ -1624,7 +1743,7 @@ void main() {
 
       await cache.purgeAccount(account);
       final cold = AccountImageCacheManager(
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
       );
       expect(
@@ -1658,7 +1777,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
         fileService: _RecordingFileService(),
       );
@@ -1713,7 +1832,7 @@ void main() {
               failure,
             );
         final seed = AccountImageCacheManager(
-          temporaryDirectory: () async => root,
+          cacheBaseDirectory: () async => root,
           createRepository: createRepository,
         );
         var seedDisposed = false;
@@ -1744,7 +1863,7 @@ void main() {
             lifecycle: AccountCacheLifecycle(
               removalTimeout: const Duration(milliseconds: 20),
             ),
-            temporaryDirectory: () async => root,
+            cacheBaseDirectory: () async => root,
             createRepository: createRepository,
             fileService: service,
           );
@@ -1826,7 +1945,7 @@ void main() {
             disposed = true;
             await expectAStorageEmpty();
             final cold = AccountImageCacheManager(
-              temporaryDirectory: () async => root,
+              cacheBaseDirectory: () async => root,
               createRepository: createRepository,
             );
             expect(
@@ -1874,7 +1993,7 @@ void main() {
       final lifecycle = AccountCacheLifecycle();
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
       );
       addTearDown(cache.dispose);
@@ -1919,7 +2038,7 @@ void main() {
       );
       await cache.dispose();
       final cold = AccountImageCacheManager(
-        temporaryDirectory: () async => root,
+        cacheBaseDirectory: () async => root,
         createRepository: createRepository,
       );
       addTearDown(cold.dispose);

@@ -1,0 +1,78 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:planka_app/cache_permissions.dart';
+
+int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
+
+void main() {
+  final posix = Platform.isLinux || Platform.isMacOS;
+
+  late Directory root;
+
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('cache_permissions_test');
+  });
+
+  tearDown(() => root.deleteSync(recursive: true));
+
+  test('writeCacheFile creates the file owner-only before writing', () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'entry.json'));
+    await writeCacheFile(file, '{"ok":true}');
+
+    expect(file.readAsStringSync(), '{"ok":true}');
+    expect(_mode(file.path), 0x180); // 0600
+  });
+
+  test('writeCacheFile restricts an existing world-readable file', () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'legacy.json'))
+      ..writeAsStringSync('old');
+    await Process.run('chmod', ['644', file.path]);
+
+    await writeCacheFile(file, 'new');
+
+    expect(file.readAsStringSync(), 'new');
+    expect(_mode(file.path), 0x180);
+  });
+
+  test(
+    'restrictCacheTree sets directories to 0700 and files to 0600',
+    () async {
+      if (!posix) return;
+      final nested = Directory(p.join(root.path, 'account-a', 'bucket'))
+        ..createSync(recursive: true);
+      final file = File(p.join(nested.path, 'envelope.json'))
+        ..writeAsStringSync('{}');
+      await Process.run('chmod', ['755', root.path]);
+      await Process.run('chmod', ['755', nested.path]);
+      await Process.run('chmod', ['644', file.path]);
+
+      await restrictCacheTree(root.path);
+
+      expect(_mode(root.path), 0x1C0); // 0700
+      expect(_mode(nested.path), 0x1C0);
+      expect(_mode(file.path), 0x180);
+    },
+  );
+
+  test('restrictCacheTree never chmods through a symlink', () async {
+    if (!posix) return;
+    final outside = File(p.join(root.path, 'outside.txt'))
+      ..writeAsStringSync('not ours');
+    await Process.run('chmod', ['644', outside.path]);
+    final cacheRoot = Directory(p.join(root.path, 'cache'))..createSync();
+    Link(p.join(cacheRoot.path, 'link.json')).createSync(outside.path);
+
+    await restrictCacheTree(cacheRoot.path);
+
+    expect(_mode(outside.path), 0x1A4); // 0644 untouched
+  });
+
+  test('restrictCacheFile on a missing path is a no-op', () async {
+    await restrictCacheFile(p.join(root.path, 'missing.json'));
+    expect(File(p.join(root.path, 'missing.json')).existsSync(), isFalse);
+  });
+}

@@ -15,6 +15,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../cache_lifecycle.dart';
+import '../cache_permissions.dart';
 import '../cache_purge.dart';
 import '../security_redaction.dart';
 import 'envelope.dart';
@@ -371,6 +372,55 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
+final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+
+/// Image namespace directories already swept for pre-upgrade permissions.
+final _restrictedImageNamespaces = <String>{};
+
+/// Where the image cache lives. Linux used the shared temporary directory
+/// (`/tmp` unless TMPDIR is set), so it moves to application support there.
+/// macOS and mobile keep the per-user temporary directory they already use.
+Future<Directory> defaultImageCacheDirectory() => Platform.isLinux
+    ? getApplicationSupportDirectory()
+    : getTemporaryDirectory();
+
+/// Deletes image caches that earlier Linux builds wrote under [temporary].
+/// They are not migrated: the server is the source of truth, so images are
+/// fetched again. Links are removed, never followed, because the temporary
+/// directory is shared with other local users.
+Future<void> removeLegacyImageCache(Directory temporary) async {
+  try {
+    await for (final entry in temporary.list(followLinks: false)) {
+      if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
+      try {
+        if (entry is Link) {
+          await entry.delete();
+        } else if (entry is Directory) {
+          await entry.delete(recursive: true);
+        } else if (entry is File) {
+          await entry.delete();
+        }
+      } catch (_) {
+        // Another user's entry cannot be removed; it is not ours to keep.
+      }
+    }
+  } catch (_) {
+    // A missing or unlistable temporary directory has no legacy cache.
+  }
+}
+
+/// Runs [removeLegacyImageCache] for the platform's legacy location. Safe to
+/// call on every launch: after the first successful pass there is nothing left
+/// to delete.
+Future<void> purgeLegacyLinuxImageCache() async {
+  if (!Platform.isLinux) return;
+  try {
+    await removeLegacyImageCache(await getTemporaryDirectory());
+  } catch (_) {
+    // Startup must not fail on cleanup of a cache that is not used anymore.
+  }
+}
+
 /// Owns one persistent media cache namespace per account.
 ///
 /// A manager is recreated from the same deterministic namespace after a
@@ -382,7 +432,7 @@ class AccountImageCacheManager {
     Directory? directory,
     AccountCacheLifecycle? lifecycle,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? temporaryDirectory,
+    AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountImageCacheEvictor? evictImageKey,
@@ -394,7 +444,7 @@ class AccountImageCacheManager {
           accountId,
           directory,
           createRepository,
-          temporaryDirectory,
+          cacheBaseDirectory,
           fileService,
           fileSystem,
           _lifecycle,
@@ -673,7 +723,7 @@ class AccountImageCacheManager {
     String accountId,
     Directory? directory,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? temporaryDirectory,
+    AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountCacheLifecycle lifecycle,
@@ -684,7 +734,7 @@ class AccountImageCacheManager {
       _accountDirectory(
         namespace,
         directory,
-        temporaryDirectory ?? getTemporaryDirectory,
+        cacheBaseDirectory ?? defaultImageCacheDirectory,
         storageFileSystem,
       ),
       accountId,
@@ -743,11 +793,20 @@ class AccountImageCacheManager {
   static Future<file.Directory> _accountDirectory(
     String namespace,
     Directory? directory,
-    AccountCacheDirectoryProvider temporaryDirectory,
+    AccountCacheDirectoryProvider cacheBaseDirectory,
     file.FileSystem fileSystem,
   ) async {
-    final base = directory ?? await temporaryDirectory();
-    return fileSystem.directory(p.join(base.path, namespace));
+    final base = directory ?? await cacheBaseDirectory();
+    final namespaceDirectory = fileSystem.directory(
+      p.join(base.path, namespace),
+    );
+    // Caches written by an earlier build kept default permissions. The first
+    // use in this process restricts them; later managers skip the walk.
+    if (!_restrictedImageNamespaces.contains(namespaceDirectory.path)) {
+      await restrictCacheTree(namespaceDirectory.path);
+      _restrictedImageNamespaces.add(namespaceDirectory.path);
+    }
+    return namespaceDirectory;
   }
 
   Future<void> _waitForPending(
@@ -1565,10 +1624,12 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     final lease = _acquire();
     try {
       final sink = delegate.openWrite(mode: mode, encoding: encoding);
+      final path = delegate.path;
       final consumer = _LifecycleSinkConsumer(
         sink,
         lease,
         _lifecycle.removalTimeout,
+        afterClose: () => restrictCacheFile(path),
       );
       final guarded = io.IOSink(consumer, encoding: encoding);
       consumer.attach(guarded);
@@ -1584,10 +1645,15 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     List<int> bytes, {
     io.FileMode mode = io.FileMode.write,
     bool flush = false,
-  }) => _withLease(
-    () async =>
-        wrap(await delegate.writeAsBytes(bytes, mode: mode, flush: flush)),
-  );
+  }) => _withLease(() async {
+    final written = await delegate.writeAsBytes(
+      bytes,
+      mode: mode,
+      flush: flush,
+    );
+    await restrictCacheFile(written.path);
+    return wrap(written);
+  });
 
   @override
   void writeAsBytesSync(
@@ -1636,11 +1702,18 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
 }
 
 class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
-  _LifecycleSinkConsumer(this._delegate, this._lease, this._removalTimeout);
+  _LifecycleSinkConsumer(
+    this._delegate,
+    this._lease,
+    this._removalTimeout, {
+    this.afterClose,
+  });
 
   final io.IOSink _delegate;
   final AccountCacheLease _lease;
   final Duration _removalTimeout;
+  // Runs after a successful close, for example to restrict the written file.
+  final Future<void> Function()? afterClose;
   Future<void>? _active;
   var _released = false;
 
@@ -1694,6 +1767,7 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     try {
       await _delegate.close();
       _lease.ensureOpen();
+      await afterClose?.call();
     } finally {
       _release();
     }
@@ -1776,7 +1850,11 @@ class _AccountDirectoryFileSystem implements FileSystem {
       canCreateDirectory = false;
     }
     final directory = await _directory;
-    if (canCreateDirectory) await directory.create(recursive: true);
+    if (canCreateDirectory) {
+      final existed = await directory.exists();
+      await directory.create(recursive: true);
+      if (!existed) await restrictCacheDirectory(directory.path);
+    }
     return _LifecycleFile(
       directory.fileSystem,
       directory.childFile(safeName) as io.File,

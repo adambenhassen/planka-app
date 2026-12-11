@@ -1,0 +1,74 @@
+import 'dart:io';
+
+/// Owner-only permissions for the board and image caches.
+///
+/// Dart's stdlib cannot create a file or directory with a mode, so the mode is
+/// set with chmod after creation. Creating a file inside an already owner-only
+/// directory keeps the brief default-mode window unreachable by other users.
+///
+/// Only Linux and macOS are restricted. Windows uses a different permission
+/// model, and iOS and Android keep their caches in app-private sandboxes.
+bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
+
+const _ownerDirectoryMode = 0x1C0; // 0700
+const _ownerFileMode = 0x180; // 0600
+const _permissionBits = 0x1FF;
+
+/// Sets [path] to 0700 when it is an existing directory.
+Future<void> restrictCacheDirectory(String path) =>
+    _restrict(path, FileSystemEntityType.directory, _ownerDirectoryMode);
+
+/// Sets [path] to 0600 when it is an existing file. A missing path is a no-op.
+Future<void> restrictCacheFile(String path) =>
+    _restrict(path, FileSystemEntityType.file, _ownerFileMode);
+
+/// Writes [contents] to [file], creating it owner-only when it does not exist
+/// and restricting it first when it already exists with another mode.
+Future<void> writeCacheFile(File file, String contents) async {
+  if (!cachePermissionsApply) {
+    await file.writeAsString(contents);
+    return;
+  }
+  if (!await file.exists()) await file.create();
+  await restrictCacheFile(file.path);
+  await file.writeAsString(contents);
+}
+
+/// Restricts [root] and every directory and file beneath it. Symbolic links
+/// are skipped entirely: chmod follows links, so a link must never be used to
+/// change the mode of a file outside the cache.
+Future<void> restrictCacheTree(String root) async {
+  if (!cachePermissionsApply) return;
+  if (await FileSystemEntity.type(root, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    return;
+  }
+  await restrictCacheDirectory(root);
+  await for (final entry in Directory(
+    root,
+  ).list(recursive: true, followLinks: false)) {
+    if (entry is Directory) {
+      await restrictCacheDirectory(entry.path);
+    } else if (entry is File) {
+      await restrictCacheFile(entry.path);
+    }
+  }
+}
+
+Future<void> _restrict(
+  String path,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  if (!cachePermissionsApply) return;
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if (type != expected) {
+    throw StateError('Cache entry is not the expected type');
+  }
+  if ((await FileStat.stat(path)).mode & _permissionBits == mode) return;
+  final result = await Process.run('chmod', [mode.toRadixString(8), path]);
+  if (result.exitCode != 0) {
+    throw StateError('Cache permissions could not be restricted');
+  }
+}
