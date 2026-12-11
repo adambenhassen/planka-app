@@ -2,8 +2,20 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:planka_app/api/envelope.dart';
+import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
+
+class _ProfileApi extends PlankaApi {
+  _ProfileApi(super.serverUrl, super.token);
+
+  @override
+  Future<Envelope> get(String path, {Map<String, dynamic>? query}) async =>
+      Envelope.parse({
+        'item': {'id': 'u1', 'name': 'No Home', 'role': 'boardUser'}
+      });
+}
 
 /// Runs [body] with the system temp directory redirected to a fresh fixture
 /// that this test owns. The legacy fallback (`<temp>/.planka_app`) then resolves
@@ -80,15 +92,12 @@ void main() {
         addTearDown(container.dispose);
 
         await container.read(accountsProvider.future);
-        final account = Account(
-          serverUrl: 'https://no-home.example',
-          token: 'no-home-token',
-          userId: 'u1',
-          displayName: 'No Home',
-        );
+        final api = _ProfileApi('https://no-home.example', 'no-home-token');
 
         await expectLater(
-          container.read(accountsProvider.notifier).upsert(account),
+          container
+              .read(currentAccountProvider.notifier)
+              .signIn(api, 'https://no-home.example'),
           throwsA(isA<AccountStorageUnavailableException>()),
         );
 
