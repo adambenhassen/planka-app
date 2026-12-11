@@ -14,8 +14,8 @@ owner chose which server to connect to.
 - **Account record**: server URL, token, user id and display name, stored as
   one JSON value under the key `accounts`.
 - **Board data**: the envelope cache under the application support directory.
-  Cache entries are marked for exclusion from OS backups; the cache is not
-  encrypted.
+  Backup exclusion is iOS only, so desktop caches are included in OS backups.
+  The cache is not encrypted.
 - **Card attachments**: downloaded to the temporary directory and opened with
   the desktop's default application.
 
@@ -46,7 +46,7 @@ desktop because unsigned local builds cannot use it. Linux does link
 | 3 | The token leaks through home backups, dotfile sync or a copied home directory. | None in the app. | Accepted. The owner controls those tools. |
 | 4 | `HOME` is unset, so the store falls back to `Directory.systemTemp` (`/tmp` on Linux). A local attacker who pre-creates `/tmp/.planka_app`, or a symlink at that path, can read the token or redirect the write. | None. `chmod` fails silently against a directory the user does not own. | Low likelihood on a normal desktop session, where `HOME` is set. High impact: token disclosure to another local user. Recommended fix: refuse to store the token when `HOME` is unset. This is app code and is not in MAIN-435. |
 | 5 | The token appears in logs, errors or the UI. | `registerSecret(token)` adds the token to the redaction set, and `redactDiagnostic` applies it at diagnostic and UI boundaries. | Redaction covers the boundaries it is applied to. It does not cover data the app writes without passing through them. |
-| 6 | Card attachments and board data are readable by other local users. | Attachments are written to the temporary directory, and cached board data to the application support directory, with default permissions. The cache is not encrypted. | Depends on the owner's home and temp directory modes. Attachment copies are not deleted after they are opened. Follow-up: set `600` on written attachments and clear them after opening. Both are app code changes. |
+| 6 | Card attachments and board data are readable by other local users. | Attachments are written to the temporary directory, and cached board data to the application support directory, with default permissions. The cache is not encrypted and is included in desktop backups. | Depends on the owner's home and temp directory modes. Attachment copies are not deleted after they are opened. Follow-up: set `600` on written attachments and clear them after opening. Both are app code changes. |
 | 7 | A malicious attachment from the server runs when the owner opens it. | The file is opened only on an explicit user action, through `xdg-open` (`open_filex` has no Linux plugin). | Accepted. The desktop's default handler decides what runs. |
 | 8 | The release tarball is replaced or tampered with. | GitHub release permissions only. | No checksum or signature is published, so users cannot verify the download. Recommended follow-up: publish a `SHA256SUMS` file from the release job and document it in the README. |
 | 9 | The native runner adds attack surface. | `linux/runner/main.cc` and `my_application.cc` are the stock Flutter runner. They open no sockets, spawn no processes and add no IPC. Network traffic is the Dart HTTP and socket.io client to the configured server. | None added. |
