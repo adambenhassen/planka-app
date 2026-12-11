@@ -43,6 +43,11 @@ class AttachmentCopies {
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
 
+  /// Update APKs that downloadUpdate writes to the temp directory as
+  /// `planka-<version>.apk`. They are not copies, and a pending install needs
+  /// them, so the legacy purge leaves them alone.
+  static final _updateApk = RegExp(r'^planka-\d+(\.\d+)*\.apk$');
+
   /// Locks of runs alive in this process. Advisory file locks belong to the
   /// process, so a purge in the same process must check this set itself.
   static final Map<String, RandomAccessFile> _liveRuns = {};
@@ -107,15 +112,17 @@ class AttachmentCopies {
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
-  /// touched, and links are never followed. A file that cannot be removed, such
-  /// as another user's file in `/tmp`, is not this app's to remove, so it is
-  /// skipped.
+  /// touched, never an update APK, and links are never followed. A file that
+  /// cannot be removed, such as another user's file in `/tmp`, is not this app's
+  /// to remove, so it is skipped.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
-      if (!p.basename(entry.path).startsWith(_legacyPrefix)) continue;
+      final name = p.basename(entry.path);
+      if (!name.startsWith(_legacyPrefix)) continue;
+      if (_updateApk.hasMatch(name)) continue;
       try {
         await entry.delete();
       } on FileSystemException {

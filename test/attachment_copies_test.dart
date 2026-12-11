@@ -122,6 +122,28 @@ void main() {
     expect(unrelated.existsSync(), isTrue);
   });
 
+  test(
+    'purge keeps an update APK that a pending install still needs',
+    () async {
+      // downloadUpdate writes the release APK to the same temp directory.
+      final update = File(p.join(temp.path, 'planka-1.10.6.apk'))
+        ..writeAsStringSync('apk');
+
+      await copies().purgeStale();
+
+      expect(update.existsSync(), isTrue);
+    },
+  );
+
+  test('purge still removes a legacy copy whose name ends in .apk', () async {
+    final legacy = File(p.join(temp.path, 'planka-42-1.0.apk'))
+      ..writeAsStringSync('apk');
+
+    await copies().purgeStale();
+
+    expect(legacy.existsSync(), isFalse);
+  });
+
   test('purge never follows a legacy link out of the temp directory', () async {
     final target = File(p.join(support.path, 'target.txt'))
       ..writeAsStringSync('keep');
