@@ -1,0 +1,74 @@
+# Desktop threat model
+
+Scope: the desktop builds (Linux, and the macOS and Windows builds that already
+share its code), the credential store they use, and the Linux release tarball
+added with the Linux build. Android and iOS use the OS keystore and keychain
+and are covered only where the shared code touches them. Planka server
+security is out of scope; the server is treated as semi-trusted, because the
+owner chose which server to connect to.
+
+## Assets
+
+- **Planka access token** per account. It is a bearer token, valid until it
+  is revoked on the server. Anyone who holds it can act as that user.
+- **Account record**: server URL, token, user id and display name, stored as
+  one JSON value under the key `accounts`.
+- **Board data**: the envelope cache under the application support directory.
+  Cache entries are marked for exclusion from OS backups; the cache is not
+  encrypted.
+- **Card attachments**: downloaded to the temporary directory and opened with
+  the desktop's default application.
+
+## Actors and boundaries
+
+- The owner's user account, and any process that runs as it (other apps,
+  browser extensions, malware).
+- Other local users on a shared machine.
+- Root, and any backup or sync tool that copies the home directory.
+- The Planka server, which supplies card content and attachments.
+- The release channel: the tarball is published to the GitHub release and
+  downloaded by users.
+
+## Credential store
+
+On desktop, `FileKeyValueStore` keeps each value in a file under
+`$HOME/.planka_app/`. The directory is set to `700` and each file to `600`,
+after the write, by shelling out to `chmod`. The keychain is not used on
+desktop because unsigned local builds cannot use it. Linux does link
+`flutter_secure_storage_linux` (libsecret), but the app does not call it there.
+
+## Threats and handling
+
+| # | Threat | Handling | Residual risk |
+| - | ------ | -------- | ------------- |
+| 1 | Another local user reads the token. | `700` directory and `600` file. | `chmod` is best-effort: a failure is ignored, so the file keeps its default mode. On first creation the file exists with the umask default until `chmod` runs. Windows has no `chmod`; it relies on the profile's ACLs. |
+| 2 | Another process running as the same user reads the token. | None. The token is plaintext on disk. | Accepted for all desktop builds. The owner's user account is the trust boundary. A libsecret-backed store on Linux would reduce this; it is an app code change and is not in MAIN-435. |
+| 3 | The token leaks through home backups, dotfile sync or a copied home directory. | None in the app. | Accepted. The owner controls those tools. |
+| 4 | `HOME` is unset, so the store falls back to `Directory.systemTemp` (`/tmp` on Linux). A local attacker who pre-creates `/tmp/.planka_app`, or a symlink at that path, can read the token or redirect the write. | None. `chmod` fails silently against a directory the user does not own. | Low likelihood on a normal desktop session, where `HOME` is set. High impact: token disclosure to another local user. Recommended fix: refuse to store the token when `HOME` is unset. This is app code and is not in MAIN-435. |
+| 5 | The token appears in logs, errors or the UI. | `registerSecret(token)` adds the token to the redaction set, and `redactDiagnostic` applies it at diagnostic and UI boundaries. | Redaction covers the boundaries it is applied to. It does not cover data the app writes without passing through them. |
+| 6 | Card attachments and board data are readable by other local users. | Attachments are written to the temporary directory, and cached board data to the application support directory, with default permissions. The cache is not encrypted. | Depends on the owner's home and temp directory modes. Attachment copies are not deleted after they are opened. Follow-up: set `600` on written attachments and clear them after opening. Both are app code changes. |
+| 7 | A malicious attachment from the server runs when the owner opens it. | The file is opened only on an explicit user action, through `xdg-open` (`open_filex` has no Linux plugin). | Accepted. The desktop's default handler decides what runs. |
+| 8 | The release tarball is replaced or tampered with. | GitHub release permissions only. | No checksum or signature is published, so users cannot verify the download. Recommended follow-up: publish a `SHA256SUMS` file from the release job and document it in the README. |
+| 9 | The native runner adds attack surface. | `linux/runner/main.cc` and `my_application.cc` are the stock Flutter runner. They open no sockets, spawn no processes and add no IPC. Network traffic is the Dart HTTP and socket.io client to the configured server. | None added. |
+| 10 | A release with a CI step that can publish is misused. | The release job needs `contents: write`, the same as the other platforms. The Linux job adds no new permission. | Unchanged from the existing release gate. |
+
+## What this change adds
+
+MAIN-435 adds a Linux distribution of the same file-based store. It does not
+change how credentials are stored, and it adds no Linux-specific code path in
+Dart. The new exposure is the Linux platform itself: shared machines are more
+common on Linux, and the tarball has no checksum (threat 8).
+
+## Accepted risks and follow-ups
+
+Accepted for this change, pending Tech Lead's approval: threats 2, 3, 6 and 7
+on the current file store, which is the same store macOS and Windows already
+use.
+
+Follow-ups, each as its own issue and not part of MAIN-435:
+
+- Use libsecret on Linux when a session keyring is available (threat 2).
+- Refuse to store the token when `HOME` is unset (threat 4).
+- Restrict attachment and cache file permissions, and delete attachment copies
+  after use (threat 6).
+- Publish checksums for release artifacts (threat 8).
