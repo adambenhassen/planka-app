@@ -6,7 +6,7 @@ in `compliance-answers.md`; the privacy policy is `privacy-policy.md`.
 
 ## Build flavors
 
-Android has two flavors, same `applicationId` (`app.planka.planka_app`):
+Android has two flavors, same `applicationId` (`io.github.adambenhassen.kanban`):
 
 | Flavor   | Goes to             | In-app updater | `REQUEST_INSTALL_PACKAGES` |
 |----------|---------------------|----------------|----------------------------|
@@ -30,7 +30,10 @@ iOS has no flavors — the updater is Android-only.
 
 Tagging `v*` runs `.github/workflows/release.yml`:
 
-- `planka-android.apk` — attached to the GitHub release (`github` flavor).
+- `planka-android.apk` — attached to the GitHub release (`github` flavor). Built
+  without AGP's dependency metadata block (`dependenciesInfo`), which F-Droid
+  rejects; `dev/check_android_apk.sh` fails the release if the block or the
+  application ID is wrong. The Play `.aab` keeps the block.
 - `planka-play-appbundle` — **workflow artifact**, the `.aab` for the Play
   Console. Kept off the public release page.
 - `planka-ios-unsigned-xcarchive` — **workflow artifact**, an unsigned
@@ -105,7 +108,7 @@ PR containing the files under the fastlane trees above.
 
 1. Apple Developer Program, $99/year.
 2. In App Store Connect: create the app record with bundle id
-   `app.planka.plankaApp`, then create the distribution certificate and
+   `io.github.adambenhassen.kanban`, then create the distribution certificate and
    provisioning profile (or let Xcode manage signing).
 3. Build and upload a signed archive. Once the certificates exist, the CI job
    can be switched from `--no-codesign` to a signed `flutter build ipa` with

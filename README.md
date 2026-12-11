@@ -47,6 +47,13 @@
 - A self-hosted **Planka 2.x** server
 - Flutter **≥ 3.22** (stable) to build from source
 
+## Upgrading from the old sideloaded APK
+
+The Android application ID changed to `io.github.adambenhassen.kanban`. The first
+release with the new ID installs as a separate app next to the old one
+(`app.planka.planka_app`). Install it, sign in again, then uninstall the old app.
+The old app's updater keeps offering the new release, so you can install it from there.
+
 ## Getting Started
 
 ```bash

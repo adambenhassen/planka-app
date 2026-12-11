@@ -37,7 +37,8 @@ import UIKit
       var values = URLResourceValues()
       values.isExcludedFromBackup = true
       do {
-        try URL(fileURLWithPath: path, isDirectory: true).setResourceValues(values)
+        var url = URL(fileURLWithPath: path, isDirectory: true)
+        try url.setResourceValues(values)
         result(nil)
       } catch {
         result(FlutterError(

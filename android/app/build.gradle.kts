@@ -24,9 +24,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // F-Droid rejects an APK whose signing block carries AGP's encrypted
+    // dependency metadata. The Play bundle keeps it.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = true
+    }
+
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "app.planka.planka_app"
+        // Permanent once a store has users; based on a domain the developer controls.
+        applicationId = "io.github.adambenhassen.kanban"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
