@@ -21,6 +21,23 @@ void main() {
 
   int mode(String path) => FileStat.statSync(path).mode & 0x1ff;
 
+  // errno for a non-blocking lock that another process holds, per platform.
+  int contendedErrno() {
+    if (Platform.isWindows) return 33; // ERROR_LOCK_VIOLATION
+    return Platform.isMacOS || Platform.isIOS ? 35 : 11; // EAGAIN
+  }
+
+  // Makes a finished run on disk: a lock file and the published marker.
+  Directory staleRun(String token) {
+    final root = Directory(p.join(support.path, 'opened_attachments'));
+    final run = Directory(p.join(root.path, 'run-$token'))
+      ..createSync(recursive: true);
+    File(p.join(run.path, '.lock')).createSync();
+    File(p.join(run.path, '.ready')).createSync();
+    File(p.join(run.path, 'planka-a0-old.pdf')).writeAsStringSync('pdf');
+    return run;
+  }
+
   test(
     'a copy is 600 inside a 700 directory owned by the user',
     () async {
@@ -96,11 +113,8 @@ void main() {
   test(
     'a stale run that cannot be removed stops new copies',
     () async {
-      final root = Directory(p.join(support.path, 'opened_attachments'));
-      final stale = Directory(p.join(root.path, 'run-stale'))
-        ..createSync(recursive: true);
-      File(p.join(stale.path, '.lock')).createSync();
-      File(p.join(stale.path, 'planka-a0-old.pdf')).writeAsStringSync('pdf');
+      final stale = staleRun('stale');
+      final root = stale.parent;
       // Entries cannot be removed from a directory the owner cannot write to.
       Process.runSync('chmod', ['500', root.path]);
       addTearDown(() => Process.runSync('chmod', ['700', root.path]));
@@ -116,6 +130,54 @@ void main() {
         ? 'needs a non-root POSIX user to make a directory read-only'
         : false,
   );
+
+  test('purge skips a run that has no published marker yet', () async {
+    // The run is still being created: its lock file may be unlocked.
+    final run = Directory(p.join(support.path, 'opened_attachments', 'run-new'))
+      ..createSync(recursive: true);
+    File(p.join(run.path, '.lock')).createSync();
+    final copy = File(p.join(run.path, 'planka-a1-report.pdf'))
+      ..writeAsStringSync('pdf');
+
+    await copies().purgeStale();
+
+    expect(copy.existsSync(), isTrue);
+  });
+
+  test('purge skips a run whose lock another process holds', () async {
+    final stale = staleRun('held');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Resource temporarily unavailable', contendedErrno()),
+      ),
+    );
+
+    await copy.purgeStale();
+
+    expect(stale.existsSync(), isTrue);
+  });
+
+  test('purge stops on a lock error that is not contention', () async {
+    final stale = staleRun('broken');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Bad file descriptor', 9), // EBADF
+      ),
+    );
+
+    await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(stale.existsSync(), isTrue);
+  });
 
   test('copies on iOS and Android never launch chmod', () async {
     final launched = <String>[];

@@ -17,21 +17,26 @@ final attachmentCopiesProvider = Provider<AttachmentCopies>(
 /// on Linux and macOS; other platforms keep their sandbox permissions.
 ///
 /// A run holds an exclusive lock on the `.lock` file in its directory for as
-/// long as it is alive. [purgeStale] removes only the directories whose lock is
-/// free, so a second instance never deletes copies a running instance may
-/// still be reading. Copies are not deleted after opening, because the default
-/// app may still be reading them.
+/// long as it is alive. The run is published with an empty `.ready` marker only
+/// after that lock is held, so [purgeStale] never sees an unlocked run. It
+/// removes only published runs whose lock is free, so a second instance never
+/// deletes copies a running instance may still be reading. Copies are not
+/// deleted after opening, because the default app may still be reading them.
 class AttachmentCopies {
   AttachmentCopies({
     Future<Directory> Function()? supportDirectory,
     bool Function()? usesPosixModes,
     Future<ProcessResult> Function(String, List<String>)? runProcess,
+    Future<void> Function(RandomAccessFile lock)? lockExclusive,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
-       _runProcess = runProcess ?? Process.run;
+       _runProcess = runProcess ?? Process.run,
+       _lockExclusive =
+           lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive));
 
   static const _lockName = '.lock';
+  static const _readyName = '.ready';
 
   /// Locks of runs alive in this process. Advisory file locks belong to the
   /// process, so a purge in the same process must check this set itself.
@@ -40,6 +45,7 @@ class AttachmentCopies {
   final Future<Directory> Function() _supportDirectory;
   final bool Function() _usesPosixModes;
   final Future<ProcessResult> Function(String, List<String>) _runProcess;
+  final Future<void> Function(RandomAccessFile lock) _lockExclusive;
 
   Future<Directory>? _run;
   bool _purgeFailed = false;
@@ -59,18 +65,24 @@ class AttachmentCopies {
       final root = await _root();
       if (!await root.exists()) return;
       await for (final entry in root.list()) {
-        if (entry is! Directory || _liveRuns.containsKey(entry.path)) continue;
-        final lockFile = File(p.join(entry.path, _lockName));
-        // No lock file means the run is still being created; leave it.
-        if (!await lockFile.exists()) continue;
-        final lock = await lockFile.open(mode: FileMode.write);
+        if (entry is! Directory) continue;
+        // Checked before the live set: a run registers itself in that set
+        // before it is published, so a published run is always in one of them.
+        // No marker means the run is still being created; leave it.
+        if (!await File(p.join(entry.path, _readyName)).exists()) continue;
+        if (_liveRuns.containsKey(entry.path)) continue;
+        final lock = await File(
+          p.join(entry.path, _lockName),
+        ).open(mode: FileMode.write);
         try {
-          await lock.lock(FileLock.exclusive);
-        } on FileSystemException {
-          // Held by a running instance. Any failure to take the lock is treated
-          // the same way, so a live run's copies are never deleted.
+          await _lockExclusive(lock);
+        } catch (e) {
           await lock.close();
-          continue;
+          // Another running instance holds the lock, so its copies stay. Any
+          // other failure stops the purge, so stale copies are never left
+          // behind without a notice.
+          if (e is FileSystemException && _isLockContention(e)) continue;
+          rethrow;
         }
         await lock.close();
         if (await entry.exists()) await entry.delete(recursive: true);
@@ -79,6 +91,15 @@ class AttachmentCopies {
       _purgeFailed = true;
       rethrow;
     }
+  }
+
+  /// Whether [e] is a non-blocking lock that another process holds. The errno
+  /// differs by platform: EAGAIN on POSIX, ERROR_LOCK_VIOLATION on Windows.
+  static bool _isLockContention(FileSystemException e) {
+    final code = e.osError?.errorCode;
+    if (Platform.isWindows) return code == 33;
+    final eagain = Platform.isMacOS || Platform.isIOS ? 35 : 11;
+    return code == eagain || code == 13; // EAGAIN or EACCES
   }
 
   /// Ends this run's hold on its copies, so a later purge may remove them. The
@@ -136,12 +157,15 @@ class AttachmentCopies {
     await _chmod(lockFile.path, '600');
     final lock = await lockFile.open(mode: FileMode.write);
     try {
-      await lock.lock(FileLock.exclusive);
+      await _lockExclusive(lock);
     } catch (_) {
       await lock.close();
       rethrow;
     }
     _liveRuns[run.path] = lock;
+    // Published last, once the lock is held: purgeStale skips the run until
+    // this marker exists.
+    await File(p.join(run.path, _readyName)).create();
     return run;
   }
 
