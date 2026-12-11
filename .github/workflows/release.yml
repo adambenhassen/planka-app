@@ -47,6 +47,10 @@ jobs:
           echo "$KEY_PROPERTIES" > android/key.properties
       - run: flutter pub get
       - run: flutter build apk --release --flavor github
+      - name: Assert release APK application ID and signing blocks
+        run: |
+          bash dev/check_android_apk.sh \
+            build/app/outputs/flutter-apk/app-github-release.apk
       - name: Upload APK
         env:
           GH_TOKEN: ${{ github.token }}
