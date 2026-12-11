@@ -95,3 +95,18 @@ jobs:
           bash dev/check_android_apk.sh \
             build/app/outputs/flutter-apk/app-github-debug.apk \
             build/app/outputs/flutter-apk/app-store-debug.apk
+
+  # Same unsigned archive as release.yml's ios job, built on every PR so a
+  # broken iOS build (bundle id, Xcode project, pods) is found before a
+  # release tag. Nothing is uploaded: the release job keeps the artifact.
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build ipa --release --no-codesign
