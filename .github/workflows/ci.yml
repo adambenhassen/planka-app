@@ -28,7 +28,9 @@ jobs:
           flutter test --dart-define=ENABLE_IN_APP_UPDATER=false \
             test/update/store_flavor_updater_test.dart
       - name: Test APK signing block checker
-        run: python3 -m unittest dev/test_check_apk.py
+        run: |
+          python3 -m unittest dev/test_check_apk.py \
+            dev/test_check_android_apk.py
 
   # Analysis and widget tests never compile the real app, so a breakage that
   # only shows up at build time (assets, manifest, platform config, codegen)
@@ -87,14 +89,25 @@ jobs:
             exit 1
           fi
           echo "ok: permission present in github flavor, absent from store flavor"
+      - name: Build Android APK (release, github flavor)
+        run: |
+          flutter build apk --release --target-platform android-arm64 \
+            --flavor github
+      - name: Build Android APK (release, store flavor)
+        run: |
+          flutter build apk --release --target-platform android-arm64 \
+            --flavor store --dart-define=ENABLE_IN_APP_UPDATER=false
       # F-Droid rejects an APK whose signing block carries AGP's dependency
       # metadata, and the application ID is what installs over an existing
-      # copy. Both flavors are checked here; release.yml checks the release APK.
+      # copy. Both flavors are checked in debug and release, so the APKs that
+      # ship are guarded before a release tag.
       - name: Assert APK application ID and signing blocks
         run: |
           bash dev/check_android_apk.sh \
             build/app/outputs/flutter-apk/app-github-debug.apk \
-            build/app/outputs/flutter-apk/app-store-debug.apk
+            build/app/outputs/flutter-apk/app-store-debug.apk \
+            build/app/outputs/flutter-apk/app-github-release.apk \
+            build/app/outputs/flutter-apk/app-store-release.apk
 
   # Same unsigned archive as release.yml's ios job, built on every PR so a
   # broken iOS build (bundle id, Xcode project, pods) is found before a
