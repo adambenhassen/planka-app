@@ -1224,6 +1224,48 @@ void main() {
   });
 
   test(
+    'the legacy permission walk leaves a marker so later launches skip it',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final root = await Directory.systemTemp.createTemp('media_walk_marker');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#walk-marker';
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      namespace.createSync(recursive: true);
+      File(p.join(namespace.path, 'legacy.bin')).writeAsStringSync('old');
+      await Process.run('chmod', ['644', p.join(namespace.path, 'legacy.bin')]);
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (ns) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$ns.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/5/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      final marker = File(p.join(namespace.path, '.owner-only'));
+      expect(marker.existsSync(), isTrue);
+      expect(
+        FileStat.statSync(p.join(namespace.path, 'legacy.bin')).mode & 0x1FF,
+        0x180,
+      );
+      expect(FileStat.statSync(marker.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
     'a legacy image cache that cannot be deleted is reported, not swallowed',
     () async {
       if (!Platform.isLinux) return;

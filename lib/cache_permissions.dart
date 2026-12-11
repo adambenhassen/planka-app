@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 
 /// Owner-only permissions for the board and image caches.
 ///
@@ -44,13 +45,56 @@ Future<void> restrictCacheTree(String root) async {
     return;
   }
   await restrictCacheDirectory(root);
+  final directories = <String>[];
+  final files = <String>[];
   await for (final entry in Directory(
     root,
   ).list(recursive: true, followLinks: false)) {
     if (entry is Directory) {
-      await restrictCacheDirectory(entry.path);
+      directories.add(entry.path);
     } else if (entry is File) {
-      await restrictCacheFile(entry.path);
+      files.add(entry.path);
+    }
+  }
+  await _restrictAll(
+    directories,
+    FileSystemEntityType.directory,
+    _ownerDirectoryMode,
+  );
+  await _restrictAll(files, FileSystemEntityType.file, _ownerFileMode);
+}
+
+/// Paths per chmod process. Keeps each command line well under the argument
+/// limit while still avoiding one process per legacy file.
+const _chmodBatchSize = 256;
+
+/// Restricts many entries of one [expected] type. Each entry is type-checked
+/// and mode-checked first, then the ones that need a change share one chmod
+/// process per batch.
+Future<void> _restrictAll(
+  List<String> paths,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final stale = <String>[];
+  for (final path in paths) {
+    final type = await FileSystemEntity.type(path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) continue;
+    if (type != expected) {
+      throw StateError('Cache entry is not the expected type');
+    }
+    if ((await FileStat.stat(path)).mode & _permissionBits != mode) {
+      stale.add(path);
+    }
+  }
+  for (var i = 0; i < stale.length; i += _chmodBatchSize) {
+    final end = min(i + _chmodBatchSize, stale.length);
+    final result = await Process.run('chmod', [
+      mode.toRadixString(8),
+      ...stale.sublist(i, end),
+    ]);
+    if (result.exitCode != 0) {
+      throw StateError('Cache permissions could not be restricted');
     }
   }
 }
@@ -70,5 +114,13 @@ Future<void> _restrict(
   final result = await Process.run('chmod', [mode.toRadixString(8), path]);
   if (result.exitCode != 0) {
     throw StateError('Cache permissions could not be restricted');
+  }
+}
+
+/// Restricts a metadata index at [index] and the sidecar files SQLite creates
+/// beside it. A missing file is a no-op.
+Future<void> restrictCacheIndex(String index) async {
+  for (final suffix in const ['', '-journal', '-wal', '-shm']) {
+    await restrictCacheFile('$index$suffix');
   }
 }

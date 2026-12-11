@@ -373,6 +373,9 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
+/// Written into a namespace once its legacy permission walk has finished.
+const _ownerOnlyMarker = '.owner-only';
+
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 
 /// Image namespace directories already swept for pre-upgrade permissions.
@@ -823,10 +826,17 @@ class AccountImageCacheManager {
     final namespaceDirectory = fileSystem.directory(
       p.join(base.path, namespace),
     );
-    // Caches written by an earlier build kept default permissions. The first
-    // use in this process restricts them; later managers skip the walk.
+    // Caches written by an earlier build kept default permissions. The walk
+    // runs once per namespace: a marker records that it finished, so later
+    // launches skip it. Current builds restrict every entry as it is created,
+    // so nothing new needs the walk.
     if (!_restrictedImageNamespaces.contains(namespaceDirectory.path)) {
-      await restrictCacheTree(namespaceDirectory.path);
+      final marker = p.join(namespaceDirectory.path, _ownerOnlyMarker);
+      if (!await File(marker).exists() &&
+          await namespaceDirectory.exists()) {
+        await restrictCacheTree(namespaceDirectory.path);
+        await writeCacheFile(File(marker), '');
+      }
       _restrictedImageNamespaces.add(namespaceDirectory.path);
     }
     return namespaceDirectory;
@@ -975,9 +985,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<void> _restrictIndex() async {
     final index = _index;
     if (index == null) return;
-    for (final suffix in const ['', '-journal', '-wal', '-shm']) {
-      await restrictCacheFile('$index$suffix');
-    }
+    await restrictCacheIndex(index);
   }
 
   @override

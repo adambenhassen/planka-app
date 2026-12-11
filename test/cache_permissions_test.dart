@@ -75,4 +75,29 @@ void main() {
     await restrictCacheFile(p.join(root.path, 'missing.json'));
     expect(File(p.join(root.path, 'missing.json')).existsSync(), isFalse);
   });
+
+  test(
+    'restrictCacheIndex restricts the index and its SQLite sidecars',
+    () async {
+      if (!posix) return;
+      final index = p.join(root.path, 'planka-images-x.db');
+      final names = ['', '-journal', '-wal', '-shm'];
+      for (final suffix in names) {
+        File('$index$suffix').writeAsStringSync('db');
+        await Process.run('chmod', ['644', '$index$suffix']);
+      }
+
+      await restrictCacheIndex(index);
+
+      for (final suffix in names) {
+        expect(_mode('$index$suffix'), 0x180, reason: suffix); // 0600
+      }
+    },
+  );
+
+  test('restrictCacheIndex skips sidecars that do not exist', () async {
+    final index = p.join(root.path, 'planka-images-y.db');
+    await restrictCacheIndex(index);
+    expect(File(index).existsSync(), isFalse);
+  });
 }
