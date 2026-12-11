@@ -1978,7 +1978,15 @@ class _AccountDirectoryFileSystem implements FileSystem {
     if (canCreateDirectory) {
       final existed = await directory.exists();
       await directory.create(recursive: true);
-      if (!existed) await restrictCacheDirectory(directory.path);
+      if (!existed) {
+        await restrictCacheDirectory(directory.path);
+        // A namespace born here has no legacy entries to sweep, so record that
+        // now. Without the marker the next launch walks every cached file.
+        await writeCacheFile(
+          io.File(p.join(directory.path, _ownerOnlyMarker)),
+          '',
+        );
+      }
     }
     return _LifecycleFile(
       directory.fileSystem,

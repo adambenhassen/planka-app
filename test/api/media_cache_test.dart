@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/cache_lifecycle.dart';
+import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
 
 class _ControlledMediaCache implements BaseCacheManager {
@@ -1261,6 +1262,41 @@ void main() {
         FileStat.statSync(p.join(namespace.path, 'legacy.bin')).mode & 0x1FF,
         0x180,
       );
+      expect(FileStat.statSync(marker.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'a new image namespace is marked owner-only when it is created',
+    () async {
+      if (!cachePermissionsApply) return;
+      final root = await Directory.systemTemp.createTemp('media_new_marker');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#new-marker';
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (ns) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$ns.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/6/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      final marker = File(p.join(namespace.path, '.owner-only'));
+      expect(marker.existsSync(), isTrue);
       expect(FileStat.statSync(marker.path).mode & 0x1FF, 0x180);
     },
   );
