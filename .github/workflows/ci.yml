@@ -88,9 +88,10 @@ jobs:
 
   # Release-mode Linux bundle, packed the same way the release workflow packs
   # it. The smoke run launches the unpacked binary under a virtual display, so
-  # a crash on startup fails the PR rather than the tag.
+  # a crash on startup fails the PR rather than the tag. Pinned to the oldest
+  # supported distro so the bundle never needs a newer glibc than 2.35.
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0

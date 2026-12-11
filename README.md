@@ -74,6 +74,10 @@ sudo apt-get install clang cmake ninja-build pkg-config \
   libgtk-3-dev libsecret-1-dev liblzma-dev
 ```
 
+The release bundle is built on Ubuntu 22.04. It needs glibc 2.35 or newer
+(Ubuntu 22.04 or later) and an x86-64 CPU; it does not run on older glibc
+versions such as Ubuntu 20.04.
+
 Running needs `libgtk-3-0`, `libsecret-1-0`, and `xdg-utils` (which opens
 downloaded attachments). The plugins use these Linux implementations:
 

@@ -114,11 +114,11 @@ jobs:
           ditto -c -k --keepParent "$APP" planka-macos-universal.zip
           gh release upload "$GITHUB_REF_NAME" planka-macos-universal.zip --clobber
 
-  # GTK bundle, unpacked on Linux. Built on ubuntu-latest, so it needs a
-  # recent glibc and GTK 3 at runtime (see README).
+  # GTK bundle, unpacked on Linux. Built on ubuntu-22.04, the same baseline as
+  # ci.yml's build-linux, so it runs on glibc 2.35 and newer with GTK 3 (see README).
   linux:
     needs: create-release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
