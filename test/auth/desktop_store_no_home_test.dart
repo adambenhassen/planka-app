@@ -18,8 +18,7 @@ void main() {
       test('${environment.key} HOME and USERPROFILE write nothing', () async {
         final fallback = _legacyFallbackDir;
         if (fallback.existsSync()) {
-          markTestSkipped('${fallback.path} already exists; not touching it');
-          return;
+          fail('${fallback.path} exists; remove it and rerun');
         }
         addTearDown(() {
           if (fallback.existsSync()) fallback.deleteSync(recursive: true);
@@ -46,8 +45,7 @@ void main() {
           () async {
         final fallback = _legacyFallbackDir;
         if (fallback.existsSync()) {
-          markTestSkipped('${fallback.path} already exists; not touching it');
-          return;
+          fail('${fallback.path} exists; remove it and rerun');
         }
         addTearDown(() {
           if (fallback.existsSync()) fallback.deleteSync(recursive: true);
