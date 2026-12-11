@@ -5,9 +5,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
 
-/// The directory the store used before it refused to run without a home.
-Directory get _legacyFallbackDir =>
-    Directory('${Directory.systemTemp.path}/.planka_app');
+/// Runs [body] with the system temp directory redirected to a fresh fixture
+/// that this test owns. The legacy fallback (`<temp>/.planka_app`) then resolves
+/// inside that fixture, so the shared temp directory is never read or deleted.
+Future<void> _withPrivateSystemTemp(
+  Future<void> Function(Directory tempRoot) body,
+) async {
+  final tempRoot = await Directory.systemTemp.createTemp('planka_no_home');
+  addTearDown(() {
+    if (tempRoot.existsSync()) tempRoot.deleteSync(recursive: true);
+  });
+  await IOOverrides.runZoned(
+    () => body(tempRoot),
+    getSystemTempDirectory: () => tempRoot,
+  );
+}
 
 void main() {
   group('desktop account store without a home directory', () {
@@ -15,53 +27,44 @@ void main() {
       'unset': {},
       'empty': {'HOME': '', 'USERPROFILE': ''},
     }.entries) {
-      test('${environment.key} HOME and USERPROFILE write nothing', () async {
-        final fallback = _legacyFallbackDir;
-        if (fallback.existsSync()) {
-          fail('${fallback.path} exists; remove it and rerun');
-        }
-        addTearDown(() {
-          if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      test('${environment.key} HOME and USERPROFILE write nothing', () {
+        return _withPrivateSystemTemp((tempRoot) async {
+          final store = AccountStore(
+            desktopKeyValueStoreFor(environment.value),
+          );
+          final account = Account(
+            serverUrl: 'https://no-home.example',
+            token: 'no-home-token',
+            userId: 'u1',
+            displayName: 'No Home',
+          );
+
+          await expectLater(
+            store.save([account]),
+            throwsA(isA<AccountStorageUnavailableException>()),
+          );
+
+          expect(tempRoot.listSync(), isEmpty);
         });
-        final store = AccountStore(
-          desktopKeyValueStoreFor(environment.value),
-        );
-        final account = Account(
-          serverUrl: 'https://no-home.example',
-          token: 'no-home-token',
-          userId: 'u1',
-          displayName: 'No Home',
-        );
-
-        await expectLater(
-          store.save([account]),
-          throwsA(isA<AccountStorageUnavailableException>()),
-        );
-
-        expect(fallback.existsSync(), isFalse);
       });
 
       test('${environment.key} HOME and USERPROFILE read no planted accounts',
-          () async {
-        final fallback = _legacyFallbackDir;
-        if (fallback.existsSync()) {
-          fail('${fallback.path} exists; remove it and rerun');
-        }
-        addTearDown(() {
-          if (fallback.existsSync()) fallback.deleteSync(recursive: true);
-        });
-        fallback.createSync();
-        File('${fallback.path}/accounts').writeAsStringSync(
-          '[{"serverUrl":"https://planted.example","token":"planted-token",'
-          '"userId":"u1","displayName":"Planted"}]',
-        );
-        final store = AccountStore(
-          desktopKeyValueStoreFor(environment.value),
-        );
+          () {
+        return _withPrivateSystemTemp((tempRoot) async {
+          final planted = Directory('${tempRoot.path}/.planka_app')
+            ..createSync();
+          File('${planted.path}/accounts').writeAsStringSync(
+            '[{"serverUrl":"https://planted.example","token":"planted-token",'
+            '"userId":"u1","displayName":"Planted"}]',
+          );
+          final store = AccountStore(
+            desktopKeyValueStoreFor(environment.value),
+          );
 
-        expect(await store.load(), isEmpty);
-        expect(await store.readCurrentId(), isNull);
-        expect(await store.loadRemovalFailures(), isEmpty);
+          expect(await store.load(), isEmpty);
+          expect(await store.readCurrentId(), isNull);
+          expect(await store.loadRemovalFailures(), isEmpty);
+        });
       });
     }
 
