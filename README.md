@@ -106,6 +106,16 @@ The line for your file must end in `OK`. `--ignore-missing` skips the entries
 for artifacts you did not download. On macOS, `shasum -a 256 <file>` prints the
 hash to compare with the matching line in `SHA256SUMS`.
 
+On Windows, run this in PowerShell in the same folder:
+
+```powershell
+Get-FileHash -Algorithm SHA256 planka-windows-x64.zip
+```
+
+Compare the `Hash` it prints with the matching line in `SHA256SUMS`. PowerShell
+prints the hash in capitals and the file lists it in lowercase; the two are the
+same when they match.
+
 ## Development
 
 A disposable Planka server for development and fixture recording:
