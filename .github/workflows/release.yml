@@ -188,8 +188,9 @@ jobs:
   # Publish only once every platform artifact is attached. `ios` is included
   # even though its archive is a workflow artifact rather than a release asset:
   # a release must not go public on a head whose iOS build is broken.
-  # The gate also refuses a release without SHA256SUMS, or with any artifact
-  # that SHA256SUMS lists missing from the release.
+  # The gate also refuses a release without SHA256SUMS, with an empty or
+  # malformed SHA256SUMS, or whose assets (SHA256SUMS aside) are not exactly
+  # the artifacts it lists, each listed once.
   publish-release:
     needs: [android, ios, checksums, linux, macos, windows]
     runs-on: ubuntu-latest
@@ -202,7 +203,18 @@ jobs:
           gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' > published.txt
           grep -qxF SHA256SUMS published.txt || { echo "::error::SHA256SUMS is not on the release"; exit 1; }
           gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --clobber
-          while read -r name; do
-            grep -qxF "$name" published.txt || { echo "::error::$name is listed in SHA256SUMS but is not on the release"; exit 1; }
-          done < <(awk '{ print $2 }' SHA256SUMS)
+          [ -s SHA256SUMS ] || { echo "::error::SHA256SUMS is empty"; exit 1; }
+          if grep -qvE '^[0-9a-f]{64}  [^[:space:]/]+$' SHA256SUMS; then
+            echo "::error::SHA256SUMS has a line that is not '<sha256>  <name>'"; exit 1
+          fi
+          awk '{ print $2 }' SHA256SUMS | LC_ALL=C sort > listed.txt
+          if [ -n "$(uniq -d listed.txt)" ]; then
+            echo "::error::SHA256SUMS lists an artifact more than once"; exit 1
+          fi
+          awk '$0 != "SHA256SUMS"' published.txt | LC_ALL=C sort > attached.txt
+          if ! cmp -s attached.txt listed.txt; then
+            echo "::error::SHA256SUMS must list exactly the release's artifacts (< on the release only, > in SHA256SUMS only)"
+            diff attached.txt listed.txt || true
+            exit 1
+          fi
           gh release edit "$GITHUB_REF_NAME" --draft=false
