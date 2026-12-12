@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -170,6 +171,34 @@ void main() {
     await copies().purgeStale();
 
     expect(late.existsSync(), isFalse);
+  });
+
+  test('prepare waits for the legacy scan before it creates a copy', () async {
+    final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      ..writeAsStringSync('pdf');
+    // The scan reads the temp directory only once this is completed.
+    final tempDir = Completer<Directory>();
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () => tempDir.future,
+    );
+
+    final scan = copy.purgeLegacy();
+    var created = false;
+    final prepared = copy.prepare('a2', 'report.pdf').then((path) {
+      created = true;
+      return path;
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(created, isFalse);
+
+    tempDir.complete(temp);
+    final path = await prepared;
+    await scan;
+
+    expect(legacy.existsSync(), isFalse);
+    expect(File(path).existsSync(), isTrue);
+    await copy.close();
   });
 
   test(

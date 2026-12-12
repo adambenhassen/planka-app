@@ -12,9 +12,10 @@ import 'ui/theme/app_theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final container = ProviderContainer();
-  // Before anything can open an attachment, drop copies from earlier runs.
+  final copies = container.read(attachmentCopiesProvider);
+  // Before anything can open an attachment, drop run copies from earlier runs.
   try {
-    await container.read(attachmentCopiesProvider).purgeStale();
+    await copies.purgeRuns();
   } catch (e) {
     developer.log(
       'purging attachment copies failed',
@@ -28,6 +29,17 @@ Future<void> main() async {
   runApp(
     UncontrolledProviderScope(container: container, child: const PlankaApp()),
   );
+  // The shared temp directory is scanned after the first frame. prepare waits
+  // for that scan, so no copy is created before it finishes.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    copies.purgeLegacy().catchError((Object e) {
+      developer.log(
+        'purging legacy attachment copies failed',
+        name: 'attachments',
+        error: e,
+      );
+    });
+  });
 }
 
 class PlankaApp extends ConsumerWidget {

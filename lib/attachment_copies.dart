@@ -69,6 +69,7 @@ class AttachmentCopies {
   final Future<void> Function(FileSystemEntity entry) _deleteEntry;
 
   Future<Directory>? _run;
+  Future<void>? _legacyScan;
   int _opened = 0;
   bool _purgeFailed = false;
 
@@ -77,18 +78,37 @@ class AttachmentCopies {
     return Directory(p.join(support.path, 'opened_attachments'));
   }
 
-  /// Removes the copies of every earlier run that has exited, and the legacy
-  /// copies in the temp directory. Runs that are still alive are left alone.
-  /// Call once at launch, before any attachment is
+  /// Removes the copies of every earlier run that has exited. Runs that are
+  /// still alive are left alone. Call once at launch, before any attachment is
   /// opened. If a stale run cannot be removed, [prepare] refuses to create new
   /// copies for the rest of this run, so the failure is shown when the owner
   /// opens an attachment.
+  ///
+  /// Only this app's own run copies are removed here, so the time before the
+  /// first frame does not grow with the shared temp directory. [purgeLegacy]
+  /// handles that directory, and [prepare] waits for it.
   ///
   /// Purges hold an exclusive lock on a file in the support directory for their
   /// whole run, so two launches never delete the same copy at once. A launch
   /// that finds another launch's purge running waits for it: the lock is only
   /// held for that purge, and the OS frees it when the holder exits.
+  Future<void> purgeRuns() => _underPurgeLock(_purgeRuns);
+
+  /// Removes the legacy copies in the temp directory. Call after the first
+  /// frame. The scan runs once per instance; [prepare] waits for it, and starts
+  /// it if no caller has, so no copy is created before it finishes. A failed
+  /// scan blocks new copies, as a failed [purgeRuns] does.
+  Future<void> purgeLegacy() => _legacyScan ??= _underPurgeLock(_purgeLegacy);
+
+  /// Both purges, in order: the run copies, then the legacy copies.
   Future<void> purgeStale() async {
+    await purgeRuns();
+    await purgeLegacy();
+  }
+
+  /// Runs [purge] while holding the purge lock, queued behind any purge already
+  /// running in this process. A failure blocks new copies in [prepare].
+  Future<void> _underPurgeLock(Future<void> Function() purge) async {
     final earlier = _purgeQueue;
     final done = Completer<void>();
     _purgeQueue = done.future;
@@ -100,8 +120,7 @@ class AttachmentCopies {
         p.join(support.path, _purgeLockName),
       ).open(mode: FileMode.write);
       await purgeLock.lock(FileLock.blockingExclusive);
-      await _purgeRuns();
-      await _purgeLegacy();
+      await purge();
     } catch (_) {
       _purgeFailed = true;
       rethrow;
@@ -219,12 +238,11 @@ class AttachmentCopies {
   /// Throws if the modes cannot be set, so nothing is downloaded into a
   /// readable file.
   Future<String> prepare(String id, String name) async {
-    if (_purgeFailed) {
-      throw FileSystemException(
-        'Earlier attachment copies could not be removed; '
-        'opening attachments is unavailable until the next launch',
-      );
-    }
+    _throwIfPurgeFailed();
+    // Earlier copies are removed before this launch creates its first copy. A
+    // failed scan sets _purgeFailed, which the check below reports.
+    await purgeLegacy().catchError((Object _) {});
+    _throwIfPurgeFailed();
     final run = await _runDir();
     // Each open gets a new directory, so reopening an attachment never
     // truncates a copy that a viewer from an earlier open may still be reading.
@@ -242,6 +260,14 @@ class AttachmentCopies {
     await File(path).create(exclusive: true);
     await _chmod(path, '600');
     return path;
+  }
+
+  void _throwIfPurgeFailed() {
+    if (!_purgeFailed) return;
+    throw FileSystemException(
+      'Earlier attachment copies could not be removed; '
+      'opening attachments is unavailable until the next launch',
+    );
   }
 
   static String _oneComponent(String s) => s.replaceAll(RegExp(r'[/\\]'), '_');
