@@ -1,0 +1,399 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:planka_app/api/planka_api.dart';
+import 'package:planka_app/attachment_copies.dart';
+
+void main() {
+  late Directory support;
+  late Directory temp;
+
+  setUp(() {
+    // Under .dart_tool, not the system temp dir: a copy written under /tmp
+    // must not pass the location checks.
+    final tool = Directory(p.join(Directory.current.path, '.dart_tool'))
+      ..createSync(recursive: true);
+    support = tool.createTempSync('planka-attachment-copies');
+    temp = Directory.systemTemp.createTempSync('planka-temp-dir');
+  });
+
+  tearDown(() {
+    if (support.existsSync()) support.deleteSync(recursive: true);
+    if (temp.existsSync()) temp.deleteSync(recursive: true);
+  });
+
+  AttachmentCopies copies() => AttachmentCopies(
+    supportDirectory: () async => support,
+    temporaryDirectory: () async => temp,
+  );
+
+  int mode(String path) => FileStat.statSync(path).mode & 0x1ff;
+
+  // errno for a non-blocking lock that another process holds, per platform.
+  int contendedErrno() {
+    if (Platform.isWindows) return 33; // ERROR_LOCK_VIOLATION
+    return Platform.isMacOS || Platform.isIOS ? 35 : 11; // EAGAIN
+  }
+
+  // What Windows reports when a file is still open in another app.
+  // ERROR_SHARING_VIOLATION: errno 32.
+  FileSystemException sharingViolation(String path) => FileSystemException(
+    'delete failed',
+    path,
+    OSError('The process cannot access the file', 32),
+  );
+
+  // Makes a finished run on disk: a lock file and the published marker.
+  Directory staleRun(String token) {
+    final root = Directory(p.join(support.path, 'opened_attachments'));
+    final run = Directory(p.join(root.path, 'run-$token'))
+      ..createSync(recursive: true);
+    File(p.join(run.path, '.lock')).createSync();
+    File(p.join(run.path, '.ready')).createSync();
+    File(p.join(run.path, 'planka-a0-old.pdf')).writeAsStringSync('pdf');
+    return run;
+  }
+
+  test(
+    'a copy is 600 inside a 700 directory owned by the user',
+    () async {
+      final path = await copies().prepare('a1', 'report.pdf');
+      final root = p.dirname(path);
+
+      expect(p.isWithin(support.path, path), isTrue);
+      expect(p.isWithin(temp.path, path), isFalse);
+      expect(p.isWithin(Directory.systemTemp.path, path), isFalse);
+      expect(mode(root), 0x1c0); // 0o700
+      expect(mode(path), 0x180); // 0o600
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a downloaded copy keeps 600 and holds the server bytes',
+    () async {
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      server.listen((request) async {
+        request.response.write('pdf-bytes');
+        await request.response.close();
+      });
+      try {
+        final api = PlankaApi('http://127.0.0.1:${server.port}', 'jwt');
+        final path = await copies().prepare('a1', 'report.pdf');
+        await api.download('/attachments/a1/download/report.pdf', path);
+
+        expect(File(path).readAsStringSync(), 'pdf-bytes');
+        expect(mode(path), 0x180); // 0o600
+      } finally {
+        await server.close(force: true);
+      }
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'reopening an attachment writes a new copy and keeps the earlier one',
+    () async {
+      final copy = copies();
+      final first = await copy.prepare('a1', 'report.pdf');
+      File(first).writeAsStringSync('first');
+
+      final second = await copy.prepare('a1', 'report.pdf');
+
+      expect(second, isNot(first));
+      expect(File(first).readAsStringSync(), 'first');
+      expect(mode(second), 0x180); // 0o600
+      expect(mode(p.dirname(second)), 0x1c0); // 0o700
+      await copy.close();
+    },
+  );
+
+  test('a name with path separators stays inside the copy directory', () async {
+    final path = await copies().prepare('a1', '../../escape/../x.pdf');
+
+    expect(p.basename(path), 'planka-a1-.._.._escape_.._x.pdf');
+    expect(p.isWithin(support.path, path), isTrue);
+  });
+
+  test('an id with path separators stays inside its copy directory', () async {
+    final path = await copies().prepare('../../escape', 'x.pdf');
+
+    expect(p.basename(p.dirname(path)), 'open-0');
+    expect(File(path).existsSync(), isTrue);
+    expect(p.isWithin(support.path, path), isTrue);
+  });
+
+  test('purge removes copies of a run that has exited', () async {
+    final earlier = copies();
+    final path = await earlier.prepare('a1', 'report.pdf');
+    File(path).writeAsStringSync('pdf');
+    await earlier.close();
+
+    await copies().purgeStale();
+
+    expect(File(path).existsSync(), isFalse);
+    expect(Directory(p.dirname(path)).existsSync(), isFalse);
+  });
+
+  test('purge keeps copies of a run that is still alive', () async {
+    final live = copies();
+    final path = await live.prepare('a1', 'report.pdf');
+    File(path).writeAsStringSync('pdf');
+
+    await copies().purgeStale();
+
+    expect(File(path).existsSync(), isTrue);
+    await live.close();
+  });
+
+  test('purge removes legacy copies left in the temp directory', () async {
+    // Earlier versions wrote copies here, shared with other local users on Linux.
+    final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      ..writeAsStringSync('pdf');
+    final unrelated = File(p.join(temp.path, 'notes.txt'))
+      ..writeAsStringSync('keep');
+
+    await copies().purgeStale();
+
+    expect(legacy.existsSync(), isFalse);
+    expect(unrelated.existsSync(), isTrue);
+  });
+
+  test(
+    'a legacy copy that cannot be removed stops new copies',
+    () async {
+      final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      // Entries cannot be removed from a directory the owner cannot write to.
+      Process.runSync('chmod', ['500', temp.path]);
+      addTearDown(() => Process.runSync('chmod', ['700', temp.path]));
+      final copy = copies();
+
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(legacy.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows || _isRoot()
+        ? 'needs a non-root POSIX user to make a directory read-only'
+        : false,
+  );
+
+  test(
+    'a legacy copy still open in another app is skipped, not fatal',
+    () async {
+      final held = File(p.join(temp.path, 'planka-a1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) => throw sharingViolation(entry.path),
+      );
+
+      await copy.purgeStale();
+      final path = await copy.prepare('a2', 'report.pdf');
+
+      expect(held.existsSync(), isTrue);
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
+    },
+  );
+
+  test('a stale run still open in another app is skipped, not fatal', () async {
+    final stale = staleRun('held');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) => throw sharingViolation(entry.path),
+    );
+
+    await copy.purgeStale();
+    final path = await copy.prepare('a1', 'report.pdf');
+
+    expect(stale.existsSync(), isTrue);
+    expect(File(path).existsSync(), isTrue);
+    await copy.close();
+  });
+
+  test(
+    'a run partly deleted before a copy was found open is purged later',
+    () async {
+      final stale = staleRun('partial');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          // A recursive delete can remove the marker before it reaches the copy.
+          File(p.join(entry.path, '.ready')).deleteSync();
+          throw sharingViolation(entry.path);
+        },
+      );
+
+      await copy.purgeStale();
+
+      expect(File(p.join(stale.path, '.ready')).existsSync(), isTrue);
+
+      await copies().purgeStale();
+
+      expect(stale.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'purge keeps an update APK that a pending install still needs',
+    () async {
+      // downloadUpdate writes the release APK to the same temp directory.
+      final update = File(p.join(temp.path, 'planka-1.10.6.apk'))
+        ..writeAsStringSync('apk');
+
+      await copies().purgeStale();
+
+      expect(update.existsSync(), isTrue);
+    },
+  );
+
+  test('purge still removes a legacy copy whose name ends in .apk', () async {
+    final legacy = File(p.join(temp.path, 'planka-42-1.0.apk'))
+      ..writeAsStringSync('apk');
+
+    await copies().purgeStale();
+
+    expect(legacy.existsSync(), isFalse);
+  });
+
+  test('purge never follows a legacy link out of the temp directory', () async {
+    final target = File(p.join(support.path, 'target.txt'))
+      ..writeAsStringSync('keep');
+    Link(p.join(temp.path, 'planka-a1-link.pdf')).createSync(target.path);
+
+    await copies().purgeStale();
+
+    expect(target.existsSync(), isTrue);
+  });
+
+  test('purge with no copies yet does nothing', () async {
+    await copies().purgeStale();
+
+    expect(support.existsSync(), isTrue);
+  });
+
+  test(
+    'a stale run that cannot be removed stops new copies',
+    () async {
+      final stale = staleRun('stale');
+      final root = stale.parent;
+      // Entries cannot be removed from a directory the owner cannot write to.
+      Process.runSync('chmod', ['500', root.path]);
+      addTearDown(() => Process.runSync('chmod', ['700', root.path]));
+      final copy = copies();
+
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+    },
+    skip: Platform.isWindows || _isRoot()
+        ? 'needs a non-root POSIX user to make a directory read-only'
+        : false,
+  );
+
+  test('purge skips a run that has no published marker yet', () async {
+    // The run is still being created: its lock file may be unlocked.
+    final run = Directory(p.join(support.path, 'opened_attachments', 'run-new'))
+      ..createSync(recursive: true);
+    File(p.join(run.path, '.lock')).createSync();
+    final copy = File(p.join(run.path, 'planka-a1-report.pdf'))
+      ..writeAsStringSync('pdf');
+
+    await copies().purgeStale();
+
+    expect(copy.existsSync(), isTrue);
+  });
+
+  test('purge skips a run whose lock another process holds', () async {
+    final stale = staleRun('held');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Resource temporarily unavailable', contendedErrno()),
+      ),
+    );
+
+    await copy.purgeStale();
+
+    expect(stale.existsSync(), isTrue);
+  });
+
+  test('two launches purging the same stale run do not fail each other', () async {
+    final stale = staleRun('raced');
+    late AttachmentCopies second;
+    final first = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async {
+        // The second launch purges while this one is between releasing the
+        // run's lock and deleting it, so it finds the same run unlocked.
+        unawaited(second.purgeStale());
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await entry.delete(recursive: true);
+      },
+    );
+    second = copies();
+
+    await expectLater(first.purgeStale(), completes);
+
+    expect(stale.existsSync(), isFalse);
+    final path = await copies().prepare('a1', 'report.pdf');
+    expect(File(path).existsSync(), isTrue);
+  });
+
+  test('purge stops on a lock error that is not contention', () async {
+    final stale = staleRun('broken');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Bad file descriptor', 9), // EBADF
+      ),
+    );
+
+    await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(stale.existsSync(), isTrue);
+  });
+
+  test('copies on iOS and Android never launch chmod', () async {
+    final launched = <String>[];
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      usesPosixModes: () => false,
+      runProcess: (executable, arguments) async {
+        launched.add(executable);
+        return ProcessResult(0, 0, '', '');
+      },
+    );
+
+    final path = await copy.prepare('a1', 'report.pdf');
+
+    expect(File(path).existsSync(), isTrue);
+    expect(launched, isEmpty);
+  });
+}
+
+bool _isRoot() =>
+    !Platform.isWindows &&
+    Process.runSync('id', ['-u']).stdout.toString().trim() == '0';

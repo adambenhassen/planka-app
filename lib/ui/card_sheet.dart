@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../api/models.dart';
+import '../attachment_copies.dart';
 import '../api/planka_api.dart';
 import 'custom_fields_manager_sheet.dart';
 import '../auth/auth_providers.dart';
@@ -184,18 +184,14 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     _runDetached(messenger, errorColor, run);
   }
 
-  /// Downloads an attachment to the temp dir (cookie-authenticated, root-level
-  /// download route) and opens it with the platform default app.
+  /// Downloads an attachment to an owner-only copy (cookie-authenticated,
+  /// root-level download route) and opens it with the platform default app.
   Future<void> _openAttachment(
     AppLocalizations l10n,
     PlankaApi api,
     PlankaAttachment a,
   ) async {
-    final dir = await getTemporaryDirectory();
-    // Attachment names are user-supplied; strip path separators so they can't
-    // escape the temp directory.
-    final safeName = a.name.replaceAll(RegExp(r'[/\\]'), '_');
-    final path = '${dir.path}/planka-${a.id}-$safeName';
+    final path = await ref.read(attachmentCopiesProvider).prepare(a.id, a.name);
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,
