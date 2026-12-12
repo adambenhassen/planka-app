@@ -100,4 +100,36 @@ void main() {
     await restrictCacheIndex(index);
     expect(File(index).existsSync(), isFalse);
   });
+
+  test('a file removed before its chmod does not fail the restriction', () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'vanishing.json'))
+      ..writeAsStringSync('{}');
+    await Process.run('chmod', ['644', file.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      file.deleteSync();
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(restrictCacheFile(file.path), completes);
+    expect(file.existsSync(), isFalse);
+  });
+
+  test('a batch chmod that loses one file still restricts the others', () async {
+    if (!posix) return;
+    final gone = File(p.join(root.path, 'gone.json'))..writeAsStringSync('{}');
+    final kept = File(p.join(root.path, 'kept.json'))..writeAsStringSync('{}');
+    await Process.run('chmod', ['644', gone.path, kept.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      if (gone.existsSync()) gone.deleteSync();
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(restrictCacheTree(root.path), completes);
+    expect(_mode(kept.path), 0x180);
+  });
 }

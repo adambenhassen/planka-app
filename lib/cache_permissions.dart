@@ -89,13 +89,7 @@ Future<void> _restrictAll(
   }
   for (var i = 0; i < stale.length; i += _chmodBatchSize) {
     final end = min(i + _chmodBatchSize, stale.length);
-    final result = await Process.run('chmod', [
-      mode.toRadixString(8),
-      ...stale.sublist(i, end),
-    ]);
-    if (result.exitCode != 0) {
-      throw StateError('Cache permissions could not be restricted');
-    }
+    await _chmod(stale.sublist(i, end), expected, mode);
   }
 }
 
@@ -111,10 +105,43 @@ Future<void> _restrict(
     throw StateError('Cache entry is not the expected type');
   }
   if ((await FileStat.stat(path)).mode & _permissionBits == mode) return;
-  final result = await Process.run('chmod', [mode.toRadixString(8), path]);
-  if (result.exitCode != 0) {
-    throw StateError('Cache permissions could not be restricted');
+  await _chmod([path], expected, mode);
+}
+
+/// Runs chmod. Tests replace it to remove a path between the stat and the
+/// change, the race that [_chmod] must tolerate.
+Future<ProcessResult> Function(String executable, List<String> arguments)
+chmodProcess = Process.run;
+
+/// chmod fails the whole call when one path disappears after it was checked,
+/// although it still changes the others. A path that is gone, or already has
+/// [mode], counts as restricted. Anything else is a real failure.
+Future<void> _chmod(
+  List<String> paths,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final result = await chmodProcess('chmod', [
+    mode.toRadixString(8),
+    ...paths,
+  ]);
+  if (result.exitCode == 0) return;
+  for (final path in paths) {
+    if (!await _isRestricted(path, expected, mode)) {
+      throw StateError('Cache permissions could not be restricted');
+    }
   }
+}
+
+Future<bool> _isRestricted(
+  String path,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return true;
+  if (type != expected) return false;
+  return (await FileStat.stat(path)).mode & _permissionBits == mode;
 }
 
 /// Restricts a metadata index at [index] and the sidecar files SQLite creates

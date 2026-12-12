@@ -150,6 +150,15 @@ void main() {
     expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
   });
 
+  test('a board write restricts the application support base', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    await chmod('755', dir.path);
+
+    await cache.put('k', env('hello'));
+
+    expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
+  });
+
   test('get returns null on a miss and on a corrupt entry', () async {
     expect(await cache.get('missing'), isNull);
     final encoded = base64Url.encode(utf8.encode('bad'));

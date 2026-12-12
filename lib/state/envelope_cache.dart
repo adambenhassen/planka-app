@@ -85,6 +85,10 @@ class EnvelopeCache {
     bool requireBackupExclusion = false,
   }) async {
     final base = await _baseDirectory();
+    // The base is created here at the default mode unless restricted first,
+    // so the board cache does not depend on the image cache having run.
+    await base.create(recursive: true);
+    await restrictCacheDirectory(base.path);
     final root = Directory('${base.path}/$name');
     final rootExisted = await root.exists();
     await root.create(recursive: true);

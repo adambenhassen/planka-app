@@ -1267,6 +1267,99 @@ void main() {
   );
 
   test(
+    'a namespace with the owner-only marker is not walked again',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final root = await Directory.systemTemp.createTemp('media_marker_skip');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#marker-skip';
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      )..createSync(recursive: true);
+      File(p.join(namespace.path, '.owner-only')).writeAsStringSync('');
+      final legacy = File(p.join(namespace.path, 'legacy.bin'))
+        ..writeAsStringSync('old');
+      await Process.run('chmod', ['644', legacy.path]);
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (ns) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$ns.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/8/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4); // 0644
+    },
+  );
+
+  test(
+    'purging an account on Linux empties the default cache in application support',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await Directory.systemTemp.createTemp('media_default_purge');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final temporary = Directory(p.join(root.path, 'tmp'))..createSync();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      const account = 'https://planka.example#default-purge';
+      const imageUrl = 'https://planka.example/attachments/9/cover.png';
+      final namespace = Directory(
+        p.join(
+          support.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+
+      final cached = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+      expect(cached.existsSync(), isTrue);
+      expect(cached.path, startsWith(namespace.path));
+
+      await cache.purgeAccount(account);
+
+      expect(cached.existsSync(), isFalse);
+      if (namespace.existsSync()) {
+        expect(
+          namespace
+              .listSync(recursive: true, followLinks: false)
+              .whereType<File>()
+              .toList(),
+          isEmpty,
+        );
+      }
+      expect(temporary.listSync(recursive: true), isEmpty);
+    },
+  );
+
+  test(
     'a new image namespace is marked owner-only when it is created',
     () async {
       if (!cachePermissionsApply) return;
