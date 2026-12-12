@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -331,6 +332,47 @@ void main() {
 
     expect(stale.existsSync(), isTrue);
   });
+
+  test(
+    'purge waits for a purge another process is running',
+    () async {
+      // A real file lock held by another process: the child takes an fcntl
+      // lock, the same kind the app takes, and releases it when stdin closes.
+      final holder = await Process.start('python3', [
+        '-c',
+        'import fcntl, sys\n'
+            'f = open(sys.argv[1], "w")\n'
+            'fcntl.lockf(f, fcntl.LOCK_EX)\n'
+            'print("locked", flush=True)\n'
+            'sys.stdin.read()\n',
+        p.join(support.path, '.attachment_purge.lock'),
+      ]);
+      addTearDown(holder.kill);
+      final locked = await holder.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first;
+      expect(locked, 'locked');
+
+      final stale = staleRun('contended');
+      final copy = copies();
+      var finished = false;
+      final purge = copy.purgeStale().then((_) => finished = true);
+
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(finished, isFalse);
+
+      await holder.stdin.close();
+      expect(await holder.exitCode, 0);
+      await purge;
+
+      expect(stale.existsSync(), isFalse);
+      final path = await copy.prepare('a1', 'report.pdf');
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'the child uses a POSIX fcntl lock' : false,
+  );
 
   test('two launches purging the same stale run do not fail each other', () async {
     final stale = staleRun('raced');

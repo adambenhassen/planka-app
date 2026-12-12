@@ -85,7 +85,9 @@ class AttachmentCopies {
   /// opens an attachment.
   ///
   /// Purges hold an exclusive lock on a file in the support directory for their
-  /// whole run, so two launches never delete the same copy at once.
+  /// whole run, so two launches never delete the same copy at once. A launch
+  /// that finds another launch's purge running waits for it: the lock is only
+  /// held for that purge, and the OS frees it when the holder exits.
   Future<void> purgeStale() async {
     final earlier = _purgeQueue;
     final done = Completer<void>();
@@ -97,7 +99,7 @@ class AttachmentCopies {
       purgeLock = await File(
         p.join(support.path, _purgeLockName),
       ).open(mode: FileMode.write);
-      await purgeLock.lock(FileLock.exclusive);
+      await purgeLock.lock(FileLock.blockingExclusive);
       await _purgeRuns();
       await _purgeLegacy();
     } catch (_) {
