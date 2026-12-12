@@ -10,6 +10,8 @@ permissions:
 jobs:
   # Create the GitHub Release as a draft; platform jobs upload their
   # artifacts to it and the publish job flips it public once all succeed.
+  # A job that writes assets first checks the release is still a draft, so a
+  # rerun after publication cannot replace a public asset under a stale SHA256SUMS.
   create-release:
     runs-on: ubuntu-latest
     steps:
@@ -28,6 +30,13 @@ jobs:
     needs: create-release
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -97,6 +106,13 @@ jobs:
     needs: create-release
     runs-on: macos-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -120,6 +136,13 @@ jobs:
     needs: create-release
     runs-on: ubuntu-22.04
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -145,6 +168,14 @@ jobs:
     needs: create-release
     runs-on: windows-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $draft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft
+          if ($draft -ne 'true') { Write-Output "::error::$env:GITHUB_REF_NAME is published; its assets are not replaced"; exit 1 }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -170,6 +201,13 @@ jobs:
     needs: [android, linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - name: Write and attach SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
