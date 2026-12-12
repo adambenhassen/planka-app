@@ -161,25 +161,11 @@ void main() {
     expect(unrelated.existsSync(), isTrue);
   });
 
-  test('a later launch does not rescan the temp directory', () async {
+  test('every launch removes legacy copies that predate it', () async {
     await copies().purgeStale();
-    // Written by an earlier build after the first launch finished its scan.
+    // An older build that was still running wrote this after the last launch.
     final late = File(p.join(temp.path, 'planka-a1-late.pdf'))
       ..writeAsStringSync('pdf');
-
-    await copies().purgeStale();
-
-    expect(late.existsSync(), isTrue);
-  });
-
-  test('a launch after the last temp scan is a day old scans again', () async {
-    await copies().purgeStale();
-    // An older build that was still running wrote this after the scan.
-    final late = File(p.join(temp.path, 'planka-a1-late.pdf'))
-      ..writeAsStringSync('pdf');
-    File(
-      p.join(support.path, '.legacy_purged'),
-    ).setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 25)));
 
     await copies().purgeStale();
 

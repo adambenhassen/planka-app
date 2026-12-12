@@ -44,15 +44,6 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
-  /// Marker in the support directory, written when a legacy scan finishes with
-  /// nothing left to retry. Its modification time is the end of that scan.
-  static const _legacyDoneName = '.legacy_purged';
-
-  /// How long a finished legacy scan is trusted. An older build that is still
-  /// running can write a copy after a scan, so the scan repeats once the marker
-  /// is this old: such a copy is removed within about a day, not never.
-  static const _legacyScanInterval = Duration(hours: 24);
-
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
 
@@ -110,10 +101,7 @@ class AttachmentCopies {
       ).open(mode: FileMode.write);
       await purgeLock.lock(FileLock.blockingExclusive);
       await _purgeRuns();
-      final marker = File(p.join(support.path, _legacyDoneName));
-      if (await _legacyScanDue(marker) && await _purgeLegacy()) {
-        await marker.writeAsString(DateTime.now().toIso8601String());
-      }
+      await _purgeLegacy();
     } catch (_) {
       _purgeFailed = true;
       rethrow;
@@ -161,15 +149,6 @@ class AttachmentCopies {
     }
   }
 
-  /// Whether the temp directory must be scanned: no finished scan is recorded,
-  /// or the recorded one is a day old. A marker dated in the future, from a
-  /// clock that has since moved back, counts as due.
-  Future<bool> _legacyScanDue(File marker) async {
-    if (!await marker.exists()) return true;
-    final age = DateTime.now().difference((await marker.stat()).modified);
-    return age < Duration.zero || age >= _legacyScanInterval;
-  }
-
   /// Puts back the marker that a failed recursive delete may have removed.
   /// Without it, every later launch skips the rest of the run for good.
   Future<void> _restoreMarker(Directory run) async {
@@ -182,16 +161,11 @@ class AttachmentCopies {
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
   /// touched, never an update APK, and links are never followed. A file another
   /// user owns is not this app's to remove, so it is skipped. A copy another
-  /// app still has open is skipped too, and returns false so the next launch
-  /// scans again. Any other failure stops the purge, as for run copies, so
-  /// stale data is not left unnoticed.
-  ///
-  /// Returns true when no copy was left to retry, so the caller can stop
-  /// walking the temp directory on later launches.
-  Future<bool> _purgeLegacy() async {
+  /// app still has open is skipped too. Any other failure stops the purge, as
+  /// for run copies, so stale data is not left unnoticed.
+  Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
-    if (!await temp.exists()) return true;
-    var complete = true;
+    if (!await temp.exists()) return;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
@@ -200,15 +174,10 @@ class AttachmentCopies {
       try {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
-        if (_isForeignOwned(e)) continue;
-        if (_isSharingViolation(e)) {
-          complete = false;
-          continue;
-        }
+        if (_isForeignOwned(e) || _isSharingViolation(e)) continue;
         rethrow;
       }
     }
-    return complete;
   }
 
   /// Whether [e] is `EPERM` from deleting a file: the sticky shared `/tmp`
