@@ -11,10 +11,10 @@ import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Image caches that earlier Linux builds left under /tmp. Awaited so the
-  // world-readable copies are gone before the first frame; the purge logs its
-  // own failures and never throws.
-  await purgeLegacyLinuxImageCache();
+  // Image caches that earlier Linux builds left under /tmp. Not awaited so a
+  // slow delete never holds the first frame; the purge logs its own failures
+  // and never throws.
+  unawaited(purgeLegacyLinuxImageCache());
   final container = ProviderContainer();
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.

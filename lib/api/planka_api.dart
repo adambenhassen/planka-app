@@ -424,10 +424,10 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
   }
 }
 
-/// Runs [removeLegacyImageCache] for the platform's legacy location. Awaited
-/// at startup so the purge has finished before the first frame. Safe to call
-/// on every launch: after the first successful pass there is nothing left to
-/// delete. A failure is logged here and retried on the next launch.
+/// Runs [removeLegacyImageCache] for the platform's legacy location. Started
+/// without awaiting at startup so it does not hold the first frame. Safe to
+/// call on every launch: after the first successful pass there is nothing
+/// left to delete. A failure is logged here and retried on the next launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
   try {
