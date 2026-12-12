@@ -20,6 +20,9 @@ final envelopeCacheProvider = Provider<EnvelopeCache>(
 
 const _iosBackupChannel = MethodChannel('app.planka/envelope_cache_backup');
 
+/// Written into a cache root once its legacy permission walk has finished.
+const _ownerOnlyMarker = '.owner-only';
+
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
 /// servers never see each other's data.
@@ -94,10 +97,14 @@ class EnvelopeCache {
     await root.create(recursive: true);
     if (!rootExisted) await restrictCacheDirectory(root.path);
     if (!_restrictedRoots.contains(root.path)) {
-      // The first use in this process restricts what an earlier build wrote
-      // with default permissions. Later calls leave modes alone, so only
-      // directories created from here on are restricted at creation.
-      await restrictCacheTree(root.path);
+      // The first use of a root restricts what an earlier build wrote with
+      // default permissions. A marker records that the walk finished, so later
+      // launches skip it. Current builds restrict each entry as it is created.
+      final marker = File('${root.path}/$_ownerOnlyMarker');
+      if (!await marker.exists()) {
+        await restrictCacheTree(root.path);
+        await writeCacheFile(marker, '');
+      }
       _restrictedRoots.add(root.path);
     }
     if (!await _excludeFromBackup(root) && requireBackupExclusion) {
@@ -141,10 +148,7 @@ class EnvelopeCache {
   Future<void> put(String key, Envelope env) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
-      await _serializeKeyOperation(
-        key,
-        () => _putWithLease(key, env, lease),
-      );
+      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
       lease.ensureOpen();
     } finally {
       lease.release();
@@ -152,8 +156,7 @@ class EnvelopeCache {
   }
 
   /// Version of the last successful full replacement written for [key].
-  int replacementGeneration(String key) =>
-      _replacementGenerations[key] ?? 0;
+  int replacementGeneration(String key) => _replacementGenerations[key] ?? 0;
 
   bool isGenerationCurrent(String key, int generation) =>
       replacementGeneration(key) == generation;
@@ -205,10 +208,7 @@ class EnvelopeCache {
   /// Deletes [key] only when no newer full server response replaced it.
   /// Writes and deletes for a key are serialized so a later replacement write
   /// cannot be removed by this denial's delayed file operations.
-  Future<bool> deleteIfUnchanged(
-    String key,
-    int expectedGeneration,
-  ) async {
+  Future<bool> deleteIfUnchanged(String key, int expectedGeneration) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
       return await _serializeKeyOperation(key, () async {
@@ -511,10 +511,7 @@ class EnvelopeCache {
       try {
         final env = await fetch();
         lease.ensureOpen();
-        await _serializeKeyOperation(
-          key,
-          () => _putWithLease(key, env, lease),
-        );
+        await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
         lease.ensureOpen();
         return env;
       } catch (e, s) {
@@ -541,10 +538,7 @@ class EnvelopeCache {
     try {
       final env = await fetch();
       lease.ensureOpen();
-      await _serializeKeyOperation(
-        key,
-        () => _putWithLease(key, env, lease),
-      );
+      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
       lease.ensureOpen();
       return env;
     } finally {
@@ -622,10 +616,7 @@ class EnvelopeCache {
   /// at that path is treated as fail-closed too, because a blocked marker
   /// write must never make stale content readable again.
   Future<bool> _markerExists(File marker) async {
-    return await FileSystemEntity.type(
-          marker.path,
-          followLinks: false,
-        ) !=
+    return await FileSystemEntity.type(marker.path, followLinks: false) !=
         FileSystemEntityType.notFound;
   }
 
