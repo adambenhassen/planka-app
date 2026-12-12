@@ -45,8 +45,9 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     const channel = MethodChannel('app.planka/envelope_cache_backup');
     final excludedPaths = <String>[];
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance
+        .defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'excludeFromBackup');
       excludedPaths.add(call.arguments as String);
@@ -63,42 +64,38 @@ void main() {
 
     expect(excludedPaths, contains('${dir.path}/envelope_cache'));
     expect(excludedPaths, contains('${dir.path}/envelope_cache_invalidations'));
-    expect(
-      excludedPaths,
-      contains('${dir.path}/envelope_cache_delete_intents'),
-    );
+    expect(excludedPaths, contains('${dir.path}/envelope_cache_delete_intents'));
     expect(excludedPaths, contains('${dir.path}/envelope_cache_fail_closed'));
   });
 
-  test(
-    'iOS backup exclusion failure does not hide a cached envelope',
-    () async {
-      TestWidgetsFlutterBinding.ensureInitialized();
-      await cache.put('k', env('offline'));
+  test('iOS backup exclusion failure does not hide a cached envelope', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await cache.put('k', env('offline'));
 
-      const channel = MethodChannel('app.planka/envelope_cache_backup');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        throw PlatformException(code: 'backup-exclusion-failed');
-      });
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      addTearDown(() {
-        debugDefaultTargetPlatformOverride = null;
-        messenger.setMockMethodCallHandler(channel, null);
-      });
+    const channel = MethodChannel('app.planka/envelope_cache_backup');
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance
+        .defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'backup-exclusion-failed');
+    });
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
 
-      expect((await cache.get('k'))!.item['name'], 'offline');
-    },
-  );
+    expect((await cache.get('k'))!.item['name'], 'offline');
+  });
 
   test(
     'iOS backup exclusion failure skips cache writes but keeps fetched data',
     () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('app.planka/envelope_cache_backup');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final messenger = TestDefaultBinaryMessengerBinding
+          .instance
+          .defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         throw PlatformException(code: 'backup-exclusion-failed');
       });
@@ -139,23 +136,19 @@ void main() {
     expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
   });
 
-  test(
-    'an existing world-readable envelope is restricted on first use',
-    () async {
-      if (Platform.isWindows) return;
-      final bucket = Directory('${dir.path}/envelope_cache/unscoped')
-        ..createSync(recursive: true);
-      final legacy = File('${bucket.path}/legacy.json')
-        ..writeAsStringSync('{}');
-      await chmod('755', bucket.path);
-      await chmod('644', legacy.path);
+  test('an existing world-readable envelope is restricted on first use', () async {
+    if (Platform.isWindows) return;
+    final bucket = Directory('${dir.path}/envelope_cache/unscoped')
+      ..createSync(recursive: true);
+    final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
+    await chmod('755', bucket.path);
+    await chmod('644', legacy.path);
 
-      await cache.put('k', env('hello'));
+    await cache.put('k', env('hello'));
 
-      expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
-      expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
-    },
-  );
+    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+  });
 
   test('the legacy sweep leaves a marker so later launches skip it', () async {
     if (Platform.isWindows) return;
@@ -458,66 +451,72 @@ void main() {
   );
 
   for (final marker in const ['pending', 'failed', 'invalidated']) {
-    test('a blocked .$marker marker fails closed live and cold', () async {
-      if (Platform.isWindows) return;
-      final account = 'https://planka.example#blocked-$marker-marker';
-      final otherAccount =
-          'https://planka.example#other-blocked-$marker-marker';
-      final key = '$account-projects';
-      final otherKey = '$otherAccount-projects';
-      await cache.put(key, env('stale'));
-      await cache.put(otherKey, env('other'));
+    test(
+      'a blocked .$marker marker fails closed live and cold',
+      () async {
+        if (Platform.isWindows) return;
+        final account = 'https://planka.example#blocked-$marker-marker';
+        final otherAccount =
+            'https://planka.example#other-blocked-$marker-marker';
+        final key = '$account-projects';
+        final otherKey = '$otherAccount-projects';
+        await cache.put(key, env('stale'));
+        await cache.put(otherKey, env('other'));
 
-      final accountHash = sha256.convert(utf8.encode(account));
-      final keyHash = sha256.convert(utf8.encode(key));
-      final current = File(
-        '${dir.path}/envelope_cache/account-$accountHash/$keyHash.json',
-      );
-      final markerPaths = <String, File>{
-        'pending': File(
-          '${dir.path}/envelope_cache_delete_intents/account-$accountHash/$keyHash.pending',
-        ),
-        'failed': File(
-          '${dir.path}/envelope_cache_fail_closed/account-$accountHash/$keyHash.failed',
-        ),
-        'invalidated': File(
-          '${dir.path}/envelope_cache_invalidations/account-$accountHash/$keyHash.invalidated',
-        ),
-      };
-      final blocked = Directory(markerPaths[marker]!.path);
-      await blocked.create(recursive: true);
-      await chmod('0555', current.parent.path);
-
-      try {
-        await expectLater(
-          cache.delete(key),
-          throwsA(isA<CachePurgeException>()),
+        final accountHash = sha256.convert(utf8.encode(account));
+        final keyHash = sha256.convert(utf8.encode(key));
+        final current = File(
+          '${dir.path}/envelope_cache/account-$accountHash/$keyHash.json',
         );
-        // The target remains, while any regular fallback markers are
-        // removed so the non-file path under test is the only obstruction.
-        for (final entry in markerPaths.entries) {
-          if (entry.key == marker) continue;
-          if (await entry.value.exists()) await entry.value.delete();
-        }
+        final markerPaths = <String, File>{
+          'pending': File(
+            '${dir.path}/envelope_cache_delete_intents/account-$accountHash/$keyHash.pending',
+          ),
+          'failed': File(
+            '${dir.path}/envelope_cache_fail_closed/account-$accountHash/$keyHash.failed',
+          ),
+          'invalidated': File(
+            '${dir.path}/envelope_cache_invalidations/account-$accountHash/$keyHash.invalidated',
+          ),
+        };
+        final blocked = Directory(markerPaths[marker]!.path);
+        await blocked.create(recursive: true);
+        await chmod('0555', current.parent.path);
 
-        expect(await current.exists(), isTrue);
-        for (final entry in markerPaths.entries) {
-          expect(
-            await FileSystemEntity.type(entry.value.path, followLinks: false),
-            entry.key == marker
-                ? FileSystemEntityType.directory
-                : FileSystemEntityType.notFound,
+        try {
+          await expectLater(
+            cache.delete(key),
+            throwsA(isA<CachePurgeException>()),
           );
-        }
-        expect(await cache.get(key), isNull);
+          // The target remains, while any regular fallback markers are
+          // removed so the non-file path under test is the only obstruction.
+          for (final entry in markerPaths.entries) {
+            if (entry.key == marker) continue;
+            if (await entry.value.exists()) await entry.value.delete();
+          }
 
-        final cold = EnvelopeCache(directory: dir);
-        expect(await cold.get(key), isNull);
-        expect((await cold.get(otherKey))!.item['name'], 'other');
-      } finally {
-        await chmod('0755', current.parent.path);
-      }
-    });
+          expect(await current.exists(), isTrue);
+          for (final entry in markerPaths.entries) {
+            expect(
+              await FileSystemEntity.type(
+                entry.value.path,
+                followLinks: false,
+              ),
+              entry.key == marker
+                  ? FileSystemEntityType.directory
+                  : FileSystemEntityType.notFound,
+            );
+          }
+          expect(await cache.get(key), isNull);
+
+          final cold = EnvelopeCache(directory: dir);
+          expect(await cold.get(key), isNull);
+          expect((await cold.get(otherKey))!.item['name'], 'other');
+        } finally {
+          await chmod('0755', current.parent.path);
+        }
+      },
+    );
   }
 
   test(

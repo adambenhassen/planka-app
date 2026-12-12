@@ -148,7 +148,10 @@ class EnvelopeCache {
   Future<void> put(String key, Envelope env) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
-      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
+      await _serializeKeyOperation(
+        key,
+        () => _putWithLease(key, env, lease),
+      );
       lease.ensureOpen();
     } finally {
       lease.release();
@@ -156,7 +159,8 @@ class EnvelopeCache {
   }
 
   /// Version of the last successful full replacement written for [key].
-  int replacementGeneration(String key) => _replacementGenerations[key] ?? 0;
+  int replacementGeneration(String key) =>
+      _replacementGenerations[key] ?? 0;
 
   bool isGenerationCurrent(String key, int generation) =>
       replacementGeneration(key) == generation;
@@ -208,7 +212,10 @@ class EnvelopeCache {
   /// Deletes [key] only when no newer full server response replaced it.
   /// Writes and deletes for a key are serialized so a later replacement write
   /// cannot be removed by this denial's delayed file operations.
-  Future<bool> deleteIfUnchanged(String key, int expectedGeneration) async {
+  Future<bool> deleteIfUnchanged(
+    String key,
+    int expectedGeneration,
+  ) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
       return await _serializeKeyOperation(key, () async {
@@ -511,7 +518,10 @@ class EnvelopeCache {
       try {
         final env = await fetch();
         lease.ensureOpen();
-        await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
+        await _serializeKeyOperation(
+          key,
+          () => _putWithLease(key, env, lease),
+        );
         lease.ensureOpen();
         return env;
       } catch (e, s) {
@@ -538,7 +548,10 @@ class EnvelopeCache {
     try {
       final env = await fetch();
       lease.ensureOpen();
-      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
+      await _serializeKeyOperation(
+        key,
+        () => _putWithLease(key, env, lease),
+      );
       lease.ensureOpen();
       return env;
     } finally {
@@ -616,7 +629,10 @@ class EnvelopeCache {
   /// at that path is treated as fail-closed too, because a blocked marker
   /// write must never make stale content readable again.
   Future<bool> _markerExists(File marker) async {
-    return await FileSystemEntity.type(marker.path, followLinks: false) !=
+    return await FileSystemEntity.type(
+          marker.path,
+          followLinks: false,
+        ) !=
         FileSystemEntityType.notFound;
   }
 
