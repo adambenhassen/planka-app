@@ -115,10 +115,21 @@ class AttachmentCopies {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
         // The default app still has a copy open. It is removed at a later launch.
-        if (_isSharingViolation(e)) continue;
+        if (_isSharingViolation(e)) {
+          await _restoreMarker(entry);
+          continue;
+        }
         rethrow;
       }
     }
+  }
+
+  /// Puts back the marker that a failed recursive delete may have removed.
+  /// Without it, every later launch skips the rest of the run for good.
+  Future<void> _restoreMarker(Directory run) async {
+    if (!await run.exists()) return;
+    final marker = File(p.join(run.path, _readyName));
+    if (!await marker.exists()) await marker.create();
   }
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
@@ -195,14 +206,20 @@ class AttachmentCopies {
     final copyDir = Directory(p.join(run.path, 'open-${_opened++}'));
     await copyDir.create();
     await _chmod(copyDir.path, '700');
-    // Attachment names are user-supplied; strip path separators so they can't
-    // escape the copy directory.
-    final safeName = name.replaceAll(RegExp(r'[/\\]'), '_');
-    final path = p.join(copyDir.path, 'planka-$id-$safeName');
+    // Attachment ids and names are user-supplied; strip path separators so they
+    // can't escape the copy directory.
+    final safeId = _oneComponent(id);
+    final safeName = _oneComponent(name);
+    final path = p.join(copyDir.path, 'planka-$safeId-$safeName');
+    if (!p.isWithin(copyDir.path, path)) {
+      throw FileSystemException('copy would leave its directory', path);
+    }
     await File(path).create(exclusive: true);
     await _chmod(path, '600');
     return path;
   }
+
+  static String _oneComponent(String s) => s.replaceAll(RegExp(r'[/\\]'), '_');
 
   Future<Directory> _runDir() {
     return _run ??= _createRun().catchError((Object e) {

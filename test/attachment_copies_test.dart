@@ -92,25 +92,35 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
-  test('reopening an attachment writes a new copy and keeps the earlier one',
-      () async {
-    final copy = copies();
-    final first = await copy.prepare('a1', 'report.pdf');
-    File(first).writeAsStringSync('first');
+  test(
+    'reopening an attachment writes a new copy and keeps the earlier one',
+    () async {
+      final copy = copies();
+      final first = await copy.prepare('a1', 'report.pdf');
+      File(first).writeAsStringSync('first');
 
-    final second = await copy.prepare('a1', 'report.pdf');
+      final second = await copy.prepare('a1', 'report.pdf');
 
-    expect(second, isNot(first));
-    expect(File(first).readAsStringSync(), 'first');
-    expect(mode(second), 0x180); // 0o600
-    expect(mode(p.dirname(second)), 0x1c0); // 0o700
-    await copy.close();
-  });
+      expect(second, isNot(first));
+      expect(File(first).readAsStringSync(), 'first');
+      expect(mode(second), 0x180); // 0o600
+      expect(mode(p.dirname(second)), 0x1c0); // 0o700
+      await copy.close();
+    },
+  );
 
   test('a name with path separators stays inside the copy directory', () async {
     final path = await copies().prepare('a1', '../../escape/../x.pdf');
 
     expect(p.basename(path), 'planka-a1-.._.._escape_.._x.pdf');
+    expect(p.isWithin(support.path, path), isTrue);
+  });
+
+  test('an id with path separators stays inside its copy directory', () async {
+    final path = await copies().prepare('../../escape', 'x.pdf');
+
+    expect(p.basename(p.dirname(path)), 'open-0');
+    expect(File(path).existsSync(), isTrue);
     expect(p.isWithin(support.path, path), isTrue);
   });
 
@@ -207,6 +217,30 @@ void main() {
     expect(File(path).existsSync(), isTrue);
     await copy.close();
   });
+
+  test(
+    'a run partly deleted before a copy was found open is purged later',
+    () async {
+      final stale = staleRun('partial');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          // A recursive delete can remove the marker before it reaches the copy.
+          File(p.join(entry.path, '.ready')).deleteSync();
+          throw sharingViolation(entry.path);
+        },
+      );
+
+      await copy.purgeStale();
+
+      expect(File(p.join(stale.path, '.ready')).existsSync(), isTrue);
+
+      await copies().purgeStale();
+
+      expect(stale.existsSync(), isFalse);
+    },
+  );
 
   test(
     'purge keeps an update APK that a pending install still needs',
