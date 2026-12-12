@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
@@ -393,6 +395,40 @@ void main() {
   });
 
   test(
+    'purge skips a run whose real lock another process holds',
+    () async {
+      final stale = staleRun('locked');
+      // A child process takes the run's lock the way a live app does, and keeps
+      // it until stdin closes.
+      final holder = await Process.start('python3', [
+        '-c',
+        'import fcntl, sys\n'
+            'f = open(sys.argv[1], "w")\n'
+            'fcntl.lockf(f, fcntl.LOCK_EX)\n'
+            'print("locked", flush=True)\n'
+            'sys.stdin.read()\n',
+        p.join(stale.path, '.lock'),
+      ]);
+      addTearDown(holder.kill);
+      final locked = await holder.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first;
+      expect(locked, 'locked');
+
+      await copies().purgeStale();
+      expect(stale.existsSync(), isTrue);
+
+      await holder.stdin.close();
+      expect(await holder.exitCode, 0);
+
+      await copies().purgeStale();
+      expect(stale.existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'the child uses a POSIX fcntl lock' : false,
+  );
+
+  test(
     'purge waits for a purge another process is running',
     () async {
       // A real file lock held by another process: the child takes an fcntl
@@ -476,9 +512,56 @@ void main() {
     await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
     await expectLater(
       copy.prepare('a1', 'report.pdf'),
-      throwsA(isA<FileSystemException>()),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => e.message,
+          'message',
+          contains('lock failed'),
+        ),
+      ),
     );
     expect(stale.existsSync(), isTrue);
+  });
+
+  test('on iOS the copies root is excluded from backup', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const channel = MethodChannel('app.planka/envelope_cache_backup');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final excluded = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'excludeFromBackup');
+      excluded.add(call.arguments as String);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await copies().prepare('a1', 'report.pdf');
+
+    expect(excluded, [p.join(support.path, 'opened_attachments')]);
+  });
+
+  test('on iOS a failed backup exclusion refuses the copy', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const channel = MethodChannel('app.planka/envelope_cache_backup');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'backup_exclusion_failed');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await expectLater(
+      copies().prepare('a1', 'report.pdf'),
+      throwsA(isA<PlatformException>()),
+    );
+
+    final root = Directory(p.join(support.path, 'opened_attachments'));
+    expect(root.existsSync() ? root.listSync() : <FileSystemEntity>[], isEmpty);
   });
 
   test('copies on iOS and Android never launch chmod', () async {

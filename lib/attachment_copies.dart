@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -31,7 +33,9 @@ class AttachmentCopies {
     Future<void> Function(RandomAccessFile lock)? lockExclusive,
     Future<Directory> Function()? temporaryDirectory,
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
+    Future<void> Function(Directory directory)? excludeFromBackup,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+       _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
@@ -43,6 +47,12 @@ class AttachmentCopies {
   static const _lockName = '.lock';
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
+
+  /// The native handler that sets the backup attribute on a directory. The
+  /// envelope cache uses the same handler, which accepts any directory.
+  static const _backupChannel = MethodChannel(
+    'app.planka/envelope_cache_backup',
+  );
 
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
@@ -67,11 +77,15 @@ class AttachmentCopies {
   final Future<void> Function(RandomAccessFile lock) _lockExclusive;
   final Future<Directory> Function() _temporaryDirectory;
   final Future<void> Function(FileSystemEntity entry) _deleteEntry;
+  final Future<void> Function(Directory directory) _excludeFromBackup;
 
   Future<Directory>? _run;
   Future<void>? _legacyScan;
   int _opened = 0;
-  bool _purgeFailed = false;
+
+  /// The first error that stopped a purge. Later purges do not replace it, so
+  /// [prepare] can report the cause.
+  Object? _purgeError;
 
   Future<Directory> _root() async {
     final support = await _supportDirectory();
@@ -121,8 +135,8 @@ class AttachmentCopies {
       ).open(mode: FileMode.write);
       await purgeLock.lock(FileLock.blockingExclusive);
       await purge();
-    } catch (_) {
-      _purgeFailed = true;
+    } catch (e) {
+      _purgeError ??= e;
       rethrow;
     } finally {
       await purgeLock?.close();
@@ -240,7 +254,7 @@ class AttachmentCopies {
   Future<String> prepare(String id, String name) async {
     _throwIfPurgeFailed();
     // Earlier copies are removed before this launch creates its first copy. A
-    // failed scan sets _purgeFailed, which the check below reports.
+    // failed scan sets _purgeError, which the check below reports.
     await purgeLegacy().catchError((Object _) {});
     _throwIfPurgeFailed();
     final run = await _runDir();
@@ -263,10 +277,15 @@ class AttachmentCopies {
   }
 
   void _throwIfPurgeFailed() {
-    if (!_purgeFailed) return;
+    final error = _purgeError;
+    if (error == null) return;
+    final cause = error is FileSystemException ? error : null;
     throw FileSystemException(
-      'Earlier attachment copies could not be removed; '
+      'Earlier attachment copies could not be removed ('
+      '${cause?.message ?? error}); '
       'opening attachments is unavailable until the next launch',
+      cause?.path,
+      cause?.osError,
     );
   }
 
@@ -282,6 +301,9 @@ class AttachmentCopies {
   Future<Directory> _createRun() async {
     final root = await _root();
     await root.create(recursive: true);
+    // Before any copy exists. A failure refuses the copy: on iOS the support
+    // directory is backed up, and a copy must not reach a backup.
+    await _excludeFromBackup(root);
     await _chmod(root.path, '700');
     final random = Random.secure();
     final token = List.generate(
@@ -306,6 +328,16 @@ class AttachmentCopies {
     // this marker exists.
     await File(p.join(run.path, _readyName)).create();
     return run;
+  }
+
+  /// iOS backs up the application support directory, so the copies root is
+  /// excluded. Other platforms have no such attribute here.
+  static Future<void> _excludeIosFromBackup(Directory directory) async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    await _backupChannel.invokeMethod<void>(
+      'excludeFromBackup',
+      directory.path,
+    );
   }
 
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in

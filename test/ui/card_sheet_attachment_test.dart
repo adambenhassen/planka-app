@@ -58,6 +58,17 @@ class _RecordingCopies extends AttachmentCopies {
   }
 }
 
+/// Refuses every copy, as when the earlier copies could not be removed.
+class _UnavailableCopies extends AttachmentCopies {
+  @override
+  Future<String> prepare(String id, String name) async {
+    throw const FileSystemException(
+      'Earlier attachment copies could not be removed; '
+      'opening attachments is unavailable until the next launch',
+    );
+  }
+}
+
 /// Records where the download was asked to write, then fails so the test never
 /// reaches the platform's default app.
 class _DownloadRecorder extends PlankaApi {
@@ -135,5 +146,57 @@ void main() {
 
     expect(copies.prepared, [('att-1', 'report.pdf')]);
     expect(api.savePaths, [copyPath]);
+  });
+
+  testWidgets('a refused copy shows its error and downloads nothing', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final api = _DownloadRecorder();
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(_UnavailableCopies()),
+          apiProvider.overrideWithValue(api),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: CardSheet(
+              boardId: cardIdFixture.boardId,
+              cardId: cardIdFixture.cardId,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('opening attachments is unavailable'),
+      findsOneWidget,
+    );
+    expect(api.savePaths, isEmpty);
   });
 }
