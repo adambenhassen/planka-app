@@ -10,7 +10,11 @@ void main() {
   late Directory temp;
 
   setUp(() {
-    support = Directory.systemTemp.createTempSync('planka-attachment-copies');
+    // Under .dart_tool, not the system temp dir: a copy written under /tmp
+    // must not pass the location checks.
+    final tool = Directory(p.join(Directory.current.path, '.dart_tool'))
+      ..createSync(recursive: true);
+    support = tool.createTempSync('planka-attachment-copies');
     temp = Directory.systemTemp.createTempSync('planka-temp-dir');
   });
 
@@ -50,6 +54,8 @@ void main() {
       final root = p.dirname(path);
 
       expect(p.isWithin(support.path, path), isTrue);
+      expect(p.isWithin(temp.path, path), isFalse);
+      expect(p.isWithin(Directory.systemTemp.path, path), isFalse);
       expect(mode(root), 0x1c0); // 0o700
       expect(mode(path), 0x180); // 0o600
     },
@@ -78,11 +84,25 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
-  test('a name with path separators stays inside the copy directory', () async {
+  test('reopening an attachment writes a new copy and keeps the earlier one',
+      () async {
     final copy = copies();
-    final path = await copy.prepare('a1', '../../escape/../x.pdf');
+    final first = await copy.prepare('a1', 'report.pdf');
+    File(first).writeAsStringSync('first');
 
-    expect(p.dirname(path), p.dirname(await copy.prepare('a2', 'y')));
+    final second = await copy.prepare('a1', 'report.pdf');
+
+    expect(second, isNot(first));
+    expect(File(first).readAsStringSync(), 'first');
+    expect(mode(second), 0x180); // 0o600
+    expect(mode(p.dirname(second)), 0x1c0); // 0o700
+    await copy.close();
+  });
+
+  test('a name with path separators stays inside the copy directory', () async {
+    final path = await copies().prepare('a1', '../../escape/../x.pdf');
+
+    expect(p.basename(path), 'planka-a1-.._.._escape_.._x.pdf');
     expect(p.isWithin(support.path, path), isTrue);
   });
 
@@ -121,6 +141,28 @@ void main() {
     expect(legacy.existsSync(), isFalse);
     expect(unrelated.existsSync(), isTrue);
   });
+
+  test(
+    'a legacy copy that cannot be removed stops new copies',
+    () async {
+      final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      // Entries cannot be removed from a directory the owner cannot write to.
+      Process.runSync('chmod', ['500', temp.path]);
+      addTearDown(() => Process.runSync('chmod', ['700', temp.path]));
+      final copy = copies();
+
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(legacy.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows || _isRoot()
+        ? 'needs a non-root POSIX user to make a directory read-only'
+        : false,
+  );
 
   test(
     'purge keeps an update APK that a pending install still needs',

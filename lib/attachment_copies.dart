@@ -59,6 +59,7 @@ class AttachmentCopies {
   final Future<Directory> Function() _temporaryDirectory;
 
   Future<Directory>? _run;
+  int _opened = 0;
   bool _purgeFailed = false;
 
   Future<Directory> _root() async {
@@ -112,9 +113,9 @@ class AttachmentCopies {
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
-  /// touched, never an update APK, and links are never followed. A file that
-  /// cannot be removed, such as another user's file in `/tmp`, is not this app's
-  /// to remove, so it is skipped.
+  /// touched, never an update APK, and links are never followed. A file another
+  /// user owns is not this app's to remove, so it is skipped. Any other failure
+  /// stops the purge, as for run copies, so stale data is not left unnoticed.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
@@ -125,10 +126,18 @@ class AttachmentCopies {
       if (_updateApk.hasMatch(name)) continue;
       try {
         await entry.delete();
-      } on FileSystemException {
-        continue;
+      } on FileSystemException catch (e) {
+        if (_isForeignOwned(e)) continue;
+        rethrow;
       }
     }
+  }
+
+  /// Whether [e] is `EPERM` from deleting a file: the sticky shared `/tmp`
+  /// refuses to unlink a file owned by another user. Windows has no such case.
+  static bool _isForeignOwned(FileSystemException e) {
+    if (Platform.isWindows) return false;
+    return e.osError?.errorCode == 1; // EPERM
   }
 
   /// Whether [e] is a non-blocking lock that another process holds. The errno
@@ -151,9 +160,10 @@ class AttachmentCopies {
     await lock?.close();
   }
 
-  /// Returns a path for a new copy of attachment [id] named [name], inside this
-  /// run's directory, with the file at `600` on Linux and macOS. Throws if the
-  /// modes cannot be set, so nothing is downloaded into a readable file.
+  /// Returns a path for a new copy of attachment [id] named [name], inside its
+  /// own directory in this run, with the file at `600` on Linux and macOS.
+  /// Throws if the modes cannot be set, so nothing is downloaded into a
+  /// readable file.
   Future<String> prepare(String id, String name) async {
     if (_purgeFailed) {
       throw FileSystemException(
@@ -162,11 +172,16 @@ class AttachmentCopies {
       );
     }
     final run = await _runDir();
+    // Each open gets a new directory, so reopening an attachment never
+    // truncates a copy that a viewer from an earlier open may still be reading.
+    final copyDir = Directory(p.join(run.path, 'open-${_opened++}'));
+    await copyDir.create();
+    await _chmod(copyDir.path, '700');
     // Attachment names are user-supplied; strip path separators so they can't
     // escape the copy directory.
     final safeName = name.replaceAll(RegExp(r'[/\\]'), '_');
-    final path = p.join(run.path, 'planka-$id-$safeName');
-    await File(path).create();
+    final path = p.join(copyDir.path, 'planka-$id-$safeName');
+    await File(path).create(exclusive: true);
     await _chmod(path, '600');
     return path;
   }
