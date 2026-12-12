@@ -17,15 +17,25 @@ ARTIFACTS = [
     "planka-windows-x64.zip",
 ]
 
-# A fake gh: the gate only reads asset names and the SHA256SUMS file, and
-# records a publish. Any other call fails the case, so a gate that starts
+# The bytes each fake release asset holds. SHA256SUMS is computed from these,
+# so a gate that checks the downloaded files against it passes only when they
+# are the same bytes.
+ARTIFACT_BYTES = {name: f"{name} build output\n".encode() for name in ARTIFACTS}
+
+# A fake gh: the gate reads asset names, downloads named assets from $FIX/files
+# and records a publish. Any other call fails the case, so a gate that starts
 # calling gh differently is caught here rather than on a real tag.
 FAKE_GH = """#!/usr/bin/env bash
 case "$1 $2" in
   "release view") cat "$FIX/assets.txt" ;;
   "release download")
-    [ -f "$FIX/SHA256SUMS" ] || { echo "no SHA256SUMS asset" >&2; exit 1; }
-    cp "$FIX/SHA256SUMS" ./SHA256SUMS ;;
+    name=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--pattern" ]; then name="$2"; shift; fi
+      shift
+    done
+    [ -f "$FIX/files/$name" ] || { echo "no $name asset" >&2; exit 1; }
+    cp "$FIX/files/$name" "./$name" ;;
   "release edit") echo "PUBLISHED" >> "$FIX/events" ;;
   *) echo "unexpected gh call: $*" >&2; exit 2 ;;
 esac
@@ -47,25 +57,31 @@ def publish_gate_script() -> str:
 
 
 def sums_line(name: str) -> str:
-    digest = hashlib.sha256(name.encode()).hexdigest()
+    digest = hashlib.sha256(ARTIFACT_BYTES[name]).hexdigest()
     return f"{digest}  {name}"
 
 
 class PublishGateTest(unittest.TestCase):
-    def run_gate(self, assets, sums=None):
+    def run_gate(self, assets, sums=None, served=None):
         """Runs the gate against a fake release. `sums` is the SHA256SUMS
         asset's content, or None when the release has no such asset.
+        `served` replaces the bytes of named artifacts on the release.
         Returns (exit code, whether the release was published, output)."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture = root / "fixture"
+            files = fixture / "files"
             work = root / "work"
             bin_dir = root / "bin"
-            for path in (fixture, work, bin_dir):
+            for path in (fixture, files, work, bin_dir):
                 path.mkdir()
             (fixture / "assets.txt").write_text("".join(f"{a}\n" for a in assets))
+            contents = {**ARTIFACT_BYTES, **(served or {})}
+            for name in assets:
+                if name in contents:
+                    (files / name).write_bytes(contents[name])
             if sums is not None:
-                (fixture / "SHA256SUMS").write_text(sums)
+                (files / "SHA256SUMS").write_text(sums)
             gh = bin_dir / "gh"
             gh.write_text(FAKE_GH)
             gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
@@ -123,6 +139,19 @@ class PublishGateTest(unittest.TestCase):
         code, published, output = self.run_gate(ARTIFACTS + ["SHA256SUMS"], sums)
         self.assertNotEqual(code, 0, output)
         self.assertFalse(published, output)
+        self.assertIn("more than once", output)
+
+    def test_refuses_artifact_replaced_after_checksums(self):
+        # A platform job re-run after `checksums` replaces an asset while the
+        # release is still a draft; the gate must not publish the old sums.
+        code, published, output = self.run_gate(
+            ARTIFACTS + ["SHA256SUMS"],
+            self.full_manifest(),
+            served={"planka-android.apk": b"rebuilt apk\n"},
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+        self.assertIn("planka-android.apk: FAILED", output)
 
     def test_refuses_extra_release_asset_not_in_manifest(self):
         extra = "planka-debug.apk"
