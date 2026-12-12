@@ -1532,6 +1532,57 @@ void main() {
   );
 
   test(
+    'the macOS metadata database and its sidecars are owner-only',
+    () async {
+      if (!Platform.isMacOS) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await Directory.systemTemp.createTemp('media_macos_index');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      await Process.run('chmod', ['755', support.path]);
+      const account = 'https://planka.example#macos-index';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/6/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      final database = File(p.join(support.path, '$namespace.db'));
+      expect(database.existsSync(), isTrue);
+      expect(FileStat.statSync(support.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(database.path).mode & 0x1FF, 0x180);
+      // SQLite creates -wal and -shm only in WAL journal mode, which the
+      // store does not select, so a sidecar is checked only when present.
+      for (final suffix in const ['-wal', '-shm']) {
+        final sidecar = File('${database.path}$suffix');
+        if (!sidecar.existsSync()) continue;
+        expect(
+          FileStat.statSync(sidecar.path).mode & 0x1FF,
+          0x180,
+          reason: suffix,
+        );
+      }
+    },
+  );
+
+  test(
     'production filesystem holds a pre-admitted write across removal',
     () async {
       const accountA = 'https://planka.example#filesystem-a';

@@ -592,6 +592,7 @@ class EnvelopeCache {
       }
     } catch (e) {
       if (e is AccountCacheClosedException) rethrow;
+      debugPrint('Envelope cache write failed: ${redactDiagnostic(e)}');
       // A failed cache write must never break the fetch that produced it.
     }
     lease.ensureOpen();
@@ -620,6 +621,7 @@ class EnvelopeCache {
       return env;
     } catch (e) {
       if (e is AccountCacheClosedException) rethrow;
+      debugPrint('Envelope cache read failed: ${redactDiagnostic(e)}');
       lease.ensureOpen();
       return null; // Corrupt or unreadable cache entry — treat as a miss.
     }

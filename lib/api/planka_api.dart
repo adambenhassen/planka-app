@@ -411,6 +411,10 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
         await entry.delete();
       }
     } catch (e, s) {
+      developer.log(
+        'legacy image cache entry not removed: ${redactDiagnostic(e)}',
+        name: 'cache',
+      );
       firstFailure ??= e;
       firstFailureStack ??= s;
     }
@@ -433,9 +437,13 @@ Future<void> purgeLegacyLinuxImageCache() async {
   try {
     await removeLegacyImageCache(await getTemporaryDirectory());
   } catch (e) {
+    // The exception's toString omits its cause, so log the redacted cause.
+    final cause = e is CachePurgeException ? e : null;
     developer.log(
-      'legacy image cache purge incomplete: ${redactDiagnostic(e)}',
+      'legacy image cache purge incomplete: '
+      '${cause?.cause ?? redactDiagnostic(e)}',
       name: 'cache',
+      stackTrace: cause?.causeStackTrace,
     );
   }
 }

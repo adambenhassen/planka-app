@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/cache_lifecycle.dart';
+import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/security_redaction.dart';
 import 'package:planka_app/state/envelope_cache.dart';
@@ -179,6 +180,55 @@ void main() {
     await cache.put('k', env('hello'));
 
     expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
+  });
+
+  test('a failed write is logged and reported as not written', () async {
+    if (Platform.isWindows) return;
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    final written = await cache.putReplacement('k', env('hello'));
+
+    expect(written, isFalse);
+    expect(
+      messages,
+      contains(startsWith('Envelope cache write failed: ')),
+    );
+  });
+
+  test('a failed read is logged and still reads as a miss', () async {
+    if (Platform.isWindows) return;
+    await cache.put('k', env('hello'));
+    await chmod('755', dir.path);
+    final cold = EnvelopeCache(
+      directory: dir,
+      lifecycle: AccountCacheLifecycle(),
+    );
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    expect(await cold.get('k'), isNull);
+
+    expect(
+      messages,
+      contains(startsWith('Envelope cache read failed: ')),
+    );
   });
 
   test('get returns null on a miss and on a corrupt entry', () async {

@@ -117,6 +117,25 @@ void main() {
     expect(file.existsSync(), isFalse);
   });
 
+  test('a failed chmod is an error and leaves the write undone', () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'unrestricted.json'))
+      ..writeAsStringSync('old');
+    await Process.run('chmod', ['644', file.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    await expectLater(
+      writeCacheFile(file, 'new'),
+      throwsA(isA<StateError>()),
+    );
+
+    expect(file.readAsStringSync(), 'old');
+    expect(_mode(file.path), 0x1A4); // 0644 still, nothing was restricted
+  });
+
   test('a batch chmod that loses one file still restricts the others', () async {
     if (!posix) return;
     final gone = File(p.join(root.path, 'gone.json'))..writeAsStringSync('{}');
