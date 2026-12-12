@@ -44,9 +44,14 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
-  /// Marker in the support directory: a legacy scan finished with nothing left
-  /// to retry, so later launches skip the walk of the shared temp directory.
+  /// Marker in the support directory, written when a legacy scan finishes with
+  /// nothing left to retry. Its modification time is the end of that scan.
   static const _legacyDoneName = '.legacy_purged';
+
+  /// How long a finished legacy scan is trusted. An older build that is still
+  /// running can write a copy after a scan, so the scan repeats once the marker
+  /// is this old: such a copy is removed within about a day, not never.
+  static const _legacyScanInterval = Duration(hours: 24);
 
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
@@ -106,8 +111,8 @@ class AttachmentCopies {
       await purgeLock.lock(FileLock.blockingExclusive);
       await _purgeRuns();
       final marker = File(p.join(support.path, _legacyDoneName));
-      if (!await marker.exists() && await _purgeLegacy()) {
-        await marker.create();
+      if (await _legacyScanDue(marker) && await _purgeLegacy()) {
+        await marker.writeAsString(DateTime.now().toIso8601String());
       }
     } catch (_) {
       _purgeFailed = true;
@@ -154,6 +159,15 @@ class AttachmentCopies {
         rethrow;
       }
     }
+  }
+
+  /// Whether the temp directory must be scanned: no finished scan is recorded,
+  /// or the recorded one is a day old. A marker dated in the future, from a
+  /// clock that has since moved back, counts as due.
+  Future<bool> _legacyScanDue(File marker) async {
+    if (!await marker.exists()) return true;
+    final age = DateTime.now().difference((await marker.stat()).modified);
+    return age < Duration.zero || age >= _legacyScanInterval;
   }
 
   /// Puts back the marker that a failed recursive delete may have removed.

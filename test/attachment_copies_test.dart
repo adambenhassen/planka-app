@@ -172,6 +172,20 @@ void main() {
     expect(late.existsSync(), isTrue);
   });
 
+  test('a launch after the last temp scan is a day old scans again', () async {
+    await copies().purgeStale();
+    // An older build that was still running wrote this after the scan.
+    final late = File(p.join(temp.path, 'planka-a1-late.pdf'))
+      ..writeAsStringSync('pdf');
+    File(
+      p.join(support.path, '.legacy_purged'),
+    ).setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 25)));
+
+    await copies().purgeStale();
+
+    expect(late.existsSync(), isFalse);
+  });
+
   test(
     'a legacy copy skipped while open is removed at the next launch',
     () async {
