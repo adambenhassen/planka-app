@@ -15,7 +15,7 @@ final attachmentCopiesProvider = Provider<AttachmentCopies>(
 /// Owner-only copies of card attachments, handed to the platform's default app.
 ///
 /// Each app run gets its own `700` directory under the application support
-/// directory, not the temp dir: on Linux the temp dir is the shared `/tmp`,
+/// directory (the caches directory on macOS), not the temp dir: on Linux the temp dir is the shared `/tmp`,
 /// where other local users can read or pre-create the path. Each copy is `600`
 /// on Linux and macOS; other platforms keep their sandbox permissions.
 ///
@@ -34,7 +34,7 @@ class AttachmentCopies {
     Future<Directory> Function()? temporaryDirectory,
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
     Future<void> Function(Directory directory)? excludeFromBackup,
-  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+  }) : _supportDirectory = supportDirectory ?? _defaultBaseDirectory,
        _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
@@ -329,6 +329,13 @@ class AttachmentCopies {
     await File(p.join(run.path, _readyName)).create();
     return run;
   }
+
+  /// Where the copies live. Time Machine backs up Application Support on macOS,
+  /// but not the caches directory, so macOS uses that. Linux and iOS keep the
+  /// application support directory; iOS excludes its copies root from backup.
+  static Future<Directory> _defaultBaseDirectory() => Platform.isMacOS
+      ? getApplicationCacheDirectory()
+      : getApplicationSupportDirectory();
 
   /// iOS backs up the application support directory, so the copies root is
   /// excluded. Other platforms have no such attribute here.
