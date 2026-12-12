@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -374,28 +373,33 @@ void main() {
     skip: Platform.isWindows ? 'the child uses a POSIX fcntl lock' : false,
   );
 
-  test('two launches purging the same stale run do not fail each other', () async {
-    final stale = staleRun('raced');
-    late AttachmentCopies second;
-    final first = AttachmentCopies(
-      supportDirectory: () async => support,
-      temporaryDirectory: () async => temp,
-      deleteEntry: (entry) async {
-        // The second launch purges while this one is between releasing the
-        // run's lock and deleting it, so it finds the same run unlocked.
-        unawaited(second.purgeStale());
-        await Future<void>.delayed(const Duration(milliseconds: 200));
-        await entry.delete(recursive: true);
-      },
-    );
-    second = copies();
+  test(
+    'two launches purging the same stale run do not fail each other',
+    () async {
+      final stale = staleRun('raced');
+      late AttachmentCopies second;
+      late Future<void> secondPurge;
+      final first = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          // The second launch purges while this one is between releasing the
+          // run's lock and deleting it, so it finds the same run unlocked.
+          secondPurge = second.purgeStale();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          await entry.delete(recursive: true);
+        },
+      );
+      second = copies();
 
-    await expectLater(first.purgeStale(), completes);
+      await expectLater(first.purgeStale(), completes);
+      await expectLater(secondPurge, completes);
 
-    expect(stale.existsSync(), isFalse);
-    final path = await copies().prepare('a1', 'report.pdf');
-    expect(File(path).existsSync(), isTrue);
-  });
+      expect(stale.existsSync(), isFalse);
+      final path = await copies().prepare('a1', 'report.pdf');
+      expect(File(path).existsSync(), isTrue);
+    },
+  );
 
   test('purge stops on a lock error that is not contention', () async {
     final stale = staleRun('broken');
