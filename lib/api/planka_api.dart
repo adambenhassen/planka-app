@@ -959,8 +959,11 @@ class AccountImageCacheManager {
 /// with default permissions: a JSON file on Linux, an sqflite database (with
 /// journal sidecars) on macOS. This store resolves that location on first use,
 /// makes the directory owner-only before the index is created in it, and
-/// restricts the index and its sidecars each time it opens. Files created later
-/// sit in the owner-only directory, so other local users cannot reach them.
+/// restricts the index and its sidecars each time it opens or closes. A new
+/// Linux JSON index is created owner-only up front, because the library's
+/// delayed first save would otherwise create it with default permissions.
+/// Files created later sit in the owner-only directory, so other local users
+/// cannot reach them.
 class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   _OwnerOnlyCacheInfoRepository(this._namespace);
 
@@ -977,6 +980,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
     );
     _index = index;
+    if (!Platform.isMacOS && !await File(index).exists()) {
+      await writeCacheFile(File(index), '[]');
+    }
     return Platform.isMacOS
         ? CacheObjectProvider(path: index)
         : JsonCacheInfoRepository.withFile(File(index));
@@ -1039,7 +1045,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       (await _store).getOldObjects(maxAge);
 
   @override
-  Future<bool> close() async => (await _store).close();
+  Future<bool> close() async {
+    final closed = await (await _store).close();
+    await _restrictIndex();
+    return closed;
+  }
 
   @override
   Future<void> deleteDataFile() async => (await _store).deleteDataFile();

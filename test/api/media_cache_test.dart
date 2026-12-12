@@ -1492,6 +1492,46 @@ void main() {
   );
 
   test(
+    'a fresh default metadata index is created owner-only on first use',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await Directory.systemTemp.createTemp('media_fresh_index');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      await Process.run('chmod', ['755', support.path]);
+      const account = 'https://planka.example#fresh-index';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = File(p.join(support.path, '$namespace.json'));
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const imageUrl = 'https://planka.example/attachments/5/cover.png';
+
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      expect(index.existsSync(), isTrue);
+      expect(FileStat.statSync(index.path).mode & 0x1FF, 0x180);
+      expect(FileStat.statSync(support.path).mode & 0x1FF, 0x1C0);
+    },
+  );
+
+  test(
     'production filesystem holds a pre-admitted write across removal',
     () async {
       const accountA = 'https://planka.example#filesystem-a';
