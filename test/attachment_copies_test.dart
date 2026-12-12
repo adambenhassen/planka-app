@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -329,6 +330,29 @@ void main() {
     await copy.purgeStale();
 
     expect(stale.existsSync(), isTrue);
+  });
+
+  test('two launches purging the same stale run do not fail each other', () async {
+    final stale = staleRun('raced');
+    late AttachmentCopies second;
+    final first = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async {
+        // The second launch purges while this one is between releasing the
+        // run's lock and deleting it, so it finds the same run unlocked.
+        unawaited(second.purgeStale());
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await entry.delete(recursive: true);
+      },
+    );
+    second = copies();
+
+    await expectLater(first.purgeStale(), completes);
+
+    expect(stale.existsSync(), isFalse);
+    final path = await copies().prepare('a1', 'report.pdf');
+    expect(File(path).existsSync(), isTrue);
   });
 
   test('purge stops on a lock error that is not contention', () async {

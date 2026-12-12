@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -41,6 +42,7 @@ class AttachmentCopies {
 
   static const _lockName = '.lock';
   static const _readyName = '.ready';
+  static const _purgeLockName = '.attachment_purge.lock';
 
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
@@ -53,6 +55,11 @@ class AttachmentCopies {
   /// Locks of runs alive in this process. Advisory file locks belong to the
   /// process, so a purge in the same process must check this set itself.
   static final Map<String, RandomAccessFile> _liveRuns = {};
+
+  /// Completes when the last purge started in this process has finished. Purges
+  /// queue behind it, because a file lock does not exclude a second purge in the
+  /// same process.
+  static Future<void> _purgeQueue = Future<void>.value();
 
   final Future<Directory> Function() _supportDirectory;
   final bool Function() _usesPosixModes;
@@ -76,13 +83,29 @@ class AttachmentCopies {
   /// opened. If a stale run cannot be removed, [prepare] refuses to create new
   /// copies for the rest of this run, so the failure is shown when the owner
   /// opens an attachment.
+  ///
+  /// Purges hold an exclusive lock on a file in the support directory for their
+  /// whole run, so two launches never delete the same copy at once.
   Future<void> purgeStale() async {
+    final earlier = _purgeQueue;
+    final done = Completer<void>();
+    _purgeQueue = done.future;
+    await earlier;
+    RandomAccessFile? purgeLock;
     try {
+      final support = await _supportDirectory();
+      purgeLock = await File(
+        p.join(support.path, _purgeLockName),
+      ).open(mode: FileMode.write);
+      await purgeLock.lock(FileLock.exclusive);
       await _purgeRuns();
       await _purgeLegacy();
     } catch (_) {
       _purgeFailed = true;
       rethrow;
+    } finally {
+      await purgeLock?.close();
+      done.complete();
     }
   }
 
