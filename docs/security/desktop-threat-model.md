@@ -57,7 +57,7 @@ desktop because unsigned local builds cannot use it. Linux does link
 MAIN-435 adds a Linux distribution of the same file-based store. It does not
 change how credentials are stored, and it adds no Linux-specific code path in
 Dart. The new exposure is the Linux platform itself: shared machines are more
-common on Linux, and the tarball has no checksum (threat 8).
+common on Linux, and the release publishes `SHA256SUMS` for the tarball (threat 8).
 
 ## Accepted risks and follow-ups
 
