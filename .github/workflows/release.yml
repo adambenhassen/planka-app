@@ -10,6 +10,8 @@ permissions:
 jobs:
   # Create the GitHub Release as a draft; platform jobs upload their
   # artifacts to it and the publish job flips it public once all succeed.
+  # A job that writes assets first checks the release is still a draft, so a
+  # rerun after publication cannot replace a public asset under a stale SHA256SUMS.
   create-release:
     runs-on: ubuntu-latest
     steps:
@@ -28,6 +30,13 @@ jobs:
     needs: create-release
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -97,6 +106,13 @@ jobs:
     needs: create-release
     runs-on: macos-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -120,6 +136,13 @@ jobs:
     needs: create-release
     runs-on: ubuntu-22.04
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -145,6 +168,14 @@ jobs:
     needs: create-release
     runs-on: windows-latest
     steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $draft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft
+          if ($draft -ne 'true') { Write-Output "::error::$env:GITHUB_REF_NAME is published; its assets are not replaced"; exit 1 }
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2.23.0
         with:
@@ -163,15 +194,65 @@ jobs:
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath planka-windows-x64.zip
           gh release upload $env:GITHUB_REF_NAME planka-windows-x64.zip --clobber
 
+  # Hash the files users download from the release and attach SHA256SUMS.
+  # The sums are taken from downloaded release assets, not the build outputs,
+  # so they cover the bytes users get.
+  checksums:
+    needs: [android, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse to change a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced"; exit 1; }
+      - name: Write and attach SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern planka-android.apk \
+            --pattern planka-macos-universal.zip \
+            --pattern planka-linux-x64.tar.gz \
+            --pattern planka-windows-x64.zip
+          sha256sum planka-android.apk planka-macos-universal.zip \
+            planka-linux-x64.tar.gz planka-windows-x64.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
+
   # Publish only once every platform artifact is attached. `ios` is included
   # even though its archive is a workflow artifact rather than a release asset:
   # a release must not go public on a head whose iOS build is broken.
+  # The gate also refuses a release without SHA256SUMS, with an empty or
+  # malformed SHA256SUMS, or whose assets (SHA256SUMS aside) are not exactly
+  # the artifacts it lists, each listed once.
   publish-release:
-    needs: [android, ios, linux, macos, windows]
+    needs: [android, ios, checksums, linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' > published.txt
+          grep -qxF SHA256SUMS published.txt || { echo "::error::SHA256SUMS is not on the release"; exit 1; }
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --clobber
+          [ -s SHA256SUMS ] || { echo "::error::SHA256SUMS is empty"; exit 1; }
+          if grep -qvE '^[0-9a-f]{64}  [^[:space:]/]+$' SHA256SUMS; then
+            echo "::error::SHA256SUMS has a line that is not '<sha256>  <name>'"; exit 1
+          fi
+          awk '{ print $2 }' SHA256SUMS | LC_ALL=C sort > listed.txt
+          if [ -n "$(uniq -d listed.txt)" ]; then
+            echo "::error::SHA256SUMS lists an artifact more than once"; exit 1
+          fi
+          awk '$0 != "SHA256SUMS"' published.txt | LC_ALL=C sort > attached.txt
+          if ! cmp -s attached.txt listed.txt; then
+            echo "::error::SHA256SUMS must list exactly the release's artifacts (< on the release only, > in SHA256SUMS only)"
+            diff attached.txt listed.txt || true
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false

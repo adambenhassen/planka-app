@@ -1,0 +1,145 @@
+import hashlib
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+
+ARTIFACTS = [
+    "planka-android.apk",
+    "planka-macos-universal.zip",
+    "planka-linux-x64.tar.gz",
+    "planka-windows-x64.zip",
+]
+
+# A fake gh: the gate only reads asset names and the SHA256SUMS file, and
+# records a publish. Any other call fails the case, so a gate that starts
+# calling gh differently is caught here rather than on a real tag.
+FAKE_GH = """#!/usr/bin/env bash
+case "$1 $2" in
+  "release view") cat "$FIX/assets.txt" ;;
+  "release download")
+    [ -f "$FIX/SHA256SUMS" ] || { echo "no SHA256SUMS asset" >&2; exit 1; }
+    cp "$FIX/SHA256SUMS" ./SHA256SUMS ;;
+  "release edit") echo "PUBLISHED" >> "$FIX/events" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+"""
+
+
+def publish_gate_script() -> str:
+    """The publish-release step's run block, read from the workflow itself so
+    the test follows the gate as it is written, not a copy of it."""
+    lines = WORKFLOW.read_text().splitlines()
+    step = lines.index("      - name: Publish release")
+    run = lines.index("        run: |", step)
+    body = []
+    for line in lines[run + 1 :]:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        body.append(line[10:] if line.strip() else "")
+    return "\n".join(body) + "\n"
+
+
+def sums_line(name: str) -> str:
+    digest = hashlib.sha256(name.encode()).hexdigest()
+    return f"{digest}  {name}"
+
+
+class PublishGateTest(unittest.TestCase):
+    def run_gate(self, assets, sums=None):
+        """Runs the gate against a fake release. `sums` is the SHA256SUMS
+        asset's content, or None when the release has no such asset.
+        Returns (exit code, whether the release was published, output)."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "fixture"
+            work = root / "work"
+            bin_dir = root / "bin"
+            for path in (fixture, work, bin_dir):
+                path.mkdir()
+            (fixture / "assets.txt").write_text("".join(f"{a}\n" for a in assets))
+            if sums is not None:
+                (fixture / "SHA256SUMS").write_text(sums)
+            gh = bin_dir / "gh"
+            gh.write_text(FAKE_GH)
+            gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+            script = root / "gate.sh"
+            script.write_text(publish_gate_script())
+
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                FIX=str(fixture),
+                GITHUB_REF_NAME="v0.0.0-test",
+                GH_TOKEN="unused",
+                GH_REPO="owner/repo",
+            )
+            result = subprocess.run(
+                ["bash", "-e", str(script)],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            published = (fixture / "events").exists()
+            return result.returncode, published, result.stdout + result.stderr
+
+    def full_manifest(self):
+        return "".join(sums_line(a) + "\n" for a in ARTIFACTS)
+
+    def test_publishes_when_manifest_matches_release_assets(self):
+        code, published, output = self.run_gate(
+            ARTIFACTS + ["SHA256SUMS"], self.full_manifest()
+        )
+        self.assertEqual(code, 0, output)
+        self.assertTrue(published, output)
+
+    def test_refuses_release_without_sha256sums(self):
+        code, published, output = self.run_gate(ARTIFACTS, sums=None)
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+    def test_refuses_empty_manifest(self):
+        code, published, output = self.run_gate(
+            ARTIFACTS + ["SHA256SUMS"], sums=""
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+    def test_refuses_malformed_line(self):
+        sums = self.full_manifest().replace("  planka-android.apk", " planka-android.apk")
+        code, published, output = self.run_gate(ARTIFACTS + ["SHA256SUMS"], sums)
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+    def test_refuses_duplicate_entry(self):
+        sums = self.full_manifest() + sums_line("planka-android.apk") + "\n"
+        code, published, output = self.run_gate(ARTIFACTS + ["SHA256SUMS"], sums)
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+    def test_refuses_extra_release_asset_not_in_manifest(self):
+        extra = "planka-debug.apk"
+        code, published, output = self.run_gate(
+            ARTIFACTS + [extra, "SHA256SUMS"], self.full_manifest()
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+    def test_refuses_listed_artifact_missing_from_release(self):
+        assets = [a for a in ARTIFACTS if a != "planka-windows-x64.zip"]
+        code, published, output = self.run_gate(
+            assets + ["SHA256SUMS"], self.full_manifest()
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse(published, output)
+
+
+if __name__ == "__main__":
+    unittest.main()
