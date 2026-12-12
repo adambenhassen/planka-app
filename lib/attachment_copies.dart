@@ -44,6 +44,10 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
+  /// Marker in the support directory: a legacy scan finished with nothing left
+  /// to retry, so later launches skip the walk of the shared temp directory.
+  static const _legacyDoneName = '.legacy_purged';
+
   /// Name prefix of copies that earlier versions wrote to the temp directory.
   static const _legacyPrefix = 'planka-';
 
@@ -101,7 +105,10 @@ class AttachmentCopies {
       ).open(mode: FileMode.write);
       await purgeLock.lock(FileLock.blockingExclusive);
       await _purgeRuns();
-      await _purgeLegacy();
+      final marker = File(p.join(support.path, _legacyDoneName));
+      if (!await marker.exists() && await _purgeLegacy()) {
+        await marker.create();
+      }
     } catch (_) {
       _purgeFailed = true;
       rethrow;
@@ -161,11 +168,16 @@ class AttachmentCopies {
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
   /// touched, never an update APK, and links are never followed. A file another
   /// user owns is not this app's to remove, so it is skipped. A copy another
-  /// app still has open is skipped too. Any other failure stops the purge, as
-  /// for run copies, so stale data is not left unnoticed.
-  Future<void> _purgeLegacy() async {
+  /// app still has open is skipped too, and returns false so the next launch
+  /// scans again. Any other failure stops the purge, as for run copies, so
+  /// stale data is not left unnoticed.
+  ///
+  /// Returns true when no copy was left to retry, so the caller can stop
+  /// walking the temp directory on later launches.
+  Future<bool> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
-    if (!await temp.exists()) return;
+    if (!await temp.exists()) return true;
+    var complete = true;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
@@ -174,10 +186,15 @@ class AttachmentCopies {
       try {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
-        if (_isForeignOwned(e) || _isSharingViolation(e)) continue;
+        if (_isForeignOwned(e)) continue;
+        if (_isSharingViolation(e)) {
+          complete = false;
+          continue;
+        }
         rethrow;
       }
     }
+    return complete;
   }
 
   /// Whether [e] is `EPERM` from deleting a file: the sticky shared `/tmp`

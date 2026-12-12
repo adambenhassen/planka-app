@@ -161,6 +161,37 @@ void main() {
     expect(unrelated.existsSync(), isTrue);
   });
 
+  test('a later launch does not rescan the temp directory', () async {
+    await copies().purgeStale();
+    // Written by an earlier build after the first launch finished its scan.
+    final late = File(p.join(temp.path, 'planka-a1-late.pdf'))
+      ..writeAsStringSync('pdf');
+
+    await copies().purgeStale();
+
+    expect(late.existsSync(), isTrue);
+  });
+
+  test(
+    'a legacy copy skipped while open is removed at the next launch',
+    () async {
+      final held = File(p.join(temp.path, 'planka-a1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      final first = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) => throw sharingViolation(entry.path),
+      );
+
+      await first.purgeStale();
+      expect(held.existsSync(), isTrue);
+
+      await copies().purgeStale();
+
+      expect(held.existsSync(), isFalse);
+    },
+  );
+
   test(
     'a legacy copy that cannot be removed stops new copies',
     () async {
