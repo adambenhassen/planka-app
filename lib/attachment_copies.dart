@@ -29,13 +29,15 @@ class AttachmentCopies {
     Future<ProcessResult> Function(String, List<String>)? runProcess,
     Future<void> Function(RandomAccessFile lock)? lockExclusive,
     Future<Directory> Function()? temporaryDirectory,
+    Future<void> Function(FileSystemEntity entry)? deleteEntry,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
        _lockExclusive =
            lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive)),
-       _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory;
+       _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
+       _deleteEntry = deleteEntry ?? ((entry) => entry.delete(recursive: true));
 
   static const _lockName = '.lock';
   static const _readyName = '.ready';
@@ -57,6 +59,7 @@ class AttachmentCopies {
   final Future<ProcessResult> Function(String, List<String>) _runProcess;
   final Future<void> Function(RandomAccessFile lock) _lockExclusive;
   final Future<Directory> Function() _temporaryDirectory;
+  final Future<void> Function(FileSystemEntity entry) _deleteEntry;
 
   Future<Directory>? _run;
   int _opened = 0;
@@ -107,15 +110,23 @@ class AttachmentCopies {
         rethrow;
       }
       await lock.close();
-      if (await entry.exists()) await entry.delete(recursive: true);
+      if (!await entry.exists()) continue;
+      try {
+        await _deleteEntry(entry);
+      } on FileSystemException catch (e) {
+        // The default app still has a copy open. It is removed at a later launch.
+        if (_isSharingViolation(e)) continue;
+        rethrow;
+      }
     }
   }
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
   /// touched, never an update APK, and links are never followed. A file another
-  /// user owns is not this app's to remove, so it is skipped. Any other failure
-  /// stops the purge, as for run copies, so stale data is not left unnoticed.
+  /// user owns is not this app's to remove, so it is skipped. A copy another
+  /// app still has open is skipped too. Any other failure stops the purge, as
+  /// for run copies, so stale data is not left unnoticed.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
@@ -125,9 +136,9 @@ class AttachmentCopies {
       if (!name.startsWith(_legacyPrefix)) continue;
       if (_updateApk.hasMatch(name)) continue;
       try {
-        await entry.delete();
+        await _deleteEntry(entry);
       } on FileSystemException catch (e) {
-        if (_isForeignOwned(e)) continue;
+        if (_isForeignOwned(e) || _isSharingViolation(e)) continue;
         rethrow;
       }
     }
@@ -139,6 +150,13 @@ class AttachmentCopies {
     if (Platform.isWindows) return false;
     return e.osError?.errorCode == 1; // EPERM
   }
+
+  /// Whether [e] is a sharing violation from deleting a file or run directory
+  /// that another process still has open, such as a copy the default app is
+  /// showing. Errno 32 is ERROR_SHARING_VIOLATION on Windows; on POSIX it is
+  /// EPIPE, which unlink and rmdir never return, so no platform check is needed.
+  static bool _isSharingViolation(FileSystemException e) =>
+      e.osError?.errorCode == 32;
 
   /// Whether [e] is a non-blocking lock that another process holds. The errno
   /// differs by platform: EAGAIN on POSIX, ERROR_LOCK_VIOLATION on Windows.

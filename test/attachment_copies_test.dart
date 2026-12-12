@@ -36,6 +36,14 @@ void main() {
     return Platform.isMacOS || Platform.isIOS ? 35 : 11; // EAGAIN
   }
 
+  // What Windows reports when a file is still open in another app.
+  // ERROR_SHARING_VIOLATION: errno 32.
+  FileSystemException sharingViolation(String path) => FileSystemException(
+    'delete failed',
+    path,
+    OSError('The process cannot access the file', 32),
+  );
+
   // Makes a finished run on disk: a lock file and the published marker.
   Directory staleRun(String token) {
     final root = Directory(p.join(support.path, 'opened_attachments'));
@@ -163,6 +171,42 @@ void main() {
         ? 'needs a non-root POSIX user to make a directory read-only'
         : false,
   );
+
+  test(
+    'a legacy copy still open in another app is skipped, not fatal',
+    () async {
+      final held = File(p.join(temp.path, 'planka-a1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) => throw sharingViolation(entry.path),
+      );
+
+      await copy.purgeStale();
+      final path = await copy.prepare('a2', 'report.pdf');
+
+      expect(held.existsSync(), isTrue);
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
+    },
+  );
+
+  test('a stale run still open in another app is skipped, not fatal', () async {
+    final stale = staleRun('held');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) => throw sharingViolation(entry.path),
+    );
+
+    await copy.purgeStale();
+    final path = await copy.prepare('a1', 'report.pdf');
+
+    expect(stale.existsSync(), isTrue);
+    expect(File(path).existsSync(), isTrue);
+    await copy.close();
+  });
 
   test(
     'purge keeps an update APK that a pending install still needs',
