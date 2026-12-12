@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../api/envelope.dart';
 import '../cache_lifecycle.dart';
+import '../cache_permissions.dart';
 import '../cache_purge.dart';
 import '../security_redaction.dart';
 
@@ -18,6 +19,9 @@ final envelopeCacheProvider = Provider<EnvelopeCache>(
 );
 
 const _iosBackupChannel = MethodChannel('app.planka/envelope_cache_backup');
+
+/// Written into a cache root once its legacy permission walk has finished.
+const _ownerOnlyMarker = '.owner-only';
 
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
@@ -33,6 +37,7 @@ class EnvelopeCache {
   final AccountCacheLifecycle _lifecycle;
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
+  final Set<String> _restrictedRoots = {};
 
   Future<File> _file(String key, {bool requireBackupExclusion = false}) async {
     final bucket = _bucketForKey(key);
@@ -83,15 +88,34 @@ class EnvelopeCache {
     bool requireBackupExclusion = false,
   }) async {
     final base = await _baseDirectory();
+    // The base is created here at the default mode unless restricted first,
+    // so the board cache does not depend on the image cache having run.
+    await base.create(recursive: true);
+    await restrictCacheDirectory(base.path);
     final root = Directory('${base.path}/$name');
+    final rootExisted = await root.exists();
     await root.create(recursive: true);
+    if (!rootExisted) await restrictCacheDirectory(root.path);
+    if (!_restrictedRoots.contains(root.path)) {
+      // The first use of a root restricts what an earlier build wrote with
+      // default permissions. A marker records that the walk finished, so later
+      // launches skip it. Current builds restrict each entry as it is created.
+      final marker = File('${root.path}/$_ownerOnlyMarker');
+      if (!await marker.exists()) {
+        await restrictCacheTree(root.path);
+        await writeCacheFile(marker, '');
+      }
+      _restrictedRoots.add(root.path);
+    }
     if (!await _excludeFromBackup(root) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
     if (child == null) return root;
 
     final directory = Directory('${root.path}/$child');
+    final existed = await directory.exists();
     await directory.create(recursive: true);
+    if (!existed) await restrictCacheDirectory(directory.path);
     if (!await _excludeFromBackup(directory) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
@@ -248,7 +272,7 @@ class EnvelopeCache {
     File? failClosed;
     try {
       intent = await _deletionIntentFile(key);
-      await intent.writeAsString('');
+      await writeCacheFile(intent, '');
       if (!await intent.exists()) {
         throw StateError('Envelope deletion intent was not persisted');
       }
@@ -259,7 +283,7 @@ class EnvelopeCache {
       // envelope representation, and verify that marker independently.
       try {
         failClosed = await _failClosedFile(key);
-        await failClosed.writeAsString('');
+        await writeCacheFile(failClosed, '');
         if (!await failClosed.exists()) {
           throw StateError('Envelope fail-closed marker was not persisted');
         }
@@ -308,7 +332,7 @@ class EnvelopeCache {
     try {
       final invalidation = await _invalidationFile(key);
       if (firstFailure != null) {
-        await invalidation.writeAsString('');
+        await writeCacheFile(invalidation, '');
       } else if (await invalidation.exists()) {
         await invalidation.delete();
       }
@@ -545,7 +569,7 @@ class EnvelopeCache {
       final file = await _file(key, requireBackupExclusion: true);
       // Envelope data normally contains board state, not credentials, but the
       // redaction boundary also protects an accidental server echo.
-      await file.writeAsString(redactDiagnostic(jsonEncode(env.raw)));
+      await writeCacheFile(file, redactDiagnostic(jsonEncode(env.raw)));
       written = true;
       var invalidationCleared = false;
       try {

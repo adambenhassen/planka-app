@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'api/planka_api.dart';
 import 'auth/auth_providers.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
@@ -8,6 +11,10 @@ import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Image caches that earlier Linux builds left under /tmp. Not awaited so a
+  // slow delete never holds the first frame; the purge logs its own failures
+  // and never throws.
+  unawaited(purgeLegacyLinuxImageCache());
   final container = ProviderContainer();
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.

@@ -117,6 +117,70 @@ void main() {
     },
   );
 
+  test('cache directories are owner-only and every file is 0600', () async {
+    if (Platform.isWindows) return;
+    await cache.put('k', env('hello'));
+    await cache.delete('other');
+
+    final root = Directory('${dir.path}/envelope_cache');
+    final entries = root.listSync(recursive: true, followLinks: false);
+    expect(entries.whereType<File>(), isNotEmpty);
+    for (final entry in entries) {
+      final mode = FileStat.statSync(entry.path).mode & 0x1FF;
+      if (entry is Directory) {
+        expect(mode, 0x1C0, reason: entry.path); // 0700
+      } else if (entry is File) {
+        expect(mode, 0x180, reason: entry.path); // 0600
+      }
+    }
+    expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
+  });
+
+  test('an existing world-readable envelope is restricted on first use', () async {
+    if (Platform.isWindows) return;
+    final bucket = Directory('${dir.path}/envelope_cache/unscoped')
+      ..createSync(recursive: true);
+    final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
+    await chmod('755', bucket.path);
+    await chmod('644', legacy.path);
+
+    await cache.put('k', env('hello'));
+
+    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+  });
+
+  test('the legacy sweep leaves a marker so later launches skip it', () async {
+    if (Platform.isWindows) return;
+    await cache.put('k', env('hello'));
+
+    final marker = File('${dir.path}/envelope_cache/.owner-only');
+    expect(marker.existsSync(), isTrue);
+  });
+
+  test('a later launch does not walk the legacy tree again', () async {
+    if (Platform.isWindows) return;
+    await cache.put('k', env('hello'));
+    final bucket = Directory('${dir.path}/envelope_cache/unscoped');
+    final planted = File('${bucket.path}/planted.json')
+      ..writeAsStringSync('{}');
+    await chmod('644', planted.path);
+
+    final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
+    await relaunched.put('k', env('again'));
+
+    expect(FileStat.statSync(planted.path).mode & 0x1FF, 0x1A4); // 0644
+  });
+
+  test('a board write restricts the application support base', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    await chmod('755', dir.path);
+
+    await cache.put('k', env('hello'));
+
+    expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
+  });
+
   test('get returns null on a miss and on a corrupt entry', () async {
     expect(await cache.get('missing'), isNull);
     final encoded = base64Url.encode(utf8.encode('bad'));

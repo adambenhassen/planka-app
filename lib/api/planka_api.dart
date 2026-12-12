@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:io' as io;
 
@@ -15,6 +16,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../cache_lifecycle.dart';
+import '../cache_permissions.dart';
 import '../cache_purge.dart';
 import '../security_redaction.dart';
 import 'envelope.dart';
@@ -371,6 +373,73 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
+/// Written into a namespace once its legacy permission walk has finished.
+const _ownerOnlyMarker = '.owner-only';
+
+final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+
+/// Image namespace directories already swept for pre-upgrade permissions.
+final _restrictedImageNamespaces = <String>{};
+
+/// Where the image cache lives. Linux used the shared temporary directory
+/// (`/tmp` unless TMPDIR is set), so it moves to application support there.
+/// macOS and mobile keep the per-user temporary directory they already use.
+Future<Directory> defaultImageCacheDirectory() => Platform.isLinux
+    ? getApplicationSupportDirectory()
+    : getTemporaryDirectory();
+
+/// Deletes image caches that earlier Linux builds wrote under [temporary].
+/// They are not migrated: the server is the source of truth, so images are
+/// fetched again. Links are removed, never followed, because the temporary
+/// directory is shared with other local users.
+///
+/// Every matching entry is attempted. Entries that still cannot be removed,
+/// such as another user's leftovers, make the call throw so the caller can
+/// report them; they are retried on the next launch.
+Future<void> removeLegacyImageCache(Directory temporary) async {
+  if (!await temporary.exists()) return;
+  Object? firstFailure;
+  StackTrace? firstFailureStack;
+  await for (final entry in temporary.list(followLinks: false)) {
+    if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
+    try {
+      if (entry is Link) {
+        await entry.delete();
+      } else if (entry is Directory) {
+        await entry.delete(recursive: true);
+      } else if (entry is File) {
+        await entry.delete();
+      }
+    } catch (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    }
+  }
+  if (firstFailure != null) {
+    throw CachePurgeException(
+      'legacy',
+      firstFailure,
+      firstFailureStack ?? StackTrace.current,
+    );
+  }
+}
+
+/// Runs [removeLegacyImageCache] for the platform's legacy location. Started
+/// without awaiting at startup so it does not hold the first frame. Safe to
+/// call on every launch: after the first successful pass there is nothing
+/// left to delete. A failure is logged here and retried on the next launch.
+Future<void> purgeLegacyLinuxImageCache() async {
+  if (!Platform.isLinux) return;
+  try {
+    await removeLegacyImageCache(await getTemporaryDirectory());
+  } catch (e) {
+    developer.log(
+      'legacy image cache purge incomplete: ${redactDiagnostic(e)}',
+      name: 'cache',
+    );
+  }
+}
+
 /// Owns one persistent media cache namespace per account.
 ///
 /// A manager is recreated from the same deterministic namespace after a
@@ -382,7 +451,7 @@ class AccountImageCacheManager {
     Directory? directory,
     AccountCacheLifecycle? lifecycle,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? temporaryDirectory,
+    AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountImageCacheEvictor? evictImageKey,
@@ -394,7 +463,7 @@ class AccountImageCacheManager {
           accountId,
           directory,
           createRepository,
-          temporaryDirectory,
+          cacheBaseDirectory,
           fileService,
           fileSystem,
           _lifecycle,
@@ -673,7 +742,7 @@ class AccountImageCacheManager {
     String accountId,
     Directory? directory,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? temporaryDirectory,
+    AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountCacheLifecycle lifecycle,
@@ -684,7 +753,7 @@ class AccountImageCacheManager {
       _accountDirectory(
         namespace,
         directory,
-        temporaryDirectory ?? getTemporaryDirectory,
+        cacheBaseDirectory ?? defaultImageCacheDirectory,
         storageFileSystem,
       ),
       accountId,
@@ -705,6 +774,13 @@ class AccountImageCacheManager {
       baseConfig = Config(
         namespace,
         repo: repository,
+        fileSystem: accountFileSystem,
+        fileService: accountFileService,
+      );
+    } else if (directory == null && cachePermissionsApply) {
+      baseConfig = Config(
+        namespace,
+        repo: _OwnerOnlyCacheInfoRepository(namespace),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
@@ -743,11 +819,27 @@ class AccountImageCacheManager {
   static Future<file.Directory> _accountDirectory(
     String namespace,
     Directory? directory,
-    AccountCacheDirectoryProvider temporaryDirectory,
+    AccountCacheDirectoryProvider cacheBaseDirectory,
     file.FileSystem fileSystem,
   ) async {
-    final base = directory ?? await temporaryDirectory();
-    return fileSystem.directory(p.join(base.path, namespace));
+    final base = directory ?? await cacheBaseDirectory();
+    final namespaceDirectory = fileSystem.directory(
+      p.join(base.path, namespace),
+    );
+    // Caches written by an earlier build kept default permissions. The walk
+    // runs once per namespace: a marker records that it finished, so later
+    // launches skip it. Current builds restrict every entry as it is created,
+    // so nothing new needs the walk.
+    if (!_restrictedImageNamespaces.contains(namespaceDirectory.path)) {
+      final marker = p.join(namespaceDirectory.path, _ownerOnlyMarker);
+      if (!await File(marker).exists() &&
+          await namespaceDirectory.exists()) {
+        await restrictCacheTree(namespaceDirectory.path);
+        await writeCacheFile(File(marker), '');
+      }
+      _restrictedImageNamespaces.add(namespaceDirectory.path);
+    }
+    return namespaceDirectory;
   }
 
   Future<void> _waitForPending(
@@ -859,6 +951,108 @@ class AccountImageCacheManager {
       }
     }
   }
+}
+
+/// Metadata store for the default image cache on Linux and macOS.
+///
+/// flutter_cache_manager keeps its index in the application support directory
+/// with default permissions: a JSON file on Linux, an sqflite database (with
+/// journal sidecars) on macOS. This store resolves that location on first use,
+/// makes the directory owner-only before the index is created in it, and
+/// restricts the index and its sidecars each time it opens or closes. A new
+/// Linux JSON index is created owner-only up front, because the library's
+/// delayed first save would otherwise create it with default permissions.
+/// Files created later sit in the owner-only directory, so other local users
+/// cannot reach them.
+class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
+  _OwnerOnlyCacheInfoRepository(this._namespace);
+
+  final String _namespace;
+  String? _index;
+  late final Future<CacheInfoRepository> _store = _createStore();
+
+  Future<CacheInfoRepository> _createStore() async {
+    final support = await getApplicationSupportDirectory();
+    await support.create(recursive: true);
+    await restrictCacheDirectory(support.path);
+    final index = p.join(
+      support.path,
+      Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
+    );
+    _index = index;
+    if (!Platform.isMacOS && !await File(index).exists()) {
+      await writeCacheFile(File(index), '[]');
+    }
+    return Platform.isMacOS
+        ? CacheObjectProvider(path: index)
+        : JsonCacheInfoRepository.withFile(File(index));
+  }
+
+  Future<void> _restrictIndex() async {
+    final index = _index;
+    if (index == null) return;
+    await restrictCacheIndex(index);
+  }
+
+  @override
+  Future<bool> exists() async => (await _store).exists();
+
+  @override
+  Future<bool> open() async {
+    final opened = await (await _store).open();
+    await _restrictIndex();
+    return opened;
+  }
+
+  @override
+  Future<dynamic> updateOrInsert(CacheObject cacheObject) async =>
+      (await _store).updateOrInsert(cacheObject);
+
+  @override
+  Future<CacheObject> insert(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async =>
+      (await _store).insert(cacheObject, setTouchedToNow: setTouchedToNow);
+
+  @override
+  Future<CacheObject?> get(String key) async => (await _store).get(key);
+
+  @override
+  Future<int> delete(int id) async => (await _store).delete(id);
+
+  @override
+  Future<int> deleteAll(Iterable<int> ids) async =>
+      (await _store).deleteAll(ids);
+
+  @override
+  Future<int> update(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async =>
+      (await _store).update(cacheObject, setTouchedToNow: setTouchedToNow);
+
+  @override
+  Future<List<CacheObject>> getAllObjects() async =>
+      (await _store).getAllObjects();
+
+  @override
+  Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async =>
+      (await _store).getObjectsOverCapacity(capacity);
+
+  @override
+  Future<List<CacheObject>> getOldObjects(Duration maxAge) async =>
+      (await _store).getOldObjects(maxAge);
+
+  @override
+  Future<bool> close() async {
+    final closed = await (await _store).close();
+    await _restrictIndex();
+    return closed;
+  }
+
+  @override
+  Future<void> deleteDataFile() async => (await _store).deleteDataFile();
 }
 
 /// Tracks cache metadata writes that flutter_cache_manager starts without
@@ -1565,10 +1759,12 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     final lease = _acquire();
     try {
       final sink = delegate.openWrite(mode: mode, encoding: encoding);
+      final path = delegate.path;
       final consumer = _LifecycleSinkConsumer(
         sink,
         lease,
         _lifecycle.removalTimeout,
+        afterClose: () => restrictCacheFile(path),
       );
       final guarded = io.IOSink(consumer, encoding: encoding);
       consumer.attach(guarded);
@@ -1584,10 +1780,15 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     List<int> bytes, {
     io.FileMode mode = io.FileMode.write,
     bool flush = false,
-  }) => _withLease(
-    () async =>
-        wrap(await delegate.writeAsBytes(bytes, mode: mode, flush: flush)),
-  );
+  }) => _withLease(() async {
+    final written = await delegate.writeAsBytes(
+      bytes,
+      mode: mode,
+      flush: flush,
+    );
+    await restrictCacheFile(written.path);
+    return wrap(written);
+  });
 
   @override
   void writeAsBytesSync(
@@ -1636,11 +1837,18 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
 }
 
 class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
-  _LifecycleSinkConsumer(this._delegate, this._lease, this._removalTimeout);
+  _LifecycleSinkConsumer(
+    this._delegate,
+    this._lease,
+    this._removalTimeout, {
+    this.afterClose,
+  });
 
   final io.IOSink _delegate;
   final AccountCacheLease _lease;
   final Duration _removalTimeout;
+  // Runs after a successful close, for example to restrict the written file.
+  final Future<void> Function()? afterClose;
   Future<void>? _active;
   var _released = false;
 
@@ -1694,6 +1902,7 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     try {
       await _delegate.close();
       _lease.ensureOpen();
+      await afterClose?.call();
     } finally {
       _release();
     }
@@ -1776,7 +1985,19 @@ class _AccountDirectoryFileSystem implements FileSystem {
       canCreateDirectory = false;
     }
     final directory = await _directory;
-    if (canCreateDirectory) await directory.create(recursive: true);
+    if (canCreateDirectory) {
+      final existed = await directory.exists();
+      await directory.create(recursive: true);
+      if (!existed) {
+        await restrictCacheDirectory(directory.path);
+        // A namespace born here has no legacy entries to sweep, so record that
+        // now. Without the marker the next launch walks every cached file.
+        await writeCacheFile(
+          io.File(p.join(directory.path, _ownerOnlyMarker)),
+          '',
+        );
+      }
+    }
     return _LifecycleFile(
       directory.fileSystem,
       directory.childFile(safeName) as io.File,
