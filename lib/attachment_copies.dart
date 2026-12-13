@@ -34,8 +34,11 @@ class AttachmentCopies {
     Future<Directory> Function()? temporaryDirectory,
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
     Future<void> Function(Directory directory)? excludeFromBackup,
+    Future<Directory> Function(Directory support)? fallbackSupportDirectory,
   }) : _supportDirectory = supportDirectory ?? _defaultBaseDirectory,
        _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
+       _fallbackSupportDirectory =
+           fallbackSupportDirectory ?? _homeDataDirectory,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
@@ -48,14 +51,20 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
+  /// Name prefix of a run that a purge renamed before deleting it. Such a
+  /// directory is removed by the next purge that finds it.
+  static const _removingPrefix = 'removing-';
+
   /// The native handler that sets the backup attribute on a directory. The
   /// envelope cache uses the same handler, which accepts any directory.
   static const _backupChannel = MethodChannel(
     'app.planka/envelope_cache_backup',
   );
 
-  /// Name prefix of copies that earlier versions wrote to the temp directory.
-  static const _legacyPrefix = 'planka-';
+  /// Names of copies that earlier versions wrote to the temp directory:
+  /// `planka-<id>-<name>`. Planka ids are numeric, so other `planka-` files,
+  /// such as a log, do not match.
+  static final _legacyCopy = RegExp(r'^planka-\d+-');
 
   /// Update APKs that downloadUpdate writes to the temp directory as
   /// `planka-<version>.apk`. They are not copies, and a pending install needs
@@ -72,6 +81,7 @@ class AttachmentCopies {
   static Future<void> _purgeQueue = Future<void>.value();
 
   final Future<Directory> Function() _supportDirectory;
+  final Future<Directory> Function(Directory support) _fallbackSupportDirectory;
   final bool Function() _usesPosixModes;
   final Future<ProcessResult> Function(String, List<String>) _runProcess;
   final Future<void> Function(RandomAccessFile lock) _lockExclusive;
@@ -88,8 +98,68 @@ class AttachmentCopies {
   Object? _purgeError;
 
   Future<Directory> _root() async {
+    final base = await _baseDirectory();
+    return Directory(p.join(base.path, 'opened_attachments'));
+  }
+
+  /// The directory copies and the purge lock live under. The support directory
+  /// is used unless it resolves under a shared temp directory, which
+  /// XDG_DATA_HOME can point at; there other local users can read or pre-create
+  /// copies. Then the user's home data directory is used, and it must not be
+  /// shared either.
+  Future<Directory> _baseDirectory() async {
     final support = await _supportDirectory();
-    return Directory(p.join(support.path, 'opened_attachments'));
+    if (!_usesPosixModes()) return support;
+    final shared = ['/tmp', (await _temporaryDirectory()).path];
+    if (!await _isInAny(support.path, shared)) return support;
+    final fallback = await _fallbackSupportDirectory(support);
+    if (await _isInAny(fallback.path, shared)) {
+      throw FileSystemException(
+        'no private directory outside the shared temp directory',
+        support.path,
+      );
+    }
+    return fallback;
+  }
+
+  /// Whether [path], with symbolic links resolved, is one of [dirs] or inside
+  /// one of them.
+  static Future<bool> _isInAny(String path, Iterable<String> dirs) async {
+    final resolved = await _resolvedPath(path);
+    for (final dir in dirs) {
+      final root = await _resolvedPath(dir);
+      if (p.equals(resolved, root) || p.isWithin(root, resolved)) return true;
+    }
+    return false;
+  }
+
+  /// [path] with its symbolic links resolved. A path that does not exist yet is
+  /// resolved through its nearest existing ancestor.
+  static Future<String> _resolvedPath(String path) async {
+    var existing = p.normalize(path);
+    final missing = <String>[];
+    while (await FileSystemEntity.type(existing, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      final parent = p.dirname(existing);
+      if (parent == existing) break;
+      missing.insert(0, p.basename(existing));
+      existing = parent;
+    }
+    final real = await Directory(existing).resolveSymbolicLinks();
+    return p.joinAll([real, ...missing]);
+  }
+
+  /// Where copies go when the support directory is under a shared temp
+  /// directory: the XDG data home, under the user's home directory.
+  static Future<Directory> _homeDataDirectory(Directory support) async {
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) {
+      throw FileSystemException(
+        'HOME is not set, so there is no private directory for attachment copies',
+        support.path,
+      );
+    }
+    return Directory(p.join(home, '.local', 'share', p.basename(support.path)));
   }
 
   /// Removes the copies of every earlier run that has exited. Runs that are
@@ -129,9 +199,10 @@ class AttachmentCopies {
     await earlier;
     RandomAccessFile? purgeLock;
     try {
-      final support = await _supportDirectory();
+      final base = await _baseDirectory();
+      await base.create(recursive: true);
       purgeLock = await File(
-        p.join(support.path, _purgeLockName),
+        p.join(base.path, _purgeLockName),
       ).open(mode: FileMode.write);
       await purgeLock.lock(FileLock.blockingExclusive);
       await purge();
@@ -147,8 +218,16 @@ class AttachmentCopies {
   Future<void> _purgeRuns() async {
     final root = await _root();
     if (!await root.exists()) return;
-    await for (final entry in root.list()) {
+    final entries = await root.list().toList();
+    for (final entry in entries) {
       if (entry is! Directory) continue;
+      // A run renamed by an earlier purge, whose delete was cut short. It was
+      // unlocked when it was renamed, and nothing else is created under this
+      // name, so it is removed as it is.
+      if (p.basename(entry.path).startsWith(_removingPrefix)) {
+        await _deleteRun(entry);
+        continue;
+      }
       // Checked before the live set: a run registers itself in that set before
       // it is published, so a published run is always in one of them. No marker
       // means the run is still being created; leave it.
@@ -169,25 +248,32 @@ class AttachmentCopies {
       }
       await lock.close();
       if (!await entry.exists()) continue;
+      // The run is renamed before any file is removed. A recursive delete can
+      // stop part way and remove the marker first; the `removing-` name is kept
+      // by the next purge instead, so the rest of the run is never skipped.
+      final removing = Directory(
+        p.join(root.path, '$_removingPrefix${p.basename(entry.path)}'),
+      );
       try {
-        await _deleteEntry(entry);
+        await entry.rename(removing.path);
       } on FileSystemException catch (e) {
         // The default app still has a copy open. It is removed at a later launch.
-        if (_isSharingViolation(e)) {
-          await _restoreMarker(entry);
-          continue;
-        }
+        if (_isSharingViolation(e)) continue;
         rethrow;
       }
+      await _deleteRun(removing);
     }
   }
 
-  /// Puts back the marker that a failed recursive delete may have removed.
-  /// Without it, every later launch skips the rest of the run for good.
-  Future<void> _restoreMarker(Directory run) async {
-    if (!await run.exists()) return;
-    final marker = File(p.join(run.path, _readyName));
-    if (!await marker.exists()) await marker.create();
+  /// Deletes a run directory. Copies the default app still has open are left
+  /// for a later launch.
+  Future<void> _deleteRun(Directory run) async {
+    try {
+      await _deleteEntry(run);
+    } on FileSystemException catch (e) {
+      if (_isSharingViolation(e)) return;
+      rethrow;
+    }
   }
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
@@ -202,7 +288,7 @@ class AttachmentCopies {
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
-      if (!name.startsWith(_legacyPrefix)) continue;
+      if (!_legacyCopy.hasMatch(name)) continue;
       if (_updateApk.hasMatch(name)) continue;
       try {
         await _deleteEntry(entry);

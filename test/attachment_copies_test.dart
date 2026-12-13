@@ -34,6 +34,8 @@ void main() {
 
   int mode(String path) => FileStat.statSync(path).mode & 0x1ff;
 
+  Directory runRoot() => Directory(p.join(support.path, 'opened_attachments'));
+
   // errno for a non-blocking lock that another process holds, per platform.
   int contendedErrno() {
     if (Platform.isWindows) return 33; // ERROR_LOCK_VIOLATION
@@ -151,9 +153,21 @@ void main() {
     await live.close();
   });
 
+  test('purge keeps other planka files in the temp directory', () async {
+    final legacy = File(p.join(temp.path, 'planka-42-report.pdf'))
+      ..writeAsStringSync('pdf');
+    final log = File(p.join(temp.path, 'planka-server.log'))
+      ..writeAsStringSync('log');
+
+    await copies().purgeStale();
+
+    expect(legacy.existsSync(), isFalse);
+    expect(log.existsSync(), isTrue);
+  });
+
   test('purge removes legacy copies left in the temp directory', () async {
     // Earlier versions wrote copies here, shared with other local users on Linux.
-    final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+    final legacy = File(p.join(temp.path, 'planka-1-report.pdf'))
       ..writeAsStringSync('pdf');
     final unrelated = File(p.join(temp.path, 'notes.txt'))
       ..writeAsStringSync('keep');
@@ -167,7 +181,7 @@ void main() {
   test('every launch removes legacy copies that predate it', () async {
     await copies().purgeStale();
     // An older build that was still running wrote this after the last launch.
-    final late = File(p.join(temp.path, 'planka-a1-late.pdf'))
+    final late = File(p.join(temp.path, 'planka-1-late.pdf'))
       ..writeAsStringSync('pdf');
 
     await copies().purgeStale();
@@ -176,7 +190,7 @@ void main() {
   });
 
   test('prepare waits for the legacy scan before it creates a copy', () async {
-    final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+    final legacy = File(p.join(temp.path, 'planka-1-report.pdf'))
       ..writeAsStringSync('pdf');
     // The scan reads the temp directory only once this is completed.
     final tempDir = Completer<Directory>();
@@ -206,7 +220,7 @@ void main() {
   test(
     'a legacy copy skipped while open is removed at the next launch',
     () async {
-      final held = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      final held = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
       final first = AttachmentCopies(
         supportDirectory: () async => support,
@@ -226,7 +240,7 @@ void main() {
   test(
     'a legacy copy that cannot be removed stops new copies',
     () async {
-      final legacy = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      final legacy = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
       // Entries cannot be removed from a directory the owner cannot write to.
       Process.runSync('chmod', ['500', temp.path]);
@@ -248,7 +262,7 @@ void main() {
   test(
     'a legacy copy still open in another app is skipped, not fatal',
     () async {
-      final held = File(p.join(temp.path, 'planka-a1-report.pdf'))
+      final held = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
       final copy = AttachmentCopies(
         supportDirectory: () async => support,
@@ -266,7 +280,7 @@ void main() {
   );
 
   test('a stale run still open in another app is skipped, not fatal', () async {
-    final stale = staleRun('held');
+    staleRun('held');
     final copy = AttachmentCopies(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
@@ -276,34 +290,135 @@ void main() {
     await copy.purgeStale();
     final path = await copy.prepare('a1', 'report.pdf');
 
-    expect(stale.existsSync(), isTrue);
+    expect(
+      File(
+        p.join(runRoot().path, 'removing-run-held', 'planka-a0-old.pdf'),
+      ).existsSync(),
+      isTrue,
+    );
     expect(File(path).existsSync(), isTrue);
     await copy.close();
   });
 
   test(
-    'a run partly deleted before a copy was found open is purged later',
+    'a run whose delete fails part way is removed at the next launch',
     () async {
       final stale = staleRun('partial');
-      final copy = AttachmentCopies(
+      final failing = AttachmentCopies(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
-          // A recursive delete can remove the marker before it reaches the copy.
+          // A recursive delete that removes the marker, then fails with a
+          // permission error before it reaches the rest of the run.
           File(p.join(entry.path, '.ready')).deleteSync();
-          throw sharingViolation(entry.path);
+          throw FileSystemException(
+            'delete failed',
+            entry.path,
+            OSError('Permission denied', 13),
+          );
         },
       );
 
+      await expectLater(
+        failing.purgeStale(),
+        throwsA(isA<FileSystemException>()),
+      );
+      await expectLater(
+        failing.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      final removing = Directory(
+        p.join(runRoot().path, 'removing-run-partial'),
+      );
+      expect(stale.existsSync(), isFalse);
+      expect(removing.existsSync(), isTrue);
+
+      final copy = copies();
       await copy.purgeStale();
 
-      expect(File(p.join(stale.path, '.ready')).existsSync(), isTrue);
-
-      await copies().purgeStale();
-
-      expect(stale.existsSync(), isFalse);
+      expect(removing.existsSync(), isFalse);
+      final path = await copy.prepare('a1', 'report.pdf');
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
     },
   );
+
+  test(
+    'a support directory redirected into the shared temp dir is not used',
+    () async {
+      final shared = Directory(p.join(support.path, 'shared-tmp'))
+        ..createSync();
+      final redirected = Directory(p.join(shared.path, 'planka_app'))
+        ..createSync();
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => redirected,
+        temporaryDirectory: () async => shared,
+        fallbackSupportDirectory: (support) async => Directory(
+          p.join(home.path, '.local', 'share', p.basename(support.path)),
+        ),
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(home.path, path), isTrue);
+      expect(p.isWithin(shared.path, path), isFalse);
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
+    },
+  );
+
+  test(
+    'a support directory that links into the shared temp dir is not used',
+    () async {
+      final shared = Directory(p.join(support.path, 'shared-tmp'))
+        ..createSync();
+      final link = Link(p.join(support.path, 'linked'))
+        ..createSync(shared.path);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(link.path),
+        temporaryDirectory: () async => shared,
+        fallbackSupportDirectory: (support) async => Directory(
+          p.join(home.path, '.local', 'share', p.basename(support.path)),
+        ),
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(home.path, path), isTrue);
+      expect(p.isWithin(shared.path, path), isFalse);
+      await copy.close();
+    },
+  );
+
+  for (final mode in ['700', '600']) {
+    test(
+      'a failed chmod $mode refuses to return a copy path',
+      () async {
+        final copy = AttachmentCopies(
+          supportDirectory: () async => support,
+          temporaryDirectory: () async => temp,
+          runProcess: (executable, arguments) async {
+            // Only the chmod for this mode fails; every other one succeeds.
+            final failed = arguments.first == mode;
+            return ProcessResult(
+              0,
+              failed ? 1 : 0,
+              '',
+              'chmod: Operation not permitted',
+            );
+          },
+        );
+
+        await expectLater(
+          copy.prepare('a1', 'report.pdf'),
+          throwsA(isA<FileSystemException>()),
+        );
+      },
+      skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+    );
+  }
 
   test(
     'purge keeps an update APK that a pending install still needs',
@@ -330,7 +445,7 @@ void main() {
   test('purge never follows a legacy link out of the temp directory', () async {
     final target = File(p.join(support.path, 'target.txt'))
       ..writeAsStringSync('keep');
-    Link(p.join(temp.path, 'planka-a1-link.pdf')).createSync(target.path);
+    Link(p.join(temp.path, 'planka-1-link.pdf')).createSync(target.path);
 
     await copies().purgeStale();
 
