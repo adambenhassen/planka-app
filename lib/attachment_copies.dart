@@ -51,6 +51,9 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
+  /// The other-write mode bit (S_IWOTH, 0o002).
+  static const _otherWrite = 0x2;
+
   /// Name prefix of a run that a purge renamed before deleting it. Such a
   /// directory is removed by the next purge that finds it.
   static const _removingPrefix = 'removing-';
@@ -99,27 +102,60 @@ class AttachmentCopies {
 
   Future<Directory> _root() async {
     final base = await _baseDirectory();
-    return Directory(p.join(base.path, 'opened_attachments'));
+    final root = Directory(p.join(base.path, 'opened_attachments'));
+    if (_usesPosixModes()) {
+      // This app never creates a link here. Following one could send copies to
+      // a shared directory after the base was checked, so it is refused.
+      if (await FileSystemEntity.isLink(root.path)) {
+        throw FileSystemException('copies root is a symbolic link', root.path);
+      }
+      if (!await _isPrivate(root.path)) {
+        throw FileSystemException('copies root is not private', root.path);
+      }
+    }
+    return root;
   }
 
   /// The directory copies and the purge lock live under. The support directory
-  /// is used unless it resolves under a shared temp directory, which
-  /// XDG_DATA_HOME can point at; there other local users can read or pre-create
-  /// copies. Then the user's home data directory is used, and it must not be
-  /// shared either.
+  /// is used unless it is not private (see [_isPrivate]), for example when
+  /// XDG_DATA_HOME points under a shared directory. Then the user's home data
+  /// directory is used, and it must be private too.
   Future<Directory> _baseDirectory() async {
     final support = await _supportDirectory();
     if (!_usesPosixModes()) return support;
-    final shared = ['/tmp', (await _temporaryDirectory()).path];
-    if (!await _isInAny(support.path, shared)) return support;
+    if (await _isPrivate(support.path)) return support;
     final fallback = await _fallbackSupportDirectory(support);
-    if (await _isInAny(fallback.path, shared)) {
-      throw FileSystemException(
-        'no private directory outside the shared temp directory',
-        support.path,
-      );
+    if (await _isPrivate(fallback.path)) return fallback;
+    throw FileSystemException(
+      'no private directory outside shared directories',
+      support.path,
+    );
+  }
+
+  /// Whether [path], with symbolic links resolved, is outside the shared temp
+  /// directories, and no directory on its path is writable by other users.
+  Future<bool> _isPrivate(String path) async {
+    final resolved = await _resolvedPath(path);
+    final shared = ['/tmp', (await _temporaryDirectory()).path];
+    if (await _isInAny(resolved, shared)) return false;
+    return !await _hasOtherWritableAncestor(resolved);
+  }
+
+  /// Whether [path] or one of its ancestors is writable by other users. The
+  /// sticky bit does not help: anyone can still create an entry in a sticky
+  /// directory such as /var/tmp, so a path under it can be pre-created.
+  static Future<bool> _hasOtherWritableAncestor(String path) async {
+    var dir = p.normalize(path);
+    while (true) {
+      final stat = await FileStat.stat(dir);
+      if (stat.type != FileSystemEntityType.notFound &&
+          (stat.mode & _otherWrite) != 0) {
+        return true;
+      }
+      final parent = p.dirname(dir);
+      if (parent == dir) return false;
+      dir = parent;
     }
-    return fallback;
   }
 
   /// Whether [path], with symbolic links resolved, is one of [dirs] or inside

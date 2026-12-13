@@ -392,6 +392,67 @@ void main() {
     },
   );
 
+  // A directory other users can write to, one level under the test support dir.
+  Directory otherWritable(String name) {
+    final dir = Directory(p.join(support.path, name))..createSync();
+    Process.runSync('chmod', ['777', dir.path]);
+    return dir;
+  }
+
+  test(
+    'a support directory under a world-writable directory is not used',
+    () async {
+      final shared = otherWritable('world-writable');
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(home.path, path), isTrue);
+      expect(p.isWithin(shared.path, path), isFalse);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'copies are refused when neither support nor fallback directory is private',
+    () async {
+      final shared = otherWritable('world-writable');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async =>
+            Directory(p.join(shared.path, 'home')),
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(shared.listSync(), isEmpty);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'an opened_attachments link into the shared temp dir is refused',
+    () async {
+      Link(runRoot().path).createSync(temp.path);
+
+      await expectLater(
+        copies().prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(temp.listSync(), isEmpty);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
   for (final mode in ['700', '600']) {
     test(
       'a failed chmod $mode refuses to return a copy path',
