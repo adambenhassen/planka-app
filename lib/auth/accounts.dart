@@ -100,11 +100,16 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
 /// Linux desktop store. Values live in the Secret Service keyring when one is
 /// reachable, and in the owner-only file store otherwise.
 ///
-/// On the first use in a launch, file values for [storedKeys] move into the
-/// keyring. A file is deleted only after its value reads back equal in the
-/// keyring. When both hold a key, the keyring value wins and a differing file
-/// is left in place. A failed keyring call switches the rest of the launch to
-/// the file store.
+/// The keyring is authoritative for a key unless the file store holds a
+/// fallback marker for it. A fallback write or delete stores its file change,
+/// then records the marker, so the keyring copy is ignored until a launch with a
+/// reachable keyring reconciles the key. Markers hold key names only.
+///
+/// Each launch with a reachable keyring reconciles before reading. A marked
+/// file value moves into the keyring and is deleted only after it reads back
+/// equal. An unmarked file value is an upgrade when the keyring holds nothing
+/// for the key and stale otherwise. A failed step keeps the file and its marker,
+/// and the launch uses the file store.
 class LinuxKeyringStore implements SecureKeyValueStore {
   /// Every key [AccountStore] writes.
   static const storedKeys = [
@@ -118,11 +123,17 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<void>? _migration;
   var _keyringActive = false;
 
+  /// Values this launch wrote or removed. Reads return them first, so a launch
+  /// sees its own changes even when the keyring cannot confirm them.
+  final _launchValues = <String, String?>{};
+
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
     required SecureKeyValueStore files,
   }) : _keyring = keyring,
        _files = files;
+
+  static String _markerKey(String key) => 'fallback.$key';
 
   Future<bool> _keyringReady() async {
     await (_migration ??= _migrate());
@@ -130,41 +141,78 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }
 
   Future<void> _migrate() async {
-    _keyringActive = await _moveFileValuesIntoKeyring();
+    _keyringActive = await _reconcile();
   }
 
-  /// Returns false, leaving the failed key's file in place, at the first
-  /// keyring failure or read-back mismatch.
-  Future<bool> _moveFileValuesIntoKeyring() async {
+  /// Returns false at the first failed step. The file and marker for that key
+  /// stay, and the launch uses the file store.
+  Future<bool> _reconcile() async {
     for (final key in storedKeys) {
-      // Only a write from this step may be undone. The keyring held nothing
-      // for the key before it, so removing that write cannot lose a value.
-      var wrote = false;
       try {
+        final marked = await _files.read(_markerKey(key)) != null;
         final fileValue = await _files.read(key);
-        if (fileValue == null) continue;
-        final keyringValue = await _keyring.read(key);
-        if (keyringValue != null) {
-          if (keyringValue == fileValue) await _files.delete(key);
-          continue;
+        if (marked) {
+          if (!await _restoreMarked(key, fileValue)) return false;
+        } else if (fileValue != null) {
+          if (!await _adoptUnmarked(key, fileValue)) return false;
         }
-        wrote = true;
-        await _keyring.write(key, fileValue);
-        if (await _keyring.read(key) != fileValue) {
-          await _forgetKeyringCopy(key);
-          return false;
-        }
-        await _files.delete(key);
       } catch (_) {
-        if (wrote) await _forgetKeyringCopy(key);
         return false;
       }
     }
     return true;
   }
 
+  /// Moves a marked key's file value, or its absence, into the keyring. The
+  /// marker goes before the file, so a failure after the keyring check leaves
+  /// the file in place with its marker.
+  Future<bool> _restoreMarked(String key, String? fileValue) async {
+    if (fileValue == null) {
+      await _keyring.delete(key);
+      if (await _keyring.read(key) != null) return false;
+    } else {
+      await _keyring.write(key, fileValue);
+      if (await _keyring.read(key) != fileValue) return false;
+    }
+    await _files.delete(_markerKey(key));
+    if (fileValue != null) await _files.delete(key);
+    _launchValues[key] = fileValue;
+    return true;
+  }
+
+  /// An unmarked file value is stale when the keyring holds a value for the key,
+  /// and an upgrade otherwise. Any doubt about the keyring leaves a marker, so
+  /// the file keeps its value and wins for this launch.
+  Future<bool> _adoptUnmarked(String key, String fileValue) async {
+    var keyringWritten = false;
+    try {
+      final keyringValue = await _keyring.read(key);
+      if (keyringValue != null) {
+        _launchValues[key] = keyringValue;
+        await _deleteQuietly(_files, key);
+        return true;
+      }
+      keyringWritten = true;
+      await _keyring.write(key, fileValue);
+      if (await _keyring.read(key) == fileValue) {
+        await _deleteQuietly(_files, key);
+        _launchValues[key] = fileValue;
+        return true;
+      }
+    } catch (_) {}
+    try {
+      await _files.write(_markerKey(key), key);
+    } catch (_) {
+      // Without a marker the keyring copy would win next launch. Remove only
+      // a copy this step wrote.
+      if (keyringWritten) await _deleteQuietly(_keyring, key);
+    }
+    return false;
+  }
+
   @override
   Future<String?> read(String key) async {
+    if (_launchValues.containsKey(key)) return _launchValues[key];
     if (await _keyringReady()) {
       try {
         return await _keyring.read(key);
@@ -173,8 +221,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       }
     }
     final fileValue = await _files.read(key);
-    if (fileValue != null) return fileValue;
-    // A key moved earlier in this launch lives only in the keyring.
+    if (fileValue != null || await _files.read(_markerKey(key)) != null) {
+      return fileValue;
+    }
+    // Unmarked and absent from the file store, so the keyring still decides.
     try {
       return await _keyring.read(key);
     } catch (_) {
@@ -187,40 +237,57 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       try {
         await _keyring.write(key, value);
-        await _forgetFileCopy(key);
+        _launchValues[key] = value;
+        // The keyring holds the value, so a stale file copy that cannot be
+        // removed here is removed by the next launch.
+        await _deleteQuietly(_files, key);
         return;
       } catch (_) {
         _keyringActive = false;
       }
     }
-    await _files.write(key, value);
-    await _forgetKeyringCopy(key);
+    await _writeToFiles(key, value);
   }
 
   @override
   Future<void> delete(String key) async {
     if (await _keyringReady()) {
+      // The file copy goes first. If it cannot be removed, the keyring copy is
+      // left as it was and no unmarked file is left without one.
+      await _files.delete(key);
       try {
         await _keyring.delete(key);
+        _launchValues[key] = null;
+        return;
       } catch (_) {
         _keyringActive = false;
       }
     }
+    await _removeFromFiles(key);
+  }
+
+  /// A fallback write: the file change first, then its marker. Either failing
+  /// fails the call.
+  Future<void> _writeToFiles(String key, String value) async {
+    await _files.write(key, value);
+    _launchValues[key] = value;
+    await _files.write(_markerKey(key), key);
+  }
+
+  /// A fallback delete: the file change first, then its marker. The keyring
+  /// copy stays until a launch with a reachable keyring reconciles it.
+  Future<void> _removeFromFiles(String key) async {
     await _files.delete(key);
-    if (!_keyringActive) await _forgetKeyringCopy(key);
+    _launchValues[key] = null;
+    await _files.write(_markerKey(key), key);
   }
 
-  // Best effort: a keyring copy left behind would win over the file on the
-  // next launch, so remove it when the file store takes over the key.
-  Future<void> _forgetKeyringCopy(String key) async {
+  static Future<void> _deleteQuietly(
+    SecureKeyValueStore store,
+    String key,
+  ) async {
     try {
-      await _keyring.delete(key);
-    } catch (_) {}
-  }
-
-  Future<void> _forgetFileCopy(String key) async {
-    try {
-      await _files.delete(key);
+      await store.delete(key);
     } catch (_) {}
   }
 }
