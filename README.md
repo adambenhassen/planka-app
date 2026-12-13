@@ -93,6 +93,29 @@ the keyring, so `flutter_secure_storage` is linked but not called there.
 
 Sign in with your server URL (e.g. `https://planka.example.com`), email or username, and password.
 
+## Verifying a download
+
+Every release publishes `SHA256SUMS` beside its artifacts. Download it into the
+same folder as the file you want to check, then run:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+The line for your file must end in `OK`. `--ignore-missing` skips the entries
+for artifacts you did not download. On macOS, `shasum -a 256 <file>` prints the
+hash to compare with the matching line in `SHA256SUMS`.
+
+On Windows, run this in PowerShell in the same folder:
+
+```powershell
+Get-FileHash -Algorithm SHA256 planka-windows-x64.zip
+```
+
+Compare the `Hash` it prints with the matching line in `SHA256SUMS`. PowerShell
+prints the hash in capitals and the file lists it in lowercase; the two are the
+same when they match.
+
 ## Development
 
 A disposable Planka server for development and fixture recording:
