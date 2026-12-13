@@ -18,6 +18,7 @@ import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _ControlledMediaCache implements BaseCacheManager {
   _ControlledMediaCache({
@@ -199,6 +200,23 @@ class _TestFileServiceResponse implements FileServiceResponse {
 
   @override
   String get fileExtension => 'file';
+}
+
+/// Sends one chunk and then fails, like a download cut off mid-transfer.
+class _InterruptedFileService extends FileService {
+  @override
+  Future<FileServiceResponse> get(
+    String url, {
+    Map<String, String>? headers,
+  }) async => _InterruptedFileServiceResponse();
+}
+
+class _InterruptedFileServiceResponse extends _TestFileServiceResponse {
+  @override
+  Stream<List<int>> get content async* {
+    yield [1, 2, 3];
+    throw SocketException('connection reset');
+  }
 }
 
 class _StatusFileService extends FileService {
@@ -1536,6 +1554,9 @@ void main() {
     () async {
       if (!Platform.isMacOS) return;
       TestWidgetsFlutterBinding.ensureInitialized();
+      // The host test run has no native sqflite plugin, so the metadata
+      // database needs the FFI factory before CacheObjectProvider can open it.
+      databaseFactory = databaseFactoryFfi;
       final root = await Directory.systemTemp.createTemp('media_macos_index');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
@@ -1579,6 +1600,154 @@ void main() {
           reason: suffix,
         );
       }
+    },
+  );
+
+  test(
+    'a failed namespace chmod settles the request and purge runs after recovery',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      databaseFactory = databaseFactoryFfi;
+      final root = await Directory.systemTemp.createTemp('media_ns_chmod');
+      addTearDown(() => root.delete(recursive: true));
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final lifecycle = AccountCacheLifecycle();
+      final cache = AccountImageCacheManager(
+        lifecycle: lifecycle,
+        cacheBaseDirectory: () async => root,
+        createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$namespace.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#namespace-chmod';
+      const imageUrl = 'https://planka.example/attachments/7/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final namespace = p.join(
+        root.path,
+        'planka-images-${sha256.convert(utf8.encode(account))}',
+      );
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      var denied = true;
+      chmodProcess = (executable, arguments) async {
+        if (denied && arguments.last == namespace) {
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      final failure = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key)
+          .then<Object?>((_) => null, onError: (Object error) => error)
+          .timeout(const Duration(seconds: 10));
+      expect(failure, isA<CacheOperationException>());
+
+      denied = false;
+      await cache.purgeAccount(account);
+      lifecycle.completeRemoval(account);
+      lifecycle.reopen(account);
+      final recovered = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(FileStat.statSync(namespace).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'a denied index chmod returns a cache error promptly and recovers',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      databaseFactory = databaseFactoryFfi;
+      final root = await Directory.systemTemp.createTemp('media_index_chmod');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#index-chmod';
+      const imageUrl = 'https://planka.example/attachments/8/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      var denied = true;
+      chmodProcess = (executable, arguments) async {
+        final name = p.basename(arguments.last);
+        if (denied && (name.endsWith('.json') || name.endsWith('.db'))) {
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      final failure = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key)
+          .then<Object?>((_) => null, onError: (Object error) => error)
+          .timeout(const Duration(seconds: 10));
+      expect(failure, isA<CacheOperationException>());
+
+      denied = false;
+      final recovered = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'an interrupted download leaves its partial file owner-only',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final root = await Directory.systemTemp.createTemp('media_partial');
+      addTearDown(() => root.delete(recursive: true));
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$namespace.json')),
+        ),
+        fileService: _InterruptedFileService(),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#interrupted';
+      const imageUrl = 'https://planka.example/attachments/9/cover.png';
+      final namespace = Directory(
+        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      );
+
+      await expectLater(
+        cache
+            .forAccount(account)
+            .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl)),
+        throwsA(isA<CacheOperationException>()),
+      );
+
+      final partials = namespace
+          .listSync()
+          .whereType<File>()
+          .where((entry) => !p.basename(entry.path).startsWith('.'))
+          .toList();
+      expect(partials, hasLength(1));
+      expect(FileStat.statSync(partials.single.path).mode & 0x1FF, 0x180);
     },
   );
 

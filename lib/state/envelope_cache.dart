@@ -38,6 +38,7 @@ class EnvelopeCache {
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
   final Set<String> _restrictedRoots = {};
+  Future<void> _directoryCreations = Future<void>.value();
 
   Future<File> _file(String key, {bool requireBackupExclusion = false}) async {
     final bucket = _bucketForKey(key);
@@ -113,13 +114,33 @@ class EnvelopeCache {
     if (child == null) return root;
 
     final directory = Directory('${root.path}/$child');
-    final existed = await directory.exists();
-    await directory.create(recursive: true);
-    if (!existed) await restrictCacheDirectory(directory.path);
+    await _createRestrictedDirectory(directory);
     if (!await _excludeFromBackup(directory) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
     return directory;
+  }
+
+  /// Creates an account bucket owner-only. A bucket that this call creates is
+  /// removed again when its restriction fails, so the next write creates it
+  /// and retries the chmod. Otherwise a bucket left at the default mode would
+  /// look finished to every later write and every later launch, because an
+  /// existing bucket is not restricted again. Creation is serialized, so no
+  /// other write can use a bucket that is about to be removed.
+  Future<void> _createRestrictedDirectory(Directory directory) {
+    final creation = _directoryCreations.then((_) async {
+      if (await directory.exists()) return;
+      await directory.create(recursive: true);
+      try {
+        await restrictCacheDirectory(directory.path);
+      } catch (_) {
+        // The bucket is empty, so this removes only the directory just made.
+        await directory.delete();
+        rethrow;
+      }
+    });
+    _directoryCreations = creation.then<void>((_) {}, onError: (_) {});
+    return creation;
   }
 
   Future<bool> _excludeFromBackup(Directory directory) async {

@@ -182,6 +182,32 @@ void main() {
     expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
   });
 
+  test('a bucket whose chmod failed once is restricted by the next write', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    const key = 'https://planka.example#u1-board';
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    var failBucket = true;
+    chmodProcess = (executable, arguments) async {
+      final target = arguments.last;
+      if (failBucket && target.startsWith('${dir.path}/envelope_cache/account-')) {
+        failBucket = false;
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+
+    expect(await cache.putReplacement(key, env('first')), isFalse);
+    expect(await cache.putReplacement(key, env('second')), isTrue);
+
+    final bucket = Directory('${dir.path}/envelope_cache')
+        .listSync()
+        .whereType<Directory>()
+        .singleWhere((entry) => entry.path.contains('/account-'));
+    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+    expect((await cache.get(key))!.item['name'], 'second');
+  });
+
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
     final messages = <String>[];
