@@ -393,9 +393,9 @@ void main() {
   );
 
   // A directory other users can write to, one level under the test support dir.
-  Directory otherWritable(String name) {
+  Directory otherWritable(String name, {String mode = '777'}) {
     final dir = Directory(p.join(support.path, name))..createSync();
-    Process.runSync('chmod', ['777', dir.path]);
+    Process.runSync('chmod', [mode, dir.path]);
     return dir;
   }
 
@@ -403,6 +403,26 @@ void main() {
     'a support directory under a world-writable directory is not used',
     () async {
       final shared = otherWritable('world-writable');
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(home.path, path), isTrue);
+      expect(p.isWithin(shared.path, path), isFalse);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a support directory under a group-writable directory is not used',
+    () async {
+      final shared = otherWritable('group-writable', mode: '770');
       final home = Directory(p.join(support.path, 'home'))..createSync();
       final copy = AttachmentCopies(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),

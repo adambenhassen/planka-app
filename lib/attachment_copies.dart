@@ -51,8 +51,11 @@ class AttachmentCopies {
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
-  /// The other-write mode bit (S_IWOTH, 0o002).
+  /// The other-write mode bit (S_IWOTH, 0o002) and the group-write bit
+  /// (S_IWGRP, 0o020). A group member can create entries in a group-writable
+  /// directory just as another user can in a world-writable one.
   static const _otherWrite = 0x2;
+  static const _groupWrite = 0x10;
 
   /// Name prefix of a run that a purge renamed before deleting it. Such a
   /// directory is removed by the next purge that finds it.
@@ -133,7 +136,8 @@ class AttachmentCopies {
   }
 
   /// Whether [path], with symbolic links resolved, is outside the shared temp
-  /// directories, and no directory on its path is writable by other users.
+  /// directories, and no directory on its path is writable by other users or
+  /// their group.
   Future<bool> _isPrivate(String path) async {
     final resolved = await _resolvedPath(path);
     final shared = ['/tmp', (await _temporaryDirectory()).path];
@@ -141,15 +145,16 @@ class AttachmentCopies {
     return !await _hasOtherWritableAncestor(resolved);
   }
 
-  /// Whether [path] or one of its ancestors is writable by other users. The
-  /// sticky bit does not help: anyone can still create an entry in a sticky
-  /// directory such as /var/tmp, so a path under it can be pre-created.
+  /// Whether [path] or one of its ancestors is writable by other users or by
+  /// their group. The sticky bit does not help: anyone can still create an
+  /// entry in a sticky directory such as /var/tmp, so a path under it can be
+  /// pre-created.
   static Future<bool> _hasOtherWritableAncestor(String path) async {
     var dir = p.normalize(path);
     while (true) {
       final stat = await FileStat.stat(dir);
       if (stat.type != FileSystemEntityType.notFound &&
-          (stat.mode & _otherWrite) != 0) {
+          (stat.mode & (_otherWrite | _groupWrite)) != 0) {
         return true;
       }
       final parent = p.dirname(dir);
