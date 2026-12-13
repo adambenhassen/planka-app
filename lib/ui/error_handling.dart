@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../api/planka_api.dart';
+import '../auth/accounts.dart';
 import '../l10n/gen/app_localizations.dart';
 import '../security_redaction.dart';
 
@@ -10,6 +11,8 @@ void showApiError(BuildContext context, Object error) {
     ApiException(statusCode: 401) =>
       AppLocalizations.of(context).errorInvalidCredentials,
     ApiException(:final message) => message,
+    AccountStorageUnavailableException() =>
+      AppLocalizations.of(context).errorNoHomeDirectory,
     _ => redactDiagnostic(error),
   };
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(

@@ -90,6 +90,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errorInvalidCredentials => 'Invalid credentials';
 
   @override
+  String get errorNoHomeDirectory =>
+      'No home directory is set, so this account cannot be saved.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override

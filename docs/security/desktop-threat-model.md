@@ -44,11 +44,11 @@ desktop because unsigned local builds cannot use it. Linux does link
 | 1 | Another local user reads the token. | `700` directory and `600` file. | `chmod` is best-effort: a failure is ignored, so the file keeps its default mode. On first creation the file exists with the umask default until `chmod` runs. Windows has no `chmod`; it relies on the profile's ACLs. |
 | 2 | Another process running as the same user reads the token. | None. The token is plaintext on disk. | Accepted for all desktop builds. The owner's user account is the trust boundary. A libsecret-backed store on Linux would reduce this; it is an app code change and is not in MAIN-435. |
 | 3 | The token leaks through home backups, dotfile sync or a copied home directory. | None in the app. | Accepted. The owner controls those tools. |
-| 4 | `HOME` is unset, so the store falls back to `Directory.systemTemp` (`/tmp` on Linux). A local attacker who pre-creates `/tmp/.planka_app`, or a symlink at that path, can read the token or redirect the write. | None. `chmod` fails silently against a directory the user does not own. | Low likelihood on a normal desktop session, where `HOME` is set. High impact: token disclosure to another local user. Recommended fix: refuse to store the token when `HOME` is unset. This is app code and is not in MAIN-435. |
+| 4 | `HOME` is unset, so the store falls back to `Directory.systemTemp` (`/tmp` on Linux). A local attacker who pre-creates `/tmp/.planka_app`, or a symlink at that path, can read the token or redirect the write. | When `HOME` and `USERPROFILE` are both unset or empty, the store reads and writes nothing, so the temp directory is never used. Sign-in reports that the account cannot be saved and keeps no session. | Low likelihood on a normal desktop session, where `HOME` is set. High impact if the fallback were used: token disclosure to another local user. |
 | 5 | The token appears in logs, errors or the UI. | `registerSecret(token)` adds the token to the redaction set, and `redactDiagnostic` applies it at diagnostic and UI boundaries. | Redaction covers the boundaries it is applied to. It does not cover data the app writes without passing through them. |
 | 6 | Card attachments and board data are readable by other local users. | Attachments are written to the temporary directory, and cached board data to the application support directory, with default permissions. The cache is not encrypted and is included in desktop backups. | Depends on the owner's home and temp directory modes. Attachment copies are not deleted after they are opened. Follow-up: set `600` on written attachments and clear them after opening. Both are app code changes. |
 | 7 | A malicious attachment from the server runs when the owner opens it. | The file is opened only on an explicit user action, through `xdg-open` (`open_filex` has no Linux plugin). | Accepted. The desktop's default handler decides what runs. |
-| 8 | The release tarball is replaced or tampered with. | GitHub release permissions only. | No checksum or signature is published, so users cannot verify the download. Recommended follow-up: publish a `SHA256SUMS` file from the release job and document it in the README. |
+| 8 | The release tarball is replaced or tampered with. | GitHub release permissions. The release publishes `SHA256SUMS` (the `checksums` job), the publish gate refuses a release without it, with an empty or malformed one, whose assets differ from the artifacts it lists, or whose downloaded assets fail `sha256sum -c`, and the README says how to check a download. | A party who can edit the release can replace `SHA256SUMS` too. Signatures are out of scope (MAIN-5212). |
 | 9 | The native runner adds attack surface. | `linux/runner/main.cc` and `my_application.cc` are the stock Flutter runner. They open no sockets, spawn no processes and add no IPC. Network traffic is the Dart HTTP and socket.io client to the configured server. | None added. |
 | 10 | A release with a CI step that can publish is misused. | The release job needs `contents: write`, the same as the other platforms. The Linux job adds no new permission. | Unchanged from the existing release gate. |
 
@@ -57,18 +57,17 @@ desktop because unsigned local builds cannot use it. Linux does link
 MAIN-435 adds a Linux distribution of the same file-based store. It does not
 change how credentials are stored, and it adds no Linux-specific code path in
 Dart. The new exposure is the Linux platform itself: shared machines are more
-common on Linux, and the tarball has no checksum (threat 8).
+common on Linux, and the release publishes `SHA256SUMS` for the tarball (threat 8).
 
 ## Accepted risks and follow-ups
 
-Accepted for this change, pending Tech Lead's approval: threats 2, 3, 6 and 7
-on the current file store, which is the same store macOS and Windows already
-use.
+Accepted on MAIN-435 (merged as d84488f): threats 2, 3, 6 and 7 on the current
+file store, which is the same store macOS and Windows already use.
 
 Follow-ups, each as its own issue and not part of MAIN-435:
 
-- Use libsecret on Linux when a session keyring is available (threat 2).
-- Refuse to store the token when `HOME` is unset (threat 4).
-- Restrict attachment and cache file permissions, and delete attachment copies
-  after use (threat 6).
-- Publish checksums for release artifacts (threat 8).
+- MAIN-5208: refuse to store accounts when `HOME` is unset (threat 4).
+- MAIN-5209: keep opened attachment copies private and delete them (threat 6).
+- MAIN-5210: keep the board and image caches private on desktop (threat 6).
+- MAIN-5211: use libsecret on Linux when a session keyring is available (threat 2).
+- MAIN-5212: publish `SHA256SUMS` with every release (threat 8).
