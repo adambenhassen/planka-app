@@ -167,6 +167,41 @@ class _ImageKeyGate {
 
 class _PendingImageStreamCompleter extends ImageStreamCompleter {}
 
+/// An image cache whose metadata index lives in a fresh support directory.
+/// [checks] records every permission check made on that index.
+Future<({AccountImageCacheManager cache, String index, List<String> checks})>
+_indexReadinessFixture(String account) async {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final root = await Directory.systemTemp.createTemp('media_readiness');
+  addTearDown(() => root.delete(recursive: true));
+  final support = Directory(p.join(root.path, 'support'))..createSync();
+  final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+  final index = p.join(support.path, '$namespace.json');
+  const channel = MethodChannel('plugins.flutter.io/path_provider');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(channel, (call) async {
+    return switch (call.method) {
+      'getApplicationSupportDirectory' => support.path,
+      'getTemporaryDirectory' => root.path,
+      _ => null,
+    };
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  final checks = <String>[];
+  final realObserver = permissionCheckObserver;
+  addTearDown(() => permissionCheckObserver = realObserver);
+  permissionCheckObserver = (path) {
+    if (path == index) checks.add(path);
+  };
+  final cache = AccountImageCacheManager(
+    lifecycle: AccountCacheLifecycle(),
+    fileService: _RecordingFileService(),
+  );
+  addTearDown(cache.dispose);
+  return (cache: cache, index: index, checks: checks);
+}
+
 /// Fails its first open the way sqflite does: the failed open leaves its own
 /// connection pending, so every later open of the same store waits forever.
 class _FirstOpenFailsRepository extends JsonCacheInfoRepository {
@@ -1775,6 +1810,74 @@ void main() {
       expect(created, greaterThan(1));
     },
   );
+
+  test('the index is checked once per open, not once per request', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#readiness-repeat';
+    final fixture = await _indexReadinessFixture(account);
+    Future<File> fetch(String url) => fixture.cache
+        .forAccount(account)
+        .getSingleFile(url, key: plankaImageCacheKey(account, url));
+
+    await fetch('https://planka.example/attachments/10/cover.png');
+    final afterFirst = fixture.checks.length;
+    expect(afterFirst, greaterThan(0));
+
+    for (var i = 11; i <= 13; i++) {
+      await fetch('https://planka.example/attachments/$i/cover.png');
+    }
+
+    expect(fixture.checks.length, afterFirst);
+  });
+
+  test('a failed index check is run again by the next request', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#readiness-failure';
+    final fixture = await _indexReadinessFixture(account);
+    Future<File> fetch(String url) => fixture.cache
+        .forAccount(account)
+        .getSingleFile(url, key: plankaImageCacheKey(account, url));
+    File(fixture.index).writeAsStringSync('[]');
+    await Process.run('chmod', ['644', fixture.index]);
+    final realChmod = chmodProcess;
+    var failing = true;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      if (failing && arguments.contains(fixture.index)) {
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(
+      fetch('https://planka.example/attachments/20/cover.png'),
+      throwsA(isA<CacheOperationException>()),
+    );
+    final afterFailure = fixture.checks.length;
+    expect(afterFailure, greaterThan(0));
+
+    failing = false;
+    await fetch('https://planka.example/attachments/21/cover.png');
+
+    expect(fixture.checks.length, greaterThan(afterFailure));
+    expect(FileStat.statSync(fixture.index).mode & 0x1FF, 0x180);
+  });
+
+  test('reopening the index after a close checks it again', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#readiness-reopen';
+    final fixture = await _indexReadinessFixture(account);
+    Future<File> fetch(String url) => fixture.cache
+        .forAccount(account)
+        .getSingleFile(url, key: plankaImageCacheKey(account, url));
+    await fetch('https://planka.example/attachments/30/cover.png');
+
+    await fixture.cache.forAccount(account).dispose();
+    final afterClose = fixture.checks.length;
+    await fetch('https://planka.example/attachments/31/cover.png');
+
+    expect(fixture.checks.length, greaterThan(afterClose));
+  });
 
   test(
     'an interrupted download leaves its partial file owner-only',

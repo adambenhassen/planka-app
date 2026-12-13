@@ -93,12 +93,17 @@ Future<void> _restrictAll(
   }
 }
 
+/// Receives each path before its mode is checked. Tests count these to see how
+/// often a cache's permissions are checked.
+void Function(String path) permissionCheckObserver = (_) {};
+
 Future<void> _restrict(
   String path,
   FileSystemEntityType expected,
   int mode,
 ) async {
   if (!cachePermissionsApply) return;
+  permissionCheckObserver(path);
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
   if (type != expected) {
