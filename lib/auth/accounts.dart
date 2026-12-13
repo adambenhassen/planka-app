@@ -97,6 +97,134 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
   Future<void> delete(String key) async {}
 }
 
+/// Linux desktop store. Values live in the Secret Service keyring when one is
+/// reachable, and in the owner-only file store otherwise.
+///
+/// On the first use in a launch, file values for [storedKeys] move into the
+/// keyring. A file is deleted only after its value reads back equal in the
+/// keyring. When both hold a key, the keyring value wins and a differing file
+/// is left in place. A failed keyring call switches the rest of the launch to
+/// the file store.
+class LinuxKeyringStore implements SecureKeyValueStore {
+  /// Every key [AccountStore] writes.
+  static const storedKeys = [
+    'accounts',
+    'accountRemovalFailures',
+    'currentAccountId',
+  ];
+
+  final SecureKeyValueStore _keyring;
+  final SecureKeyValueStore _files;
+  Future<void>? _migration;
+  var _keyringActive = false;
+
+  LinuxKeyringStore({
+    required SecureKeyValueStore keyring,
+    required SecureKeyValueStore files,
+  }) : _keyring = keyring,
+       _files = files;
+
+  Future<bool> _keyringReady() async {
+    await (_migration ??= _migrate());
+    return _keyringActive;
+  }
+
+  Future<void> _migrate() async {
+    _keyringActive = await _moveFileValuesIntoKeyring();
+  }
+
+  /// Returns false, leaving the failed key's file in place, at the first
+  /// keyring failure or read-back mismatch.
+  Future<bool> _moveFileValuesIntoKeyring() async {
+    for (final key in storedKeys) {
+      // Only a write from this step may be undone. The keyring held nothing
+      // for the key before it, so removing that write cannot lose a value.
+      var wrote = false;
+      try {
+        final fileValue = await _files.read(key);
+        if (fileValue == null) continue;
+        final keyringValue = await _keyring.read(key);
+        if (keyringValue != null) {
+          if (keyringValue == fileValue) await _files.delete(key);
+          continue;
+        }
+        wrote = true;
+        await _keyring.write(key, fileValue);
+        if (await _keyring.read(key) != fileValue) {
+          await _forgetKeyringCopy(key);
+          return false;
+        }
+        await _files.delete(key);
+      } catch (_) {
+        if (wrote) await _forgetKeyringCopy(key);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  Future<String?> read(String key) async {
+    if (await _keyringReady()) {
+      try {
+        return await _keyring.read(key);
+      } catch (_) {
+        _keyringActive = false;
+      }
+    }
+    final fileValue = await _files.read(key);
+    if (fileValue != null) return fileValue;
+    // A key moved earlier in this launch lives only in the keyring.
+    try {
+      return await _keyring.read(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (await _keyringReady()) {
+      try {
+        await _keyring.write(key, value);
+        await _forgetFileCopy(key);
+        return;
+      } catch (_) {
+        _keyringActive = false;
+      }
+    }
+    await _files.write(key, value);
+    await _forgetKeyringCopy(key);
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    if (await _keyringReady()) {
+      try {
+        await _keyring.delete(key);
+      } catch (_) {
+        _keyringActive = false;
+      }
+    }
+    await _files.delete(key);
+    if (!_keyringActive) await _forgetKeyringCopy(key);
+  }
+
+  // Best effort: a keyring copy left behind would win over the file on the
+  // next launch, so remove it when the file store takes over the key.
+  Future<void> _forgetKeyringCopy(String key) async {
+    try {
+      await _keyring.delete(key);
+    } catch (_) {}
+  }
+
+  Future<void> _forgetFileCopy(String key) async {
+    try {
+      await _files.delete(key);
+    } catch (_) {}
+  }
+}
+
 class Account {
   final String serverUrl;
   final String token;

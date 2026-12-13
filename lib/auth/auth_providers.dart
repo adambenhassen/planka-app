@@ -15,9 +15,12 @@ import 'accounts.dart';
 final accountStoreProvider = Provider<AccountStore>((ref) {
   // Mobile has a hardware-backed keystore/keychain — use it. Desktop builds are
   // unsigned locally, so the keychain is unavailable there (errSecMissingEntitlement);
-  // fall back to an owner-only file under the app's home dir instead.
+  // fall back to an owner-only file under the app's home dir instead. Linux
+  // uses the Secret Service keyring whenever one is reachable.
   final SecureKeyValueStore store = (Platform.isAndroid || Platform.isIOS)
       ? const FlutterSecureKeyValueStore()
+      : Platform.isLinux
+      ? linuxKeyValueStoreFor(Platform.environment)
       : desktopKeyValueStoreFor(Platform.environment);
   return AccountStore(store);
 });
@@ -30,6 +33,14 @@ SecureKeyValueStore desktopKeyValueStoreFor(Map<String, String> environment) {
   if (home == null) return const NoHomeKeyValueStore();
   return FileKeyValueStore(Directory('$home/.planka_app'));
 }
+
+/// Linux store for [environment]: the Secret Service keyring when reachable,
+/// otherwise the file store from [desktopKeyValueStoreFor].
+SecureKeyValueStore linuxKeyValueStoreFor(Map<String, String> environment) =>
+    LinuxKeyringStore(
+      keyring: const FlutterSecureKeyValueStore(),
+      files: desktopKeyValueStoreFor(environment),
+    );
 
 /// HOME, then USERPROFILE. Null when neither is set to a non-empty value.
 String? _desktopHome(Map<String, String> environment) {
