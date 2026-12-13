@@ -38,6 +38,9 @@ class EnvelopeCache {
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
   final Set<String> _restrictedRoots = {};
+  // Account buckets this instance has created or verified owner-only. A purge
+  // removes its bucket and forgets it here, so the next write checks it again.
+  final Set<String> _preparedBuckets = {};
   Future<void> _directoryCreations = Future<void>.value();
 
   Future<File> _file(String key, {bool requireBackupExclusion = false}) async {
@@ -125,11 +128,16 @@ class EnvelopeCache {
   /// removed again when its restriction fails, so the next write creates it
   /// and retries the chmod. Otherwise a bucket left at the default mode would
   /// look finished to every later write and every later launch, because an
-  /// existing bucket is not restricted again. Creation is serialized, so no
-  /// other write can use a bucket that is about to be removed.
+  /// existing bucket is not restricted again. Only first-time creation is
+  /// serialized, so no other write can use a bucket that is about to be
+  /// removed; a bucket already prepared here is not queued behind others.
   Future<void> _createRestrictedDirectory(Directory directory) {
+    if (_preparedBuckets.contains(directory.path)) return Future<void>.value();
     final creation = _directoryCreations.then((_) async {
-      if (await directory.exists()) return;
+      if (await directory.exists()) {
+        _preparedBuckets.add(directory.path);
+        return;
+      }
       await directory.create(recursive: true);
       try {
         await restrictCacheDirectory(directory.path);
@@ -138,6 +146,7 @@ class EnvelopeCache {
         await directory.delete();
         rethrow;
       }
+      _preparedBuckets.add(directory.path);
     });
     _directoryCreations = creation.then<void>((_) {}, onError: (_) {});
     return creation;
@@ -417,6 +426,8 @@ class EnvelopeCache {
       final namespace = Directory(
         '${directory.path}/account-${sha256.convert(utf8.encode(accountId))}',
       );
+      // The bucket is about to be removed, so the next write must check it.
+      _preparedBuckets.remove(namespace.path);
       final invalidationNamespace = Directory(
         '${directory.parent.path}/envelope_cache_invalidations/account-${sha256.convert(utf8.encode(accountId))}',
       );

@@ -975,6 +975,13 @@ class AccountImageCacheManager {
   }
 }
 
+/// Builds the metadata store behind the default image cache. Tests replace it
+/// to simulate a store whose open fails.
+CacheInfoRepository Function(String index) indexStoreFactory = (index) {
+  if (Platform.isMacOS) return CacheObjectProvider(path: index);
+  return JsonCacheInfoRepository.withFile(File(index));
+};
+
 /// Metadata store for the default image cache on Linux and macOS.
 ///
 /// flutter_cache_manager keeps its index in the application support directory
@@ -991,10 +998,16 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   final String _namespace;
   String? _index;
+  CacheInfoRepository? _repository;
   Future<CacheInfoRepository>? _storeFuture;
   // True while this repository holds a library connection it opened with the
   // index restricted, so a request can use the store without reopening it.
   var _connected = false;
+  // The open in progress, shared so that it runs once. Cleared when it settles.
+  Future<bool>? _opening;
+  // Completes once the index is restricted for the open connection. Requests
+  // share it, so the restriction runs once per connection, not per request.
+  Future<void>? _ready;
 
   /// A failed creation is not kept: the next call creates the store again, so
   /// a permission problem that was fixed in the meantime does not stick.
@@ -1026,9 +1039,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     if (!Platform.isMacOS && !await File(index).exists()) {
       await writeCacheFile(File(index), '[]');
     }
-    return Platform.isMacOS
-        ? CacheObjectProvider(path: index)
-        : JsonCacheInfoRepository.withFile(File(index));
+    final store = indexStoreFactory(index);
+    _repository = store;
+    return store;
   }
 
   Future<void> _restrictIndex() async {
@@ -1039,9 +1052,17 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   /// Opens [store] and restricts the index. If the restriction fails, the
   /// connection just opened is released before the error is raised, so no
-  /// store is left open on an index other users may read.
+  /// store is left open on an index other users may read. If the open itself
+  /// fails, [store] is discarded instead of reused: a store whose open threw
+  /// can leave its own connection pending, so a later open would wait forever.
   Future<bool> _connect(CacheInfoRepository store) async {
-    final opened = await store.open();
+    final bool opened;
+    try {
+      opened = await store.open();
+    } catch (_) {
+      _discard(store);
+      rethrow;
+    }
     try {
       await _restrictIndex();
     } catch (_) {
@@ -1052,28 +1073,78 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     return opened;
   }
 
+  /// Forgets [store] after its open failed. The next request creates a new
+  /// store, so a failure that was fixed in the meantime does not stick.
+  void _discard(CacheInfoRepository store) {
+    if (!identical(_repository, store)) return;
+    _repository = null;
+    _storeFuture = null;
+    _connected = false;
+    _ready = null;
+  }
+
   /// Throws unless the index can be used owner-only. Every request admitted to
-  /// the cache calls this first: the library never settles a lookup whose
-  /// repository failed to open, so the failure has to surface here instead.
-  Future<void> ensureReady() async {
+  /// the cache awaits this: the library never settles a lookup whose
+  /// repository failed to open, so the failure has to surface here instead. A
+  /// failure is not kept, so the next request tries again.
+  Future<void> ensureReady() {
+    final existing = _ready;
+    if (existing != null) return existing;
+    final attempt = _prepare();
+    _ready = attempt;
+    unawaited(
+      attempt.then<void>(
+        (_) {},
+        onError: (Object _, StackTrace _) {
+          if (identical(_ready, attempt)) _ready = null;
+        },
+      ),
+    );
+    return attempt;
+  }
+
+  Future<void> _prepare() async {
     final store = await _store;
     if (_connected) {
       await _restrictIndex();
     } else {
-      await _connect(store);
+      await _openOnce(store);
     }
+  }
+
+  /// Joins the open already in progress, or starts one. The library's open and
+  /// a request's readiness can race at startup. Sharing one open keeps the
+  /// counted connections equal to the closes that follow, so the last close
+  /// still flushes the index. Opening twice would leave the count above zero.
+  Future<bool> _openOnce(CacheInfoRepository store) {
+    final existing = _opening;
+    if (existing != null) return existing;
+    final attempt = _connect(store);
+    _opening = attempt;
+    void settle() {
+      if (identical(_opening, attempt)) _opening = null;
+    }
+
+    unawaited(
+      attempt.then<void>(
+        (_) => settle(),
+        onError: (Object _, StackTrace _) => settle(),
+      ),
+    );
+    return attempt;
   }
 
   @override
   Future<bool> exists() async => (await _store).exists();
 
-  /// The library calls this once, when its manager is created, and never
-  /// retries it. A failure is therefore reported as `false`, not thrown into
-  /// that call, and [ensureReady] raises it on the next request.
+  /// The library calls this when its manager is created, and again for its
+  /// own bookkeeping. Each call is one counted connection, released by one
+  /// [close]. A failure is reported as `false`, not thrown into that call, and
+  /// [ensureReady] raises it on the next request.
   @override
   Future<bool> open() async {
     try {
-      return await _connect(await _store);
+      return await _openOnce(await _store);
     } catch (e) {
       developer.log(
         'cache index not opened: ${redactDiagnostic(e)}',
@@ -1127,7 +1198,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> close() async {
     final closed = await (await _store).close();
     // The library reports true only when this was the last connection.
-    if (closed) _connected = false;
+    if (closed) {
+      _connected = false;
+      _ready = null;
+    }
     await _restrictIndex();
     return closed;
   }

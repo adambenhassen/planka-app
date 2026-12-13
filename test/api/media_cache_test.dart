@@ -167,6 +167,22 @@ class _ImageKeyGate {
 
 class _PendingImageStreamCompleter extends ImageStreamCompleter {}
 
+/// Fails its first open the way sqflite does: the failed open leaves its own
+/// connection pending, so every later open of the same store waits forever.
+class _FirstOpenFailsRepository extends JsonCacheInfoRepository {
+  _FirstOpenFailsRepository(String path) : super.withFile(File(path));
+
+  var _opens = 0;
+  final _stalled = Completer<bool>();
+
+  @override
+  Future<bool> open() async {
+    _opens++;
+    if (_opens == 1) throw StateError('open failed');
+    return _stalled.future;
+  }
+}
+
 class _RecordingFileService extends FileService {
   String? url;
   Map<String, String>? headers;
@@ -1709,6 +1725,54 @@ void main() {
           .forAccount(account)
           .getSingleFile(imageUrl, key: key);
       expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'a store whose first open fails does not stall the next request',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await Directory.systemTemp.createTemp('media_open_fail');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFactory = indexStoreFactory;
+      addTearDown(() => indexStoreFactory = realFactory);
+      var created = 0;
+      indexStoreFactory = (index) {
+        created++;
+        final file = File(index);
+        return created == 1
+            ? _FirstOpenFailsRepository(index)
+            : JsonCacheInfoRepository.withFile(file);
+      };
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#open-fail';
+      const imageUrl = 'https://planka.example/attachments/9/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+
+      final recovered = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key)
+          .timeout(const Duration(seconds: 10));
+
+      expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
+      expect(created, greaterThan(1));
     },
   );
 

@@ -208,6 +208,58 @@ void main() {
     expect((await cache.get(key))!.item['name'], 'second');
   });
 
+  test('a write to a prepared bucket does not wait behind a new bucket', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    const first = 'https://planka.example#u1';
+    const second = 'https://planka.example#u2';
+    final secondBucket = 'account-${sha256.convert(utf8.encode(second))}';
+    await cache.put('$first-board', env('first'));
+
+    final realChmod = chmodProcess;
+    final gate = Completer<void>();
+    final blocked = Completer<void>();
+    addTearDown(() {
+      chmodProcess = realChmod;
+      if (!gate.isCompleted) gate.complete();
+    });
+    chmodProcess = (executable, arguments) async {
+      if (arguments.last.endsWith(secondBucket)) {
+        if (!blocked.isCompleted) blocked.complete();
+        await gate.future;
+      }
+      return realChmod(executable, arguments);
+    };
+
+    final pending = cache.put('$second-board', env('second'));
+    await blocked.future.timeout(const Duration(seconds: 10));
+    await cache
+        .put('$first-board', env('first again'))
+        .timeout(const Duration(seconds: 5));
+    gate.complete();
+    await pending;
+
+    expect((await cache.get('$first-board'))!.item['name'], 'first again');
+    expect((await cache.get('$second-board'))!.item['name'], 'second');
+  });
+
+  test('a purged bucket is restricted again when it is written', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    const account = 'https://planka.example#purged';
+    const key = '$account-board';
+    await cache.put(key, env('before'));
+    await cache.purgeAccount(account);
+    lifecycle.completeRemoval(account);
+    lifecycle.reopen(account);
+
+    await cache.put(key, env('after'));
+
+    final bucket = Directory(
+      '${dir.path}/envelope_cache/account-${sha256.convert(utf8.encode(account))}',
+    );
+    expect((await cache.get(key))!.item['name'], 'after');
+    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+  });
+
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
     final messages = <String>[];
