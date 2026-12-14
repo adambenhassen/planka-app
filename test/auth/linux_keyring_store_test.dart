@@ -5,13 +5,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 
 /// In-memory stand-in for the Secret Service. [reachable] false makes every
-/// call fail, as it does with no keyring running. [corruptWrites] stores a
-/// different value than the one written, so a read-back differs.
+/// call fail, as it does with no keyring running. [corruptWrites] (or a key in
+/// [corruptKeys]) stores a different value than the one written, so a read-back
+/// differs. [deletesFail] makes every delete fail.
 class _FakeKeyring implements SecureKeyValueStore {
-  _FakeKeyring({this.reachable = true, this.corruptWrites = false});
+  _FakeKeyring({
+    this.reachable = true,
+    this.corruptWrites = false,
+    this.corruptKeys = const {},
+    this.deletesFail = false,
+  });
 
   bool reachable;
   bool corruptWrites;
+  final Set<String> corruptKeys;
+  bool deletesFail;
   int writesToFail = 0;
   final Map<String, String> data = {};
 
@@ -32,14 +40,33 @@ class _FakeKeyring implements SecureKeyValueStore {
       writesToFail--;
       throw Exception('keyring write failed');
     }
-    data[key] = corruptWrites ? '$value-corrupt' : value;
+    data[key] = corruptWrites || corruptKeys.contains(key)
+        ? '$value-corrupt'
+        : value;
   }
 
   @override
   Future<void> delete(String key) async {
     _check();
+    if (deletesFail) throw Exception('keyring delete failed');
     data.remove(key);
   }
+}
+
+/// A keyring that answers the launch probe, then fails every write with an
+/// error rather than an exception.
+class _WriteErrorKeyring implements SecureKeyValueStore {
+  const _WriteErrorKeyring();
+
+  @override
+  Future<String?> read(String key) async => null;
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw StateError('write failed');
+
+  @override
+  Future<void> delete(String key) async {}
 }
 
 Account _account(String token) => Account(
@@ -82,16 +109,21 @@ Account _userAccount(String userId, String token) => Account(
 class _FaultyFiles implements SecureKeyValueStore {
   _FaultyFiles(
     this._inner, {
+    this.failRead = const {},
     this.failWrite = const {},
     this.failDelete = const {},
   });
 
   final SecureKeyValueStore _inner;
+  final Set<String> failRead;
   final Set<String> failWrite;
   final Set<String> failDelete;
 
   @override
-  Future<String?> read(String key) => _inner.read(key);
+  Future<String?> read(String key) async {
+    if (failRead.contains(key)) throw Exception('file read failed');
+    return _inner.read(key);
+  }
 
   @override
   Future<void> write(String key, String value) async {
@@ -205,21 +237,27 @@ void main() {
       },
     );
 
-    test('keeps the file and the account when a keyring write fails during the move', () async {
-      await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
-      final keyring = _FakeKeyring()..writesToFail = 1;
+    test(
+      'keeps the file and the account when a keyring write fails during the move',
+      () async {
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
+        final keyring = _FakeKeyring()..writesToFail = 1;
 
-      final store = _launch(keyring, dir);
+        final store = _launch(keyring, dir);
 
-      expect(_tokens(await store.load()), ['file-token']);
-      expect(_fileExists(dir, 'accounts'), isTrue);
-    });
+        expect(_tokens(await store.load()), ['file-token']);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
 
     test(
       'a keyring value is used and never overwritten by a file value',
       () async {
-        await AccountStore(FileKeyValueStore(dir))
-            .save([_account('file-token')]);
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
         final keyring = _FakeKeyring()
           ..data['accounts'] = jsonEncode([_account('keyring-token').toJson()]);
 
@@ -284,7 +322,10 @@ void main() {
       () async {
         final keyring = _FakeKeyring();
         await _launch(keyring, dir).save([_account('keyring-token')]);
-        await _launch(keyring, dir).writeCurrentId('https://keyring.example#u1');
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#u1');
 
         final launch = _launch(keyring, dir);
         expect(_tokens(await launch.load()), ['keyring-token']);
@@ -307,10 +348,10 @@ void main() {
       'an account removed during an outage stays removed on the next launch',
       () async {
         final keyring = _FakeKeyring();
-        await _launch(keyring, dir).save([
-          _userAccount('a', 'a-token'),
-          _userAccount('b', 'b-token'),
-        ]);
+        await _launch(
+          keyring,
+          dir,
+        ).save([_userAccount('a', 'a-token'), _userAccount('b', 'b-token')]);
 
         final launch = _launch(keyring, dir);
         expect(_tokens(await launch.load()), ['a-token', 'b-token']);
@@ -331,7 +372,10 @@ void main() {
       'a removal written during an outage stays removed on the next launch',
       () async {
         final keyring = _FakeKeyring();
-        await _launch(keyring, dir).writeCurrentId('https://keyring.example#u1');
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#u1');
 
         final launch = _launch(keyring, dir);
         expect(await launch.readCurrentId(), 'https://keyring.example#u1');
@@ -351,7 +395,9 @@ void main() {
     test(
       'a fallback write fails when its marker cannot be written and reads keep the old value',
       () async {
-        await AccountStore(FileKeyValueStore(dir)).save([_account('old-token')]);
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('old-token')]);
         final keyring = _FakeKeyring(reachable: false);
         final store = AccountStore(
           LinuxKeyringStore(
@@ -375,7 +421,9 @@ void main() {
     test(
       'a removal fails when its marker cannot be written and reads keep the old value',
       () async {
-        await FileKeyValueStore(dir).write('currentAccountId', 'https://keyring.example#u1');
+        await FileKeyValueStore(
+          dir,
+        ).write('currentAccountId', 'https://keyring.example#u1');
         final keyring = _FakeKeyring(reachable: false);
         final store = AccountStore(
           LinuxKeyringStore(
@@ -508,7 +556,10 @@ void main() {
       'a removal whose file copy cannot be removed fails and leaves the keyring copy',
       () async {
         final keyring = _FakeKeyring();
-        await _launch(keyring, dir).writeCurrentId('https://keyring.example#u1');
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#u1');
 
         final store = AccountStore(
           LinuxKeyringStore(
@@ -580,10 +631,10 @@ void main() {
       'a cold-outage removal of an account added in that outage keeps the keyring accounts',
       () async {
         final keyring = _FakeKeyring();
-        await _launch(keyring, dir).save([
-          _userAccount('a', 'a-token'),
-          _userAccount('b', 'b-token'),
-        ]);
+        await _launch(
+          keyring,
+          dir,
+        ).save([_userAccount('a', 'a-token'), _userAccount('b', 'b-token')]);
 
         keyring.reachable = false;
         final cold = _launch(keyring, dir);
@@ -690,7 +741,9 @@ void main() {
     test(
       'a failed flag write keeps the existing file value when the keyring holds nothing',
       () async {
-        await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
         final keyring = _FakeKeyring();
         final store = AccountStore(
           LinuxKeyringStore(
@@ -724,6 +777,159 @@ void main() {
         await store.save([_account('file-token')]);
         expect(_tokens(await store.load()), ['file-token']);
         expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
+
+    test(
+      'a failed key does not stop the later keys from reconciling',
+      () async {
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
+        await FileKeyValueStore(dir).write('accountRemovalFailures', '["X"]');
+        final keyring = _FakeKeyring(corruptKeys: {'accounts'});
+
+        final store = _launch(keyring, dir);
+        expect(await store.loadRemovalFailures(), {'X'});
+      },
+    );
+
+    test(
+      'a replace-marked value the keyring holds is served when the file copy cannot be removed',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('k', 'keyring-token')]);
+
+        final outage = _launch(keyring, dir);
+        expect(_tokens(await outage.load()), ['keyring-token']);
+        keyring.reachable = false;
+        await outage.save([_userAccount('f', 'file-token')]);
+
+        keyring.reachable = true;
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {'accounts'},
+            ),
+          ),
+        );
+        expect(_tokens(await failing.load()), ['file-token']);
+        expect(keyring.data['accounts'], contains('file-token'));
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['file-token']);
+        expect(_fileExists(dir, 'accounts'), isFalse);
+      },
+    );
+
+    test(
+      'a failed marker write leaves the file token, and the next launch serves it when the keyring corrupts writes and cannot delete',
+      () async {
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
+        final keyring = _FakeKeyring(corruptWrites: true, deletesFail: true);
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failWrite: {_markerKey('accounts')},
+            ),
+          ),
+        );
+        expect(_tokens(await failing.load()), ['file-token']);
+        expect(keyring.data.containsKey('accounts'), isFalse);
+
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['file-token']);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+      },
+    );
+
+    test(
+      'a keyring that passes the probe and then fails with an error falls back to the file store',
+      () async {
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: const _WriteErrorKeyring(),
+            files: FileKeyValueStore(dir),
+          ),
+        );
+
+        await store.save([_account('file-token')]);
+        expect(_tokens(await store.load()), ['file-token']);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
+
+    test(
+      'a merge keeps the file entry for an account the keyring also holds, in the keyring position',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(
+          keyring,
+          dir,
+        ).save([_account('keyring-token'), _userAccount('b', 'b-token')]);
+
+        keyring.reachable = false;
+        final cold = _launch(keyring, dir);
+        expect(await cold.load(), isEmpty);
+        await cold.save([_account('file-token')]);
+
+        keyring.reachable = true;
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['file-token', 'b-token']);
+        expect(_fileExists(dir, 'accounts'), isFalse);
+      },
+    );
+
+    test('a merge unions the keyring and file removal failures', () async {
+      final keyring = _FakeKeyring();
+      await _launch(keyring, dir).markRemovalFailed('X');
+
+      keyring.reachable = false;
+      await _launch(keyring, dir).markRemovalFailed('Y');
+
+      keyring.reachable = true;
+      expect(await _launch(keyring, dir).loadRemovalFailures(), {'X', 'Y'});
+    });
+
+    test(
+      'an unreadable flag counts as set, so an unmarked file copy is not served during an outage',
+      () async {
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(FileKeyValueStore(dir), failRead: {_flagFile}),
+          ),
+        );
+
+        expect(await store.load(), isEmpty);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
+
+    test(
+      'with no home directory and no keyring, removing the current account completes',
+      () async {
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(reachable: false),
+            files: const NoHomeKeyValueStore(),
+          ),
+        );
+
+        await store.writeCurrentId(null);
+        expect(await store.readCurrentId(), isNull);
       },
     );
   });
