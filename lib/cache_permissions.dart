@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -25,7 +26,12 @@ bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
 Future<Directory> cacheSupportDirectory() async {
   final support = await getApplicationSupportDirectory();
   if (!isSharedTemporaryPath(support.path)) return support;
-  return cacheFallbackDirectory(p.basename(support.path));
+  final fallback = await cacheFallbackDirectory(p.basename(support.path));
+  debugPrint(
+    'Cache directory is in a shared temporary directory; using '
+    '${redactDiagnostic(fallback.path)}',
+  );
+  return fallback;
 }
 
 /// Resolves the private fallback for [appName]. Replaced in tests so they do
@@ -33,8 +39,12 @@ Future<Directory> cacheSupportDirectory() async {
 Future<Directory> Function(String appName) cacheFallbackDirectory =
     _userDataDirectory;
 
+/// The home directory the fallback is built from. Replaced in tests, which
+/// cannot change the process environment.
+String? Function() homeDirectory = () => Platform.environment['HOME'];
+
 Future<Directory> _userDataDirectory(String appName) async {
-  final home = Platform.environment['HOME'];
+  final home = homeDirectory();
   if (home == null || home.isEmpty) {
     throw CachePermissionException('No home directory for the cache fallback');
   }

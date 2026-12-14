@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/cache_permissions.dart';
@@ -107,6 +109,70 @@ void main() {
     expect(isSharedTemporaryPath('/var/tmp/planka'), isTrue);
     expect(isSharedTemporaryPath('/tmp2/planka'), isFalse);
     expect(isSharedTemporaryPath('/home/user/.local/share/planka'), isFalse);
+  });
+
+  test('a shared temporary support directory redirects and logs the path', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => '/tmp/planka-redirect-$pid',
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() => cacheFallbackDirectory = realFallback);
+    final fallback = Directory(p.join(root.path, 'fallback'));
+    cacheFallbackDirectory = (appName) async {
+      expect(appName, 'planka-redirect-$pid');
+      return fallback;
+    };
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    addTearDown(() => debugPrint = realDebugPrint);
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+
+    final support = await cacheSupportDirectory();
+
+    expect(support.path, fallback.path);
+    expect(messages, contains(contains(fallback.path)));
+  });
+
+  test('the fallback is the data directory under HOME', () async {
+    final realHome = homeDirectory;
+    addTearDown(() => homeDirectory = realHome);
+    homeDirectory = () => root.path;
+
+    final fallback = await cacheFallbackDirectory('planka');
+
+    expect(fallback.path, p.join(root.path, '.local', 'share', 'planka'));
+  });
+
+  test('the fallback fails without a home directory', () async {
+    final realHome = homeDirectory;
+    addTearDown(() => homeDirectory = realHome);
+    homeDirectory = () => null;
+
+    await expectLater(
+      cacheFallbackDirectory('planka'),
+      throwsA(isA<CachePermissionException>()),
+    );
+  });
+
+  test('the fallback fails when HOME is in a shared temporary directory', () async {
+    final realHome = homeDirectory;
+    addTearDown(() => homeDirectory = realHome);
+    homeDirectory = () => '/tmp/planka-home-$pid';
+
+    await expectLater(
+      cacheFallbackDirectory('planka'),
+      throwsA(isA<CachePermissionException>()),
+    );
   });
 
   test('a denied chmod publishes no new marker', () async {

@@ -1953,7 +1953,6 @@ void main() {
   test(
     'a store whose first open fails does not stall the next request',
     () async {
-      if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final root = await createCacheTestRoot('media_open_fail');
       addTearDown(() => root.delete(recursive: true));
@@ -2012,7 +2011,6 @@ void main() {
   test(
     'a fetch right after the manager is built keeps connections balanced',
     () async {
-      if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final root = await createCacheTestRoot('media_overlap_open');
       addTearDown(() => root.delete(recursive: true));
@@ -2164,7 +2162,7 @@ void main() {
           isA<CachePurgeException>().having(
             (e) => e.cause,
             'cause',
-            contains('index could not be opened'),
+            contains('could not be restricted'),
           ),
         ),
       );
@@ -2211,6 +2209,45 @@ void main() {
               .toList();
     expect(written.every((file) => file.lengthSync() == 0), isTrue);
   });
+
+  test(
+    'an index whose namespace was purged reads as a miss, then refetches once',
+    () async {
+      final root = await createCacheTestRoot('media_purged_index');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#purged-index';
+      const imageUrl = 'https://planka.example/attachments/90/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      final first = AccountImageCacheManager(
+        directory: root,
+        fileService: _RecordingFileService(),
+      );
+      await first.forAccount(account).getSingleFile(imageUrl, key: key);
+      await first.dispose();
+      // The namespace was purged, but the index a previous launch left behind
+      // still lists its entry.
+      namespace.deleteSync(recursive: true);
+
+      final service = _RecordingFileService();
+      final relaunched = AccountImageCacheManager(
+        directory: root,
+        fileService: service,
+      );
+      addTearDown(relaunched.dispose);
+      final recovered = await relaunched
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+
+      expect(await recovered.readAsString(), 'media');
+      expect(service.requests, 1);
+    },
+  );
 
   test(
     'a download that finishes after its account was removed creates nothing',

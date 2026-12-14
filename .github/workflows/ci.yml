@@ -47,7 +47,8 @@ jobs:
       - name: Test owner-only cache paths on macOS
         run: |
           flutter test test/cache_permissions_test.dart \
-            test/api/media_cache_test.dart
+            test/api/media_cache_test.dart \
+            test/state/envelope_cache_test.dart
 
   # Analysis and widget tests never compile the real app, so a breakage that
   # only shows up at build time (assets, manifest, platform config, codegen)

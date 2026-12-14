@@ -910,11 +910,9 @@ class AccountImageCacheManager {
       final targets = <file.File>[];
       var opened = false;
       try {
-        // A repository that cannot open its owner-only index reports false.
         // Purge must fail rather than list an empty index as an empty cache.
-        if (!await repository.open()) {
-          throw StateError('Media cache index could not be opened');
-        }
+        // A failed open throws its cause, such as a permission failure.
+        await _openForPurge(repository);
         opened = true;
         final objects = await repository.getAllObjects();
         for (final object in objects) {
@@ -974,9 +972,7 @@ class AccountImageCacheManager {
   Future<void> _verifyEmpty(BaseCacheManager manager) async {
     if (manager case CacheManager concrete) {
       final repository = concrete.config.repo;
-      if (!await repository.open()) {
-        throw StateError('Media cache index could not be opened');
-      }
+      await _openForPurge(repository);
       try {
         final entries = await repository.getAllObjects();
         if (entries.isNotEmpty) {
@@ -1021,6 +1017,21 @@ enum _IndexPhase {
 
   /// A library connection is held, and the index is restricted for it.
   open,
+}
+
+/// Opens [repository] for a purge or verify. Each failure is thrown, so the
+/// purge reports its cause and never lists an index it could not open.
+Future<void> _openForPurge(CacheInfoRepository repository) {
+  if (repository is _TrackedCacheInfoRepository) {
+    return repository.openOrThrow();
+  }
+  return _openOrThrowFor(repository);
+}
+
+Future<void> _openOrThrowFor(CacheInfoRepository repository) async {
+  if (!await repository.open()) {
+    throw CacheOperationException('emptyCache');
+  }
 }
 
 /// Metadata store for the default image cache on Linux and macOS.
@@ -1208,6 +1219,13 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// own bookkeeping. Each call is one counted connection, released by one
   /// [close]. A failure is reported as `false`, not thrown into that call, and
   /// [ensureReady] raises it on the next request.
+  /// [open] for a purge or verify. The cause of a failed open is thrown.
+  Future<void> openOrThrow() async {
+    if (!await _openOnce(await _store)) {
+      throw CacheOperationException('emptyCache');
+    }
+  }
+
   @override
   Future<bool> open() async {
     try {
@@ -1359,6 +1377,16 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
 
   @override
   Future<bool> open() => _track(_delegate.open());
+
+  /// [open] for a purge or verify. A failed open throws its cause rather than
+  /// reporting false, so the purge names the real failure.
+  Future<void> openOrThrow() {
+    final delegate = _delegate;
+    if (delegate is _OwnerOnlyCacheInfoRepository) {
+      return _track(delegate.openOrThrow());
+    }
+    return _track(_openOrThrowFor(delegate));
+  }
 
   @override
   Future<dynamic> updateOrInsert(CacheObject cacheObject) {
@@ -2332,8 +2360,15 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     final io.IOSink delegate;
     try {
       delegate = await opening;
-    } catch (_) {
-      // Setup failed before the file was opened.
+    } catch (error, stackTrace) {
+      // The open failed before the file was opened, so there is no descriptor.
+      if (error is! AccountCacheClosedException) {
+        logCacheFailure(
+          'cache file open failed during removal',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
       _release();
       return;
     }

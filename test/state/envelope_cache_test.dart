@@ -802,4 +802,34 @@ void main() {
       expect((await cold.get(otherKey))!.item['name'], 'other');
     },
   );
+  test('the default board cache lives under support, never temporary', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final sandbox = await Directory(
+      p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+    ).create(recursive: true).then((base) => base.createTemp('envelope_base'));
+    addTearDown(() => sandbox.delete(recursive: true));
+    final support = Directory(p.join(sandbox.path, 'support'))..createSync();
+    final temporary = Directory(p.join(sandbox.path, 'temporary'))
+      ..createSync();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => support.path,
+        'getTemporaryDirectory' => temporary.path,
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final defaultCache = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+
+    await defaultCache.put('k', env('hello'));
+
+    expect(
+      Directory(p.join(support.path, 'envelope_cache')).existsSync(),
+      isTrue,
+    );
+    expect(temporary.listSync(recursive: true), isEmpty);
+  });
 }
