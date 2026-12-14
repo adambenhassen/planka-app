@@ -72,6 +72,87 @@ class FileKeyValueStore implements SecureKeyValueStore {
   }
 }
 
+/// Thrown when another instance of the app holds this Linux profile.
+class AppAlreadyOpenException implements Exception {
+  const AppAlreadyOpenException();
+
+  @override
+  String toString() => 'Planka is already open for this profile.';
+}
+
+/// Takes the lock that marks one live instance of a profile.
+abstract class ProfileLock {
+  /// Takes the lock without waiting. Returns false when another instance holds
+  /// it, and throws for any other failure.
+  Future<bool> acquire();
+}
+
+/// An exclusive lock on the lock file in a profile directory. The kernel holds
+/// it until the process exits, so a crashed instance never leaves the profile
+/// locked.
+class FileProfileLock implements ProfileLock {
+  FileProfileLock(this._dir);
+
+  final Directory _dir;
+
+  /// The handles stay open, since closing one releases its lock.
+  static final _held = <RandomAccessFile>[];
+
+  @override
+  Future<bool> acquire() async {
+    await _dir.create(recursive: true);
+    final handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
+    try {
+      await handle.lock(FileLock.exclusive);
+    } on FileSystemException catch (e) {
+      await handle.close();
+      if (_heldByAnother(e)) return false;
+      rethrow;
+    }
+    _held.add(handle);
+    return true;
+  }
+
+  /// The kernel reports a lock another process holds as EAGAIN or EACCES.
+  static bool _heldByAnother(FileSystemException e) {
+    final code = e.osError?.errorCode;
+    return code == 11 || code == 13;
+  }
+}
+
+/// Opens a store only for the instance that holds its profile lock. The lock is
+/// tried once per store, so an instance that lost it stays out.
+class ProfileLockedStore implements SecureKeyValueStore {
+  ProfileLockedStore(this._store, this._lock);
+
+  final SecureKeyValueStore _store;
+  final ProfileLock _lock;
+  Future<bool>? _acquired;
+
+  Future<void> _open() async {
+    final held = await (_acquired ??= _lock.acquire());
+    if (!held) throw const AppAlreadyOpenException();
+  }
+
+  @override
+  Future<String?> read(String key) async {
+    await _open();
+    return _store.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    await _open();
+    return _store.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    await _open();
+    return _store.delete(key);
+  }
+}
+
 /// Thrown when an account cannot be persisted because the desktop platform
 /// reports no home directory. The message is the user-facing cause.
 class AccountStorageUnavailableException implements Exception {
@@ -104,12 +185,15 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
 SecureKeyValueStore linuxKeyValueStore({
   required String? home,
   SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
-}) => home == null
-    ? const NoHomeKeyValueStore()
-    : LinuxKeyringStore(
-        keyring: keyring,
-        files: FileKeyValueStore(Directory('$home/.planka_app')),
-      );
+  ProfileLock? lock,
+}) {
+  if (home == null) return const NoHomeKeyValueStore();
+  final dir = Directory('$home/.planka_app');
+  return ProfileLockedStore(
+    LinuxKeyringStore(keyring: keyring, files: FileKeyValueStore(dir)),
+    lock ?? FileProfileLock(dir),
+  );
+}
 
 /// Linux desktop store. Values live in the Secret Service keyring when one is
 /// reachable, and in the owner-only file store otherwise.
@@ -188,6 +272,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final kind = await _files.read(_markerKey(key));
     return kind == _replaceKind || kind == _mergeKind ? kind : null;
   }
+
+  static const _removalKey = 'accountRemovalFailures';
 
   /// The keyring entry that holds a key's value before a merge overwrites it.
   static String _preMergeKey(String key) => '$key.premerge';
@@ -522,8 +608,18 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<String?> _readFromFiles(String key) async {
     // The marker decides first, so a flagged profile never opens an unmarked
     // copy it will not serve.
-    if (await _markerKind(key) != null) return _files.read(key);
-    if (_keyringRead.containsKey(key)) return _keyringRead[key];
+    final kind = await _markerKind(key);
+    final readThisLaunch = _keyringRead.containsKey(key);
+    // A launch that serves keyring accounts must know the removal state in
+    // full. Without a keyring read or a replace-marked value, it fails closed.
+    if (key == _removalKey &&
+        _keyringRead['accounts'] != null &&
+        !readThisLaunch &&
+        kind != _replaceKind) {
+      throw StateError('Account removal state unavailable');
+    }
+    if (kind != null) return _files.read(key);
+    if (readThisLaunch) return _keyringRead[key];
     if (_flagged) return null;
     return _files.read(key);
   }

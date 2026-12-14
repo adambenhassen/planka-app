@@ -24,6 +24,12 @@ class _FakeKeyring implements SecureKeyValueStore {
 
   /// Keys whose deletes always fail, while their writes still work.
   final Set<String> undeletableKeys = {};
+
+  /// Keys whose reads always fail.
+  final Set<String> unreadableKeys = {};
+
+  /// Every call made to the keyring, as "operation key", in order.
+  final List<String> touched = [];
   int writesToFail = 0;
 
   /// Reads that succeed before every later read fails. Negative means no limit.
@@ -36,7 +42,9 @@ class _FakeKeyring implements SecureKeyValueStore {
 
   @override
   Future<String?> read(String key) async {
+    touched.add('read $key');
     _check();
+    if (unreadableKeys.contains(key)) throw Exception('keyring read failed');
     if (readsLeft == 0) throw Exception('no Secret Service');
     if (readsLeft > 0) readsLeft--;
     return data[key];
@@ -44,6 +52,7 @@ class _FakeKeyring implements SecureKeyValueStore {
 
   @override
   Future<void> write(String key, String value) async {
+    touched.add('write $key');
     _check();
     if (writesToFail > 0) {
       writesToFail--;
@@ -56,6 +65,7 @@ class _FakeKeyring implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) async {
+    touched.add('delete $key');
     _check();
     if (deletesFail || undeletableKeys.contains(key)) {
       throw Exception('keyring delete failed');
@@ -78,6 +88,38 @@ class _WriteErrorKeyring implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) async {}
+}
+
+/// The lock state shared by the instances in one test. [holder] is the
+/// instance that holds the profile.
+class _ProfileLockTable {
+  Object? holder;
+}
+
+/// A profile lock that one instance holds at a time, as the kernel does across
+/// processes.
+class _FakeProfileLock implements ProfileLock {
+  _FakeProfileLock(this._table);
+
+  final _ProfileLockTable _table;
+
+  @override
+  Future<bool> acquire() async {
+    if (_table.holder != null && _table.holder != this) return false;
+    _table.holder = this;
+    return true;
+  }
+
+  /// The process exits, and the kernel releases its lock.
+  void release() {
+    if (_table.holder == this) _table.holder = null;
+  }
+}
+
+/// A profile lock that cannot be taken for a reason other than another holder.
+class _BrokenProfileLock implements ProfileLock {
+  @override
+  Future<bool> acquire() async => throw StateError('lock unavailable');
 }
 
 Account _account(String token) => Account(
@@ -1413,6 +1455,114 @@ void main() {
 
       expect(logged.join('\n'), isNot(contains('raw-unregistered-token')));
     });
+
+    test(
+      'a launch whose removal state cannot be read in full opens no account and leaves the keyring accounts unchanged',
+      () async {
+        final keyring = _FakeKeyring();
+        final first = _launch(keyring, dir);
+        await first.save([_account('a-token')]);
+        await first.markRemovalFailed('https://keyring.example#u1');
+        await first.writeCurrentId('https://keyring.example#u1');
+        final original = keyring.data['accounts'];
+
+        keyring.unreadableKeys.add('accountRemovalFailures');
+        final failing = _launch(keyring, dir);
+        expect(_tokens(await failing.load()), ['a-token']);
+        await expectLater(failing.loadRemovalFailures(), throwsStateError);
+        expect(keyring.data['accounts'], original);
+
+        keyring.unreadableKeys.clear();
+        expect(await _launch(keyring, dir).loadRemovalFailures(), {
+          'https://keyring.example#u1',
+        });
+      },
+    );
+
+    test(
+      'a second instance on a profile the first holds touches no account key or keyring entry and shows the message',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_account('a-token')]);
+        final table = _ProfileLockTable();
+
+        final first = AccountStore(
+          linuxKeyValueStore(
+            home: dir.parent.path,
+            keyring: keyring,
+            lock: _FakeProfileLock(table),
+          ),
+        );
+        expect(_tokens(await first.load()), ['a-token']);
+
+        keyring.touched.clear();
+        final second = AccountStore(
+          linuxKeyValueStore(
+            home: dir.parent.path,
+            keyring: keyring,
+            lock: _FakeProfileLock(table),
+          ),
+        );
+        await expectLater(
+          second.load(),
+          throwsA(
+            predicate((error) => error.toString().contains('already open')),
+          ),
+        );
+        await expectLater(
+          second.save([_account('b-token')]),
+          throwsA(isA<AppAlreadyOpenException>()),
+        );
+        expect(keyring.touched, isEmpty);
+        expect(_fileExists(dir, 'accounts'), isFalse);
+      },
+    );
+
+    test(
+      'a launch after the first instance has exited takes the lock and loads its accounts',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_account('a-token')]);
+        final table = _ProfileLockTable();
+
+        final firstLock = _FakeProfileLock(table);
+        final first = AccountStore(
+          linuxKeyValueStore(
+            home: dir.parent.path,
+            keyring: keyring,
+            lock: firstLock,
+          ),
+        );
+        expect(_tokens(await first.load()), ['a-token']);
+        firstLock.release();
+
+        final later = AccountStore(
+          linuxKeyValueStore(
+            home: dir.parent.path,
+            keyring: keyring,
+            lock: _FakeProfileLock(table),
+          ),
+        );
+        expect(_tokens(await later.load()), ['a-token']);
+      },
+    );
+
+    test(
+      'a profile lock that fails for another reason fails the launch as a file-store failure does',
+      () async {
+        final keyring = _FakeKeyring();
+        final store = AccountStore(
+          linuxKeyValueStore(
+            home: dir.parent.path,
+            keyring: keyring,
+            lock: _BrokenProfileLock(),
+          ),
+        );
+
+        await expectLater(store.load(), throwsStateError);
+        expect(keyring.touched, isEmpty);
+      },
+    );
   });
 }
 
