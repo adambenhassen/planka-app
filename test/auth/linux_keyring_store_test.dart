@@ -1100,6 +1100,125 @@ void main() {
         expect(await store.readCurrentId(), isNull);
       },
     );
+
+    test(
+      'a merge whose main read-back differs keeps the staged account and the file account',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+
+        final corrupt = _FakeKeyring(corruptKeys: {'accounts'})
+          ..data.addAll(keyring.data);
+        await _launch(corrupt, dir).load();
+
+        final repaired = _FakeKeyring()..data.addAll(corrupt.data);
+        expect(_tokens(await _launch(repaired, dir).load()), [
+          'a-token',
+          'c-token',
+        ]);
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
+      'a merge whose pre-merge copy fails its read-back leaves the main keyring value untouched',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+
+        final corrupt = _FakeKeyring(corruptKeys: {'accounts.premerge'})
+          ..data.addAll(keyring.data);
+        await _launch(corrupt, dir).load();
+        expect(corrupt.data['accounts'], contains('a-token'));
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+
+        final repaired = _FakeKeyring()..data.addAll(corrupt.data);
+        expect(_tokens(await _launch(repaired, dir).load()), [
+          'a-token',
+          'c-token',
+        ]);
+      },
+    );
+
+    test(
+      'a merge whose marker clear fails, then a removal in that launch, does not bring the removed account back',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+        keyring.reachable = true;
+
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {_markerKey('accounts')},
+            ),
+          ),
+        );
+        expect(_tokens(await failing.load()), ['c-token']);
+        await failing.save([]);
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(keyring.data['accounts'], isNot(contains('c-token')));
+      },
+    );
+
+    test(
+      'a merge of the current account whose marker clear fails keeps the keyring account current',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        await _launch(keyring, dir).writeCurrentId('https://keyring.example#a');
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).writeCurrentId('https://keyring.example#c');
+        keyring.reachable = true;
+
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {_markerKey('currentAccountId')},
+            ),
+          ),
+        );
+        expect(await failing.readCurrentId(), 'https://keyring.example#c');
+        await failing.writeCurrentId(null);
+
+        keyring.reachable = true;
+        expect(
+          await _launch(keyring, dir).readCurrentId(),
+          'https://keyring.example#a',
+        );
+      },
+    );
+
+    test(
+      'a leftover pre-merge copy with no merge in progress is deleted and never listed',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        keyring.data['accounts.premerge'] = jsonEncode([
+          _userAccount('z', 'z-token').toJson(),
+        ]);
+
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(keyring.data.containsKey('accounts.premerge'), isFalse);
+      },
+    );
   });
 }
 

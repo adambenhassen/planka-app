@@ -181,6 +181,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   static String _markerKey(String key) => '$_markerPrefix$key';
 
+  /// The keyring entry that holds a key's value before a merge overwrites it.
+  static String _preMergeKey(String key) => '$key.premerge';
+
+  /// The file-store record that a key's merge is staged. It holds the key name.
+  static String _stagedKey(String key) => 'staged.$key';
+
   /// Logs the operation, the key and the error type only. An error's text can
   /// quote a value, such as a FormatException's source, so it is never logged.
   static void _logFailure(String operation, String key, Object error) {
@@ -234,6 +240,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// reconcile. Returns false if any key failed, and the launch then uses the
   /// file store.
   Future<bool> _reconcile() async {
+    if (!await _clearLeftovers()) return false;
     if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
     for (final key in _storedKeys) {
@@ -317,11 +324,52 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return true;
   }
 
-  /// Combines a merge-marked file value with the keyring copy that this step
-  /// reads, then follows the replace path's order.
+  /// Removes merge state that no merge in progress owns. A staged key whose
+  /// merge marker is gone is finished. A pre-merge copy that no staged merge
+  /// uses is never read, so it is deleted.
+  Future<bool> _clearLeftovers() async {
+    for (final key in _storedKeys) {
+      try {
+        final staged = await _files.read(_stagedKey(key)) != null;
+        final merging = await _files.read(_markerKey(key)) == _mergeKind;
+        if (staged && merging) continue;
+        await _deleteQuietly(_keyring, _preMergeKey(key));
+        if (staged) await _deleteQuietly(_files, _stagedKey(key));
+      } on Object catch (e) {
+        _logFailure('leftover', key, e);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Keeps the key's current keyring value as the pre-merge copy, and records
+  /// the merge as staged. The main keyring value is not written here. Returns
+  /// false if the copy cannot be verified.
+  Future<bool> _stageMerge(String key) async {
+    final main = await _readKeyring(key);
+    final preMerge = _preMergeKey(key);
+    if (main == null) {
+      await _keyring.delete(preMerge);
+      if (await _keyring.read(preMerge) != null) return false;
+    } else {
+      await _ensureFlag();
+      await _keyring.write(preMerge, main);
+      if (await _keyring.read(preMerge) != main) return false;
+    }
+    await _files.write(_stagedKey(key), key);
+    return true;
+  }
+
+  /// Combines a merge-marked file value with the keyring copy, then follows the
+  /// replace path's order. Once the merge is staged, every attempt uses the
+  /// pre-merge copy as the keyring side, never the main keyring value, so a rerun
+  /// gives the same result.
   Future<bool> _restoreMerged(String key, String? fileValue) async {
-    final keyringValue = await _readKeyring(key);
-    final combined = _combine(key, fileValue, keyringValue);
+    final staged = await _files.read(_stagedKey(key)) != null;
+    if (!staged && !await _stageMerge(key)) return false;
+    final keyringSide = await _keyring.read(_preMergeKey(key));
+    final combined = _combine(key, fileValue, keyringSide);
     if (combined != null) {
       await _ensureFlag();
       await _keyring.write(key, combined);
@@ -330,6 +378,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     _keyringRead[key] = combined;
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
+    await _deleteQuietly(_keyring, _preMergeKey(key));
+    await _deleteQuietly(_files, _stagedKey(key));
     return true;
   }
 
