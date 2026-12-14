@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../security_redaction.dart';
@@ -46,13 +47,25 @@ class FileKeyValueStore implements SecureKeyValueStore {
 
   /// Removes the temporary files that an interrupted write left, once per
   /// store, before its first operation. Such a file can hold a token, so it must
-  /// not outlive the write that created it.
-  Future<void> _tidy() => _tidied ??= _removeTemporaryFiles();
+  /// not outlive the write that created it. A failed attempt is not cached, so
+  /// the next operation tries again.
+  Future<void> _tidy() {
+    return _tidied ??= _removeTemporaryFiles().catchError((Object _) {
+      _tidied = null;
+    });
+  }
 
+  /// One file that cannot be removed, or that another instance removed first,
+  /// does not stop the others from being removed.
   Future<void> _removeTemporaryFiles() async {
     if (!await _dir.exists()) return;
     await for (final entry in _dir.list()) {
-      if (entry is File && entry.path.endsWith('.tmp')) await entry.delete();
+      if (entry is! File || !entry.path.endsWith('.tmp')) continue;
+      try {
+        await entry.delete();
+      } on FileSystemException {
+        // Already gone, or not removable; the remaining entries are still tidied.
+      }
     }
   }
 
@@ -272,12 +285,15 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return false;
   }
 
-  /// Logs the operation, the key and the error type only. An error's text can
+  /// Logs the operation, the key and the error kind only. An error's text can
   /// quote a value, such as a FormatException's source, so it is never logged.
+  /// A PlatformException's code names the Secret Service failure, such as no
+  /// bus or a locked keyring, so the code is logged for it.
   static void _logFailure(String operation, String key, Object error) {
-    debugPrint(
-      'LinuxKeyringStore $operation failed for $key: ${error.runtimeType}',
-    );
+    final kind = error is PlatformException
+        ? 'PlatformException(${error.code})'
+        : '${error.runtimeType}';
+    debugPrint('LinuxKeyringStore $operation failed for $key: $kind');
   }
 
   Future<bool> _keyringReady() async {

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 
@@ -1627,7 +1628,61 @@ void main() {
         expect(_fileExists(dir, 'accounts.tmp'), isFalse);
       },
     );
+
+    test(
+      'a temporary file that cannot be removed does not fail reads of the profile',
+      () async {
+        final files = FileKeyValueStore(dir);
+        await files.write('fallback.accounts', 'merge');
+        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
+        Process.runSync('chmod', ['500', dir.path]);
+        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+
+        expect(await FileKeyValueStore(dir).read('fallback.accounts'), 'merge');
+      },
+    );
+
+    test('a keyring PlatformException is logged by its code only', () async {
+      final logged = <String>[];
+      final previous = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previous);
+
+      await AccountStore(
+        LinuxKeyringStore(
+          keyring: _PlatformErrorKeyring(),
+          files: FileKeyValueStore(dir),
+        ),
+      ).load();
+
+      final output = logged.join('\n');
+      expect(output, contains('PlatformException(no-bus)'));
+      expect(output, isNot(contains('raw-secret-message')));
+    });
   });
+}
+
+/// A keyring whose every call fails with a PlatformException, as the Secret
+/// Service plugin does when no bus answers. Its message quotes a value, which
+/// must never be logged.
+class _PlatformErrorKeyring implements SecureKeyValueStore {
+  @override
+  Future<String?> read(String key) async => throw PlatformException(
+    code: 'no-bus',
+    message: 'raw-secret-message',
+  );
+
+  @override
+  Future<void> write(String key, String value) async => throw PlatformException(
+    code: 'no-bus',
+    message: 'raw-secret-message',
+  );
+
+  @override
+  Future<void> delete(String key) async => throw PlatformException(
+    code: 'no-bus',
+    message: 'raw-secret-message',
+  );
 }
 
 /// A keyring whose plugin fails with an error rather than an exception, as a

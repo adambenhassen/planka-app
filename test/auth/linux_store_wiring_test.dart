@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
@@ -11,6 +12,47 @@ Account _account() => Account(
   displayName: 'Wiring',
 );
 
+/// A keyring that no Secret Service answers, as on a machine with none running.
+/// Every call fails, so the test never reaches a real keyring.
+class _UnreachableKeyring implements SecureKeyValueStore {
+  @override
+  Future<String?> read(String key) async => throw StateError('no keyring');
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw StateError('no keyring');
+
+  @override
+  Future<void> delete(String key) async => throw StateError('no keyring');
+}
+
+/// Records each keyring call, and holds no account.
+class _RecordingKeyring implements SecureKeyValueStore {
+  final List<String> calls = [];
+
+  @override
+  Future<String?> read(String key) async {
+    calls.add('read $key');
+    return null;
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    calls.add('write $key');
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    calls.add('delete $key');
+  }
+}
+
+/// A profile lock that another instance holds.
+class _HeldLock implements ProfileLock {
+  @override
+  Future<bool> acquire() async => false;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -21,10 +63,16 @@ void main() {
       addTearDown(() => home.deleteSync(recursive: true));
 
       final environment = {'HOME': home.path};
-      expect(linuxKeyValueStoreFor(environment), isA<ProfileLockedStore>());
+      final keyring = _UnreachableKeyring();
+      expect(
+        linuxKeyValueStoreFor(environment, keyring: keyring),
+        isA<ProfileLockedStore>(),
+      );
 
-      // No Secret Service answers in tests, so the save lands in the home file store.
-      final store = AccountStore(linuxKeyValueStoreFor(environment));
+      // The keyring is unreachable, so the save lands in the home file store.
+      final store = AccountStore(
+        linuxKeyValueStoreFor(environment, keyring: keyring),
+      );
       await store.save([_account()]);
       expect(File('${home.path}/.planka_app/accounts').existsSync(), isTrue);
       expect((await store.load()).map((a) => a.token), ['wiring-token']);
@@ -41,6 +89,35 @@ void main() {
         store.save([_account()]),
         throwsA(isA<AccountStorageUnavailableException>()),
       );
+    },
+  );
+
+  test(
+    'a profile held by another instance fails restore() before any keyring call',
+    () async {
+      final home = await Directory.systemTemp.createTemp('planka_held_home');
+      addTearDown(() => home.deleteSync(recursive: true));
+      final keyring = _RecordingKeyring();
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(
+            AccountStore(
+              linuxKeyValueStore(
+                home: home.path,
+                keyring: keyring,
+                lock: _HeldLock(),
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await expectLater(
+        container.read(currentAccountProvider.notifier).restore(),
+        throwsA(isA<AppAlreadyOpenException>()),
+      );
+      expect(keyring.calls, isEmpty);
     },
   );
 }

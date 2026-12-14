@@ -35,9 +35,12 @@ SecureKeyValueStore desktopKeyValueStoreFor(Map<String, String> environment) {
 }
 
 /// Linux store for [environment]: the Secret Service keyring when reachable,
-/// otherwise the file store from [desktopKeyValueStoreFor].
-SecureKeyValueStore linuxKeyValueStoreFor(Map<String, String> environment) =>
-    linuxKeyValueStore(home: _desktopHome(environment));
+/// otherwise the file store from [desktopKeyValueStoreFor]. [keyring] is the
+/// keyring the store uses, so tests can inject one.
+SecureKeyValueStore linuxKeyValueStoreFor(
+  Map<String, String> environment, {
+  SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
+}) => linuxKeyValueStore(home: _desktopHome(environment), keyring: keyring);
 
 /// HOME, then USERPROFILE. Null when neither is set to a non-empty value.
 String? _desktopHome(Map<String, String> environment) {
@@ -76,9 +79,7 @@ class AccountStateEpochNotifier extends Notifier<int> {
     state++;
   }
 
-  void Function() listen(
-    void Function(bool preserveSameAccountState) listener,
-  ) {
+  void Function() listen(void Function(bool preserveSameAccountState) listener) {
     _listeners.add(listener);
     return () => _listeners.remove(listener);
   }
@@ -243,8 +244,7 @@ final currentAccountProvider =
     );
 
 final accountApiFactoryProvider = Provider<AccountRemovalApiFactory>(
-  (ref) =>
-      (account) => PlankaApi(account.serverUrl, account.token),
+  (ref) => (account) => PlankaApi(account.serverUrl, account.token),
 );
 
 final accountRemovalProvider = Provider<AccountRemovalCoordinator>((ref) {
@@ -315,7 +315,9 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   }
 
   Future<void> _enqueueSelection(Future<void> Function() task) {
-    final operation = _selectionTail.then((_) => task());
+    final operation = _selectionTail.then(
+      (_) => task(),
+    );
     _selectionTail = operation.then<void>(
       (_) {},
       onError: (Object _, StackTrace __) {},
@@ -338,18 +340,16 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     final credentialsChanged = previous == null
         ? account != null
         : account == null ||
-              previous.id != account.id ||
-              previous.serverUrl != account.serverUrl ||
-              previous.token != account.token;
+            previous.id != account.id ||
+            previous.serverUrl != account.serverUrl ||
+            previous.token != account.token;
     if (invalidateState && credentialsChanged) {
-      ref
-          .read(accountStateEpochProvider.notifier)
-          .invalidate(
-            preserveSameAccountState:
-                previous != null &&
-                account != null &&
-                previous.id == account.id,
-          );
+      ref.read(accountStateEpochProvider.notifier).invalidate(
+        preserveSameAccountState:
+            previous != null &&
+            account != null &&
+            previous.id == account.id,
+      );
     }
     if (previous != null && credentialsChanged) {
       await ref.read(imageCacheProvider).evictDecodedAccount(previous.id);
