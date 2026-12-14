@@ -101,6 +101,14 @@ void main() {
     expect(File(index).existsSync(), isFalse);
   });
 
+  test('only the shared temporary directories count as shared', () {
+    expect(isSharedTemporaryPath('/tmp'), isTrue);
+    expect(isSharedTemporaryPath('/tmp/planka'), isTrue);
+    expect(isSharedTemporaryPath('/var/tmp/planka'), isTrue);
+    expect(isSharedTemporaryPath('/tmp2/planka'), isFalse);
+    expect(isSharedTemporaryPath('/home/user/.local/share/planka'), isFalse);
+  });
+
   test('a denied chmod publishes no new marker', () async {
     if (!posix) return;
     final marker = File(p.join(root.path, '.owner-only'));

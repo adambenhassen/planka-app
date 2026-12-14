@@ -18,17 +18,33 @@ bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
 
 /// The application support directory that every cache lives under. On Linux
 /// path_provider honours XDG_DATA_HOME, which can point into the shared
-/// temporary directory. Every cache resolves its base here, so a shared
-/// location is refused for all of them rather than in one path only.
+/// temporary directory. Every cache resolves its base here, so all of them
+/// move together: a base in a shared temporary directory falls back to the
+/// user's private data directory instead.
 Future<Directory> cacheSupportDirectory() async {
   final support = await getApplicationSupportDirectory();
-  if (isSharedTemporaryPath(support.path)) {
+  if (!isSharedTemporaryPath(support.path)) return support;
+  return cacheFallbackDirectory(p.basename(support.path));
+}
+
+/// Resolves the private fallback for [appName]. Replaced in tests so they do
+/// not write into the real home directory.
+Future<Directory> Function(String appName) cacheFallbackDirectory =
+    _userDataDirectory;
+
+Future<Directory> _userDataDirectory(String appName) async {
+  final home = Platform.environment['HOME'];
+  if (home == null || home.isEmpty) {
+    throw CachePermissionException('No home directory for the cache fallback');
+  }
+  final directory = Directory(p.join(home, '.local', 'share', appName));
+  if (isSharedTemporaryPath(directory.path)) {
     throw CachePermissionException(
-      'Cache base ${redactDiagnostic(support.path)} is in a shared temporary '
-      'directory',
+      'Cache fallback ${redactDiagnostic(directory.path)} is in a shared '
+      'temporary directory',
     );
   }
-  return support;
+  return directory;
 }
 
 /// Whether [path] is the shared temporary directory or lies inside it. Other

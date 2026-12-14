@@ -2041,12 +2041,18 @@ void main() {
   );
 
   test(
-    'an image cache under the shared temporary directory is refused',
+    'an image cache under the shared temporary directory uses the private fallback',
     () async {
       if (!Platform.isLinux) return;
       const account = 'https://planka.example#shared-support';
       const imageUrl = 'https://planka.example/attachments/70/cover.png';
       final shared = Directory('/tmp/planka-shared-support-$pid');
+      final fallbackRoot = await createCacheTestRoot('media_fallback');
+      addTearDown(() => fallbackRoot.delete(recursive: true));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      cacheFallbackDirectory = (appName) async =>
+          Directory(p.join(fallbackRoot.path, appName));
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
@@ -2063,18 +2069,20 @@ void main() {
         lifecycle: AccountCacheLifecycle(),
         fileService: _RecordingFileService(),
       );
+      addTearDown(cache.dispose);
 
-      await expectLater(
-        cache
-            .forAccount(account)
-            .getSingleFile(
-              imageUrl,
-              key: plankaImageCacheKey(account, imageUrl),
-            ),
-        throwsA(isA<CacheOperationException>()),
+      final cached = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+
+      final namespace = p.join(
+        fallbackRoot.path,
+        p.basename(shared.path),
+        'planka-images-${sha256.convert(utf8.encode(account))}',
       );
-
-      // Nothing was opened, so there is nothing to dispose.
+      expect(p.isWithin(fallbackRoot.path, cached.path), isTrue);
+      expect(FileStat.statSync(namespace).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(cached.path).mode & 0x1FF, 0x180);
       expect(shared.existsSync(), isFalse);
     },
   );
