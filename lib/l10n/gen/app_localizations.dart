@@ -262,6 +262,10 @@ abstract class AppLocalizations {
   /// **'No home directory is set, so this account cannot be saved.'**
   String get errorNoHomeDirectory;
 
+  /// In en, this message translates to:
+  /// **'Planka is already open for this profile.'**
+  String get errorAppAlreadyOpen;
+
   /// Subtitle under the app name on the login screen
   ///
   /// In en, this message translates to:

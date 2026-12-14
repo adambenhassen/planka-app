@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../security_redaction.dart';
+import 'profile_lock.dart';
+
+export 'profile_lock.dart';
 
 /// Minimal secure-storage surface so tests can inject an in-memory fake.
 abstract class SecureKeyValueStore {
@@ -46,13 +49,26 @@ class FileKeyValueStore implements SecureKeyValueStore {
     return f.existsSync() ? f.readAsString() : null;
   }
 
+  /// Writes beside the file and renames it into place, so a write that fails
+  /// part way leaves the previous value intact.
   @override
   Future<void> write(String key, String value) async {
     await _dir.create(recursive: true);
     _restrict(_dir.path, '700');
     final f = _fileFor(key);
-    await f.writeAsString(value);
-    _restrict(f.path, '600');
+    final temp = File('${f.path}.tmp');
+    try {
+      await temp.writeAsString(value);
+      _restrict(temp.path, '600');
+      await temp.rename(f.path);
+    } on Object {
+      try {
+        await temp.delete();
+      } on Object {
+        // The partial file cannot be removed; the previous value still stands.
+      }
+      rethrow;
+    }
   }
 
   @override
@@ -69,54 +85,6 @@ class FileKeyValueStore implements SecureKeyValueStore {
     try {
       Process.runSync('chmod', [mode, path]);
     } catch (_) {}
-  }
-}
-
-/// Thrown when another instance of the app holds this Linux profile.
-class AppAlreadyOpenException implements Exception {
-  const AppAlreadyOpenException();
-
-  @override
-  String toString() => 'Planka is already open for this profile.';
-}
-
-/// Takes the lock that marks one live instance of a profile.
-abstract class ProfileLock {
-  /// Takes the lock without waiting. Returns false when another instance holds
-  /// it, and throws for any other failure.
-  Future<bool> acquire();
-}
-
-/// An exclusive lock on the lock file in a profile directory. The kernel holds
-/// it until the process exits, so a crashed instance never leaves the profile
-/// locked.
-class FileProfileLock implements ProfileLock {
-  FileProfileLock(this._dir);
-
-  final Directory _dir;
-
-  /// The handles stay open, since closing one releases its lock.
-  static final _held = <RandomAccessFile>[];
-
-  @override
-  Future<bool> acquire() async {
-    await _dir.create(recursive: true);
-    final handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
-    try {
-      await handle.lock(FileLock.exclusive);
-    } on FileSystemException catch (e) {
-      await handle.close();
-      if (_heldByAnother(e)) return false;
-      rethrow;
-    }
-    _held.add(handle);
-    return true;
-  }
-
-  /// The kernel reports a lock another process holds as EAGAIN or EACCES.
-  static bool _heldByAnother(FileSystemException e) {
-    final code = e.osError?.errorCode;
-    return code == 11 || code == 13;
   }
 }
 

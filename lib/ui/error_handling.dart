@@ -13,6 +13,8 @@ void showApiError(BuildContext context, Object error) {
     ApiException(:final message) => message,
     AccountStorageUnavailableException() =>
       AppLocalizations.of(context).errorNoHomeDirectory,
+    AppAlreadyOpenException() =>
+      AppLocalizations.of(context).errorAppAlreadyOpen,
     _ => redactDiagnostic(error),
   };
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(

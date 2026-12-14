@@ -28,6 +28,9 @@ class _FakeKeyring implements SecureKeyValueStore {
   /// Keys whose reads always fail.
   final Set<String> unreadableKeys = {};
 
+  /// Keys whose writes always fail.
+  final Set<String> unwritableKeys = {};
+
   /// Every call made to the keyring, as "operation key", in order.
   final List<String> touched = [];
   int writesToFail = 0;
@@ -54,6 +57,7 @@ class _FakeKeyring implements SecureKeyValueStore {
   Future<void> write(String key, String value) async {
     touched.add('write $key');
     _check();
+    if (unwritableKeys.contains(key)) throw Exception('keyring write failed');
     if (writesToFail > 0) {
       writesToFail--;
       throw Exception('keyring write failed');
@@ -1561,6 +1565,52 @@ void main() {
 
         await expectLater(store.load(), throwsStateError);
         expect(keyring.touched, isEmpty);
+      },
+    );
+
+    test(
+      'a file write that cannot complete leaves the previous value in place',
+      () async {
+        final files = FileKeyValueStore(dir);
+        await files.write('fallback.accounts', 'merge');
+        Directory('${dir.path}/fallback.accounts.tmp').createSync();
+
+        await expectLater(
+          files.write('fallback.accounts', 'replace'),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(await files.read('fallback.accounts'), 'merge');
+      },
+    );
+
+    test(
+      'a fallback save that cannot publish its marker keeps the staged merge intact',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+
+        keyring.reachable = true;
+        keyring.unwritableKeys.add('accounts');
+        final staged = _launch(keyring, dir);
+        expect(_tokens(await staged.load()), ['c-token']);
+
+        Directory('${dir.path}/fallback.accounts.tmp').createSync();
+        await expectLater(
+          staged.save([
+            _userAccount('c', 'c-token'),
+            _userAccount('d', 'd-token'),
+          ]),
+          throwsException,
+        );
+
+        Directory('${dir.path}/fallback.accounts.tmp').deleteSync();
+        keyring.unwritableKeys.clear();
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'c-token',
+        ]);
       },
     );
   });

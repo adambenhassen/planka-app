@@ -94,6 +94,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'No home directory is set, so this account cannot be saved.';
 
   @override
+  String get errorAppAlreadyOpen => 'Planka is already open for this profile.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override

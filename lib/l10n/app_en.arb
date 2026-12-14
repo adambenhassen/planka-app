@@ -116,6 +116,10 @@
   "@errorNoHomeDirectory": {
     "description": "Snackbar shown when a desktop sign-in cannot be saved because HOME and USERPROFILE are both unset"
   },
+  "errorAppAlreadyOpen": "Planka is already open for this profile.",
+  "@errorAppAlreadyOpen": {
+    "description": "Snackbar shown when a second instance starts while another holds this Linux profile"
+  },
 
   "loginSubtitle": "Sign in to your server",
   "@loginSubtitle": {
