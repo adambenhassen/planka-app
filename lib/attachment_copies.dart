@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math';
 
@@ -313,42 +312,38 @@ class AttachmentCopies {
   /// waits for it: the lock is only held for that purge, and the OS frees it
   /// when the holder exits.
   Future<void> purgeRuns() => _queuePurge(() async {
+    // Every candidate is tried, even after one fails. The first failure is
+    // raised at the end, so no candidate is left out of this launch's cleanup.
+    Object? failure;
     for (final base in await _candidateBases()) {
-      if (await _typeOf(base.path) == FileSystemEntityType.notFound) continue;
-      await _purgeRoot(base);
+      try {
+        await _purgeRoot(base);
+      } catch (e) {
+        failure ??= e;
+      }
     }
+    if (failure != null) throw failure;
   });
 
-  /// Purges the runs under the copies root in [base]. Each directory on the way
-  /// is checked from the top down. [base] is made owner-only before anything
-  /// under it is inspected, so once it is private no other user can replace the
-  /// root between a check and its use.
-  ///
-  /// A candidate that cannot be checked this way is skipped and logged, not
-  /// purged: a directory this user does not own, a shared directory above
-  /// [base], or a root that is a link or not owned by this user. Skipping keeps
-  /// the candidate out of reach of the purge, and it does not block new copies
-  /// elsewhere. A root swapped for a link during the purge still throws.
+  /// Purges the runs under the copies root in [base], if one exists. A root that
+  /// exists must be purged, or this throws: copies that cannot be removed are a
+  /// failed cleanup, and [prepare] refuses new copies until a later launch
+  /// removes them. A candidate with no root has nothing to purge and is no
+  /// error.
   Future<void> _purgeRoot(Directory base) async {
     if (await _typeOf(base.path) != FileSystemEntityType.directory) return;
     final root = Directory(p.join(base.path, _rootName));
-    if (_usesPosixModes()) {
-      if (!await _isOwnedByUser(base.path)) {
-        return _skipPurge(base.path, 'not owned by this user');
-      }
-      await _restrictOwnedDirectory(base.path);
-      if (!await _isPrivate(base.path)) {
-        return _skipPurge(base.path, 'shared and cannot be made private');
-      }
-    }
-    final type = await _typeOf(root.path);
-    if (type == FileSystemEntityType.notFound) return;
-    if (type != FileSystemEntityType.directory) {
-      return _skipPurge(root.path, 'copies root is a link or a file');
+    if (await _typeOf(root.path) == FileSystemEntityType.notFound) return;
+    if (_usesPosixModes()) await _makeBasePrivate(base);
+    if (await _typeOf(root.path) != FileSystemEntityType.directory) {
+      throw FileSystemException('copies root is a link or a file', root.path);
     }
     if (_usesPosixModes()) {
       if (!await _isOwnedByUser(root.path)) {
-        return _skipPurge(root.path, 'copies root not owned by this user');
+        throw FileSystemException(
+          'copies root is not owned by this user',
+          root.path,
+        );
       }
       await _restrictOwnedDirectory(root.path);
     }
@@ -356,13 +351,38 @@ class AttachmentCopies {
     await _underLock(root, () => _purgeRunsIn(root, expected));
   }
 
-  /// Records that [path] was not purged and why. Copies there, if any, stay.
-  void _skipPurge(String path, String reason) {
-    developer.log(
-      'not purging attachment copies: $reason',
-      name: 'attachments',
-      error: path,
-    );
+  /// Makes [base], which holds a copies root, owner-only. Every directory above
+  /// [base] is checked before [base] is touched. While none of them is writable
+  /// by another user, no one can swap a link into the path, so the chmod acts on
+  /// [base] itself. [base] is resolved again afterwards, and a different result
+  /// fails the purge.
+  Future<void> _makeBasePrivate(Directory base) async {
+    if (await _hasOtherWritableAncestor(p.dirname(base.path))) {
+      throw FileSystemException(
+        'copies directory is under a shared directory',
+        base.path,
+      );
+    }
+    if (!await _isOwnedByUser(base.path)) {
+      throw FileSystemException(
+        'copies directory is not owned by this user',
+        base.path,
+      );
+    }
+    final resolved = await Directory(base.path).resolveSymbolicLinks();
+    await _restrictOwnedDirectory(base.path);
+    if (await Directory(base.path).resolveSymbolicLinks() != resolved) {
+      throw FileSystemException(
+        'copies directory changed during its chmod',
+        base.path,
+      );
+    }
+    if (!await _isPrivate(base.path)) {
+      throw FileSystemException(
+        'copies directory is shared and cannot be made private',
+        base.path,
+      );
+    }
   }
 
   /// The type of [path], without following a link.

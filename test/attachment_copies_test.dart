@@ -662,8 +662,8 @@ void main() {
         ownerUid: (path) async => path == root ? me + 1 : me,
       );
 
-      // Skipped, not deleted: the root belongs to another user.
-      await later.purgeRuns();
+      // Refused, and the copy stays: the root belongs to another user.
+      await expectLater(later.purgeRuns(), throwsA(isA<FileSystemException>()));
       expect(File(path).existsSync(), isTrue);
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
@@ -683,12 +683,15 @@ void main() {
       p.join(victim.path, 'run-victim', 'keep.pdf');
 
   test(
-    'a copies root that is a link is skipped, and its target is untouched',
+    'a copies root that is a link fails the purge, and its target is untouched',
     () async {
       final victim = victimDirectory();
       Link(runRoot().path).createSync(victim.path);
 
-      await copies().purgeRuns();
+      await expectLater(
+        copies().purgeRuns(),
+        throwsA(isA<FileSystemException>()),
+      );
 
       expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
     },
@@ -789,30 +792,125 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
+  // A copies directory with a copy in it, under a parent another user can write
+  // to. The directory itself is group-writable too, so a chmod would be needed.
+  Future<({Directory parent, Directory data, Directory home, String path})>
+  sharedParentWithCopy() async {
+    final parent = Directory(p.join(support.path, 'parent'))..createSync();
+    final data = Directory(p.join(parent.path, 'data'))..createSync();
+    Process.runSync('chmod', ['700', data.path]);
+    final home = Directory(p.join(support.path, 'home'))..createSync();
+    final first = AttachmentCopies(
+      supportDirectory: () async => data,
+      temporaryDirectory: () async => temp,
+      fallbackSupportDirectory: (_) async => home,
+    );
+    final path = await first.prepare('a1', 'report.pdf');
+    File(path).writeAsStringSync('pdf');
+    await first.close();
+    Process.runSync('chmod', ['770', data.path]);
+    Process.runSync('chmod', ['777', parent.path]);
+    return (parent: parent, data: data, home: home, path: path);
+  }
+
   test(
-    'a copies directory under a shared parent is not purged',
+    'a copies directory under a shared parent fails the purge and is not chmodded',
+    () async {
+      final s = await sharedParentWithCopy();
+
+      await expectLater(
+        AttachmentCopies(
+          supportDirectory: () async => s.data,
+          temporaryDirectory: () async => temp,
+          fallbackSupportDirectory: (_) async => s.home,
+        ).purgeRuns(),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(File(s.path).existsSync(), isTrue);
+      // The check above the directory runs before the directory is touched.
+      expect(mode(s.data.path), 0x1f8); // 0o770, unchanged
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies directory under a shared parent with copies stops new copies',
+    () async {
+      final s = await sharedParentWithCopy();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => s.data,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => s.home,
+      );
+
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+      // No copy is made in the fallback while the old copies are still there.
+      await expectLater(
+        copy.prepare('a2', 'other.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(File(s.path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a shared parent with no copies in it is not an error',
     () async {
       final parent = Directory(p.join(support.path, 'parent'))..createSync();
       final data = Directory(p.join(parent.path, 'data'))..createSync();
       Process.runSync('chmod', ['700', data.path]);
-      final home = Directory(p.join(support.path, 'home'))..createSync();
-      final first = AttachmentCopies(
-        supportDirectory: () async => data,
-        temporaryDirectory: () async => temp,
-        fallbackSupportDirectory: (_) async => home,
-      );
-      final path = await first.prepare('a1', 'report.pdf');
-      File(path).writeAsStringSync('pdf');
-      await first.close();
-
-      // Another user can now write to a directory above the copies directory.
       Process.runSync('chmod', ['777', parent.path]);
+
       await AttachmentCopies(
         supportDirectory: () async => data,
         temporaryDirectory: () async => temp,
-        fallbackSupportDirectory: (_) async => home,
-      ).purgeRuns();
-      expect(File(path).existsSync(), isTrue);
+        fallbackSupportDirectory: (_) async =>
+            Directory(p.join(support.path, 'home')),
+      ).purgeStale();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies directory moved behind a link during its chmod fails the purge',
+    () async {
+      final s = await sharedParentWithCopy();
+      // The parent is private when the check runs, so the chmod is reached.
+      Process.runSync('chmod', ['755', s.parent.path]);
+      // Another user's link, standing where the shared parent is, to a second
+      // directory with the same name, so the path still resolves.
+      final victim = Directory(p.join(support.path, 'victim'))..createSync();
+      final victimData = Directory(p.join(victim.path, 'data'))..createSync();
+      Process.runSync('chmod', ['755', victimData.path]);
+      final dataReal = s.data.resolveSymbolicLinksSync();
+
+      await expectLater(
+        AttachmentCopies(
+          supportDirectory: () async => s.data,
+          temporaryDirectory: () async => temp,
+          fallbackSupportDirectory: (_) async => s.home,
+          runProcess: (executable, arguments) async {
+            if (executable == 'chmod' && arguments.last == dataReal) {
+              // The swap happens during the chmod, after the check above it.
+              s.parent.renameSync(p.join(support.path, 'parent-moved'));
+              Link(s.parent.path).createSync(victim.path);
+              return ProcessResult(0, 0, '', '');
+            }
+            return Process.run(executable, arguments);
+          },
+        ).purgeRuns(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('changed during its chmod'),
+          ),
+        ),
+      );
+
+      expect(mode(victimData.path), 0x1ed); // 0o755, never chmodded
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
