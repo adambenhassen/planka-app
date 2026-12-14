@@ -21,7 +21,7 @@ void main() {
       addTearDown(() => home.deleteSync(recursive: true));
 
       final environment = {'HOME': home.path};
-      expect(linuxKeyValueStoreFor(environment), isA<LinuxKeyringStore>());
+      expect(linuxKeyValueStoreFor(environment), isA<ProfileLockedStore>());
 
       // No Secret Service answers in tests, so the save lands in the home file store.
       final store = AccountStore(linuxKeyValueStoreFor(environment));
