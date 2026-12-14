@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../api/envelope.dart';
@@ -23,6 +24,11 @@ const _iosBackupChannel = MethodChannel('app.planka/envelope_cache_backup');
 
 /// Written into a cache root once its legacy permission walk has finished.
 const _ownerOnlyMarker = '.owner-only';
+
+/// Prefix of the marker, written beside a bucket, that records the bucket as
+/// restricted. A bucket without it may hold entries a failed restriction left
+/// at the default mode, so its whole tree is restricted before it is used.
+const _bucketMarkerPrefix = '.prepared-';
 
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
@@ -135,16 +141,25 @@ class EnvelopeCache {
   Future<void> _createRestrictedDirectory(Directory directory) {
     if (_preparedBuckets.contains(directory.path)) return Future<void>.value();
     final creation = _directoryCreations.then((_) async {
+      final marker = _bucketMarker(directory);
       if (await directory.exists()) {
-        // An existing bucket may have been left at the default mode by an
-        // earlier build or a failed restriction, so it is restricted here too.
-        await restrictCacheDirectory(directory.path);
+        // A marked bucket was restricted when it was prepared, so it is not
+        // walked again. An unmarked one may hold entries that a failed
+        // restriction left at the default mode, so its tree is restricted.
+        if (!await marker.exists()) {
+          await restrictCacheTree(directory.path);
+          await writeCacheFile(marker, '');
+        }
         _preparedBuckets.add(directory.path);
         return;
       }
+      // A marker left by a bucket that was since removed must not vouch for
+      // this one, so it is removed before the bucket is created again.
+      if (await marker.exists()) await marker.delete();
       await directory.create(recursive: true);
       try {
         await restrictCacheDirectory(directory.path);
+        await writeCacheFile(marker, '');
       } catch (_) {
         // delete() only removes an empty directory, so this removes just the
         // bucket made here. If it cannot, the next write restricts it instead.
@@ -163,6 +178,13 @@ class EnvelopeCache {
     _directoryCreations = creation.then<void>((_) {}, onError: (_) {});
     return creation;
   }
+
+  File _bucketMarker(Directory bucket) => File(
+    p.join(
+      bucket.parent.path,
+      '$_bucketMarkerPrefix${p.basename(bucket.path)}',
+    ),
+  );
 
   Future<bool> _excludeFromBackup(Directory directory) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return true;

@@ -270,6 +270,7 @@ void main() {
 
       expect((await cache.get('$account-board'))!.item['name'], 'second');
       expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync('${bucket.path}/late.json').mode & 0x1FF, 0x180);
     },
   );
 
