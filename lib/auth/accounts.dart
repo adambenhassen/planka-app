@@ -482,16 +482,16 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// cannot be written, the previous file value is restored and the call fails.
   Future<void> _removeFromFiles(String key, String? previous) async {
     await _files.delete(key);
-    // A delete that changes nothing in the file store, on a profile that has
-    // never held account data in the keyring, has no keyring copy to remove.
-    // It needs no marker, so a no-home profile's delete stays a no-op.
-    if (previous == null && !_flagged) {
-      _launchValues[key] = null;
-      return;
-    }
     final kind = await _fallbackKind(key);
     try {
       await _files.write(_markerKey(key), kind);
+    } on AccountStorageUnavailableException {
+      // A no-home store refuses every write. With no file value to remove, the
+      // delete completes without a marker, as it did before markers existed.
+      if (previous != null) {
+        await _restoreFile(key, previous);
+        rethrow;
+      }
     } on Object catch (e) {
       _logFailure('marker write', key, e);
       await _restoreFile(key, previous);

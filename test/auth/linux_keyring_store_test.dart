@@ -919,6 +919,33 @@ void main() {
     );
 
     test(
+      'an unflagged delete with the keyring down records a marker on a real file store',
+      () async {
+        final keyring = _FakeKeyring(reachable: false);
+        final store = _launch(keyring, dir);
+
+        await store.writeCurrentId(null);
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isTrue);
+        expect(await store.readCurrentId(), isNull);
+      },
+    );
+
+    test(
+      'an unflagged delete of a file value with the keyring down keeps its marker',
+      () async {
+        await FileKeyValueStore(
+          dir,
+        ).write('currentAccountId', 'https://keyring.example#u1');
+        final keyring = _FakeKeyring(reachable: false);
+        final store = _launch(keyring, dir);
+
+        await store.writeCurrentId(null);
+        expect(_fileExists(dir, 'currentAccountId'), isFalse);
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isTrue);
+      },
+    );
+
+    test(
       'with no home directory and no keyring, removing the current account completes',
       () async {
         final store = AccountStore(
