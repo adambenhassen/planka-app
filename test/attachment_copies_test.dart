@@ -916,6 +916,66 @@ void main() {
   );
 
   test(
+    'a candidate swapped for a link after it is resolved fails the purge',
+    () async {
+      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      Process.runSync('chmod', ['700', xdg.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final first = AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+
+      final victim = victimDirectory();
+      var swapped = false;
+      final copy = AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        // Called after the candidates are resolved and before any is purged.
+        fallbackSupportDirectory: (_) async {
+          if (!swapped) {
+            swapped = true;
+            xdg.renameSync(p.join(support.path, 'xdg-moved'));
+            Link(xdg.path).createSync(victim.path);
+          }
+          return home;
+        },
+      );
+
+      await expectLater(copy.purgeRuns(), throwsA(isA<FileSystemException>()));
+      expect(swapped, isTrue);
+      expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'legacy copies are removed even when run copies cannot be',
+    () async {
+      final s = await sharedParentWithCopy();
+      final legacy = File(p.join(temp.path, 'planka-1-report.pdf'))
+        ..writeAsStringSync('pdf');
+
+      await expectLater(
+        AttachmentCopies(
+          supportDirectory: () async => s.data,
+          temporaryDirectory: () async => temp,
+          fallbackSupportDirectory: (_) async => s.home,
+        ).purgeStale(),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(legacy.existsSync(), isFalse);
+      expect(File(s.path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
     'a purge whose lock fails to close does not stop later purges',
     () async {
       final failing = AttachmentCopies(

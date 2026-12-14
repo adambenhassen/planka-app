@@ -128,9 +128,8 @@ class AttachmentCopies {
   int _opened = 0;
   Future<int?>? _myUid;
 
-  /// The first error that stopped a purge. Later purges do not replace it, so
-  /// [prepare] can report the cause.
-  Object? _purgeError;
+  /// Every error that stopped a purge, in order. [prepare] reports all of them.
+  final List<Object> _purgeErrors = [];
 
   /// The copies root under [base], a canonical private directory. The root
   /// itself must not be a link and must be private.
@@ -331,7 +330,16 @@ class AttachmentCopies {
   /// removes them. A candidate with no root has nothing to purge and is no
   /// error.
   Future<void> _purgeRoot(Directory base) async {
-    if (await _typeOf(base.path) != FileSystemEntityType.directory) return;
+    // Only a missing directory is empty. A link or a file where a candidate was
+    // resolved is a swap after resolution, so it fails the purge.
+    final baseType = await _typeOf(base.path);
+    if (baseType == FileSystemEntityType.notFound) return;
+    if (baseType != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'copies directory is a link or a file',
+        base.path,
+      );
+    }
     final root = Directory(p.join(base.path, _rootName));
     if (await _typeOf(root.path) == FileSystemEntityType.notFound) return;
     if (_usesPosixModes()) await _makeBasePrivate(base);
@@ -441,9 +449,22 @@ class AttachmentCopies {
 
   /// Both purges, in order: the run copies, then the legacy copies. Started
   /// once per instance; [prepare] waits for it.
+  ///
+  /// Both are attempted even when the first fails, so legacy copies in the shared
+  /// temp directory are removed whatever happens to the run copies. Failures are
+  /// recorded as they happen, and [_throwIfPurgeFailed] reports them all.
   Future<void> purgeStale() => _staleScan ??= () async {
-    await purgeRuns();
-    await purgeLegacy();
+    try {
+      await purgeRuns();
+    } catch (_) {
+      // Recorded in _purgeErrors by _queuePurge.
+    }
+    try {
+      await purgeLegacy();
+    } catch (_) {
+      // Recorded in _purgeErrors by _queuePurge.
+    }
+    _throwIfPurgeFailed();
   }();
 
   /// Queues [purge] behind any purge already running in this process. The queue
@@ -457,7 +478,7 @@ class AttachmentCopies {
     try {
       await purge();
     } catch (e) {
-      _purgeError ??= e;
+      _purgeErrors.add(e);
       rethrow;
     } finally {
       done.complete();
@@ -623,7 +644,7 @@ class AttachmentCopies {
   Future<String> prepare(String id, String name) async {
     _throwIfPurgeFailed();
     // Earlier copies are removed before this launch creates its first copy. A
-    // failed scan sets _purgeError, which the check below reports.
+    // failed scan adds to _purgeErrors, which the check below reports.
     await purgeStale().catchError((Object _) {});
     _throwIfPurgeFailed();
     final run = await _runDir();
@@ -646,15 +667,16 @@ class AttachmentCopies {
   }
 
   void _throwIfPurgeFailed() {
-    final error = _purgeError;
-    if (error == null) return;
-    final cause = error is FileSystemException ? error : null;
+    if (_purgeErrors.isEmpty) return;
+    final causes = _purgeErrors
+        .map((e) => e is FileSystemException ? e.message : '$e')
+        .join('; ');
+    final first = _purgeErrors.whereType<FileSystemException>().firstOrNull;
     throw FileSystemException(
-      'Earlier attachment copies could not be removed ('
-      '${cause?.message ?? error}); '
+      'Earlier attachment copies could not be removed ($causes); '
       'opening attachments is unavailable until the next launch',
-      cause?.path,
-      cause?.osError,
+      first?.path,
+      first?.osError,
     );
   }
 
