@@ -21,6 +21,9 @@ class _FakeKeyring implements SecureKeyValueStore {
   final Set<String> corruptKeys;
   bool deletesFail;
   int writesToFail = 0;
+
+  /// Reads that succeed before every later read fails. Negative means no limit.
+  int readsLeft = -1;
   final Map<String, String> data = {};
 
   void _check() {
@@ -30,6 +33,8 @@ class _FakeKeyring implements SecureKeyValueStore {
   @override
   Future<String?> read(String key) async {
     _check();
+    if (readsLeft == 0) throw Exception('no Secret Service');
+    if (readsLeft > 0) readsLeft--;
     return data[key];
   }
 
@@ -777,6 +782,142 @@ void main() {
         await store.save([_account('file-token')]);
         expect(_tokens(await store.load()), ['file-token']);
         expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
+
+    test('a truncated account list is logged without its token', () async {
+      final logged = <String>[];
+      final previous = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previous);
+
+      final keyring = _FakeKeyring();
+      await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+      keyring.data['accounts'] =
+          '[{"serverUrl":"https://keyring.example","token":"raw-unregistered-token"}x';
+      keyring.reachable = false;
+      await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+      keyring.reachable = true;
+      await _launch(keyring, dir).load();
+
+      final output = logged.join('\n');
+      expect(output, contains('reconcile failed for accounts'));
+      expect(output, isNot(contains('raw-unregistered-token')));
+    });
+
+    test(
+      'an unflagged profile whose file copy matches the keyring is flagged before the file is removed',
+      () async {
+        final keyring = _FakeKeyring();
+        keyring.data['accounts'] = jsonEncode([
+          _userAccount('a', 'a-token').toJson(),
+        ]);
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_userAccount('a', 'a-token')]);
+
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(_fileExists(dir, _flagFile), isTrue);
+
+        keyring.reachable = false;
+        final cold = _launch(keyring, dir);
+        expect(await cold.load(), isEmpty);
+        await cold.save([_userAccount('c', 'c-token')]);
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'c-token',
+        ]);
+      },
+    );
+
+    test(
+      'a keyring that stops right after the probe still serves the keyring accounts',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.readsLeft = 1;
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+      },
+    );
+
+    test(
+      'a service that stops between migrated keys keeps the remaining legacy files served',
+      () async {
+        final files = FileKeyValueStore(dir);
+        await AccountStore(files).save([_account('file-token')]);
+        await files.write('currentAccountId', 'https://keyring.example#u1');
+        final keyring = _FakeKeyring()..readsLeft = 2;
+
+        final outage = _launch(keyring, dir);
+        expect(_tokens(await outage.load()), ['file-token']);
+        expect(await outage.readCurrentId(), 'https://keyring.example#u1');
+
+        keyring.readsLeft = -1;
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['file-token']);
+        expect(await next.readCurrentId(), 'https://keyring.example#u1');
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(_fileExists(dir, 'currentAccountId'), isFalse);
+      },
+    );
+
+    test(
+      'a removal whose marker kind cannot be read leaves the current account in place',
+      () async {
+        await FileKeyValueStore(
+          dir,
+        ).write('currentAccountId', 'https://keyring.example#u1');
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(reachable: false),
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failRead: {_markerKey('currentAccountId')},
+            ),
+          ),
+        );
+
+        await expectLater(store.writeCurrentId(null), throwsException);
+        expect(
+          await FileKeyValueStore(dir).read('currentAccountId'),
+          'https://keyring.example#u1',
+        );
+      },
+    );
+
+    test(
+      'with no home directory, startup reads no keyring account and writes no current account id',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#u1');
+
+        final store = AccountStore(
+          linuxKeyValueStore(home: null, keyring: keyring),
+        );
+        expect(await store.load(), isEmpty);
+        expect(await store.readCurrentId(), isNull);
+      },
+    );
+
+    test(
+      'with a home directory, Linux keeps accounts in the keyring',
+      () async {
+        final keyring = _FakeKeyring();
+        final store = AccountStore(
+          linuxKeyValueStore(home: dir.parent.path, keyring: keyring),
+        );
+
+        await store.save([_account('keyring-token')]);
+        expect(keyring.data['accounts'], contains('keyring-token'));
+        expect(_fileExists(dir, 'accounts'), isFalse);
       },
     );
 

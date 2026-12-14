@@ -97,6 +97,20 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
   Future<void> delete(String key) async {}
 }
 
+/// The Linux desktop store for a profile whose home directory is [home]: the
+/// Secret Service keyring over the owner-only file store under
+/// `$home/.planka_app`. With no home directory it is the no-home store, which
+/// persists nothing, so no keyring copy is read or rewritten.
+SecureKeyValueStore linuxKeyValueStore({
+  required String? home,
+  SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
+}) => home == null
+    ? const NoHomeKeyValueStore()
+    : LinuxKeyringStore(
+        keyring: keyring,
+        files: FileKeyValueStore(Directory('$home/.planka_app')),
+      );
+
 /// Linux desktop store. Values live in the Secret Service keyring when one is
 /// reachable, and in the owner-only file store otherwise.
 ///
@@ -167,9 +181,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   static String _markerKey(String key) => '$_markerPrefix$key';
 
+  /// Logs the operation, the key and the error type only. An error's text can
+  /// quote a value, such as a FormatException's source, so it is never logged.
   static void _logFailure(String operation, String key, Object error) {
     debugPrint(
-      'LinuxKeyringStore $operation failed for $key: ${redactDiagnostic(error)}',
+      'LinuxKeyringStore $operation failed for $key: ${error.runtimeType}',
     );
   }
 
@@ -218,6 +234,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// reconcile. Returns false if any key failed, and the launch then uses the
   /// file store.
   Future<bool> _reconcile() async {
+    if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
     for (final key in _storedKeys) {
       if (await _reconcileKey(key)) continue;
@@ -225,6 +242,38 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       allReconciled = false;
     }
     return allReconciled;
+  }
+
+  /// Marks every unmarked file value that has no keyring copy as a replace
+  /// marker, before any flag can be set. A launch that stops partway then keeps
+  /// each legacy value served. Returns false if a value cannot be staged, and
+  /// the launch reconciles nothing.
+  Future<bool> _stageLegacyValues() async {
+    for (final key in _storedKeys) {
+      try {
+        if (await _files.read(_markerKey(key)) != null) continue;
+        if (await _files.read(key) == null) continue;
+        if (await _readKeyring(key) == null) {
+          await _files.write(_markerKey(key), _replaceKind);
+        }
+      } on Object catch (e) {
+        _logFailure('stage', key, e);
+        // A cached null here would hide the unmarked file value, so drop it. A
+        // value the keyring did hold is still a valid read.
+        _keyringRead.removeWhere((_, value) => value == null);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The keyring copy of [key] for this launch. It is read once, so the probe's
+  /// read serves every later step that needs the same value.
+  Future<String?> _readKeyring(String key) async {
+    if (_keyringRead.containsKey(key)) return _keyringRead[key];
+    final value = await _keyring.read(key);
+    _keyringRead[key] = value;
+    return value;
   }
 
   Future<bool> _reconcileKey(String key) async {
@@ -241,7 +290,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         return await _adoptUnmarked(key, fileValue);
       }
       // With no file value, reading the keyring copy is this key's reconcile.
-      _keyringRead[key] = await _keyring.read(key);
+      await _readKeyring(key);
       return true;
     } on Object catch (e) {
       _logFailure('reconcile', key, e);
@@ -271,8 +320,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Combines a merge-marked file value with the keyring copy that this step
   /// reads, then follows the replace path's order.
   Future<bool> _restoreMerged(String key, String? fileValue) async {
-    final keyringValue = await _keyring.read(key);
-    _keyringRead[key] = keyringValue;
+    final keyringValue = await _readKeyring(key);
     final combined = _combine(key, fileValue, keyringValue);
     if (combined != null) {
       await _ensureFlag();
@@ -285,23 +333,18 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return true;
   }
 
-  /// An unmarked file value is stale when the keyring holds a value for the key,
-  /// and an upgrade otherwise. The replace marker goes down before the flag and
-  /// the keyring write, so any failure after it leaves the file in charge. A
-  /// later launch then overwrites a bad keyring value with the file value.
+  /// An unmarked file value is stale when the keyring holds a value for the key.
+  /// The flag is set before the file is removed, so the keyring copy stays the
+  /// authority once the file is gone. Staging has already marked every other
+  /// file value, so one with no keyring copy here is a late arrival: it is
+  /// marked before it is moved.
   Future<bool> _adoptUnmarked(String key, String fileValue) async {
-    final keyringValue = await _keyring.read(key);
-    _keyringRead[key] = keyringValue;
-    if (keyringValue != null) {
-      await _deleteQuietly(_files, key);
-      return true;
+    final keyringValue = await _readKeyring(key);
+    if (keyringValue == null) {
+      await _files.write(_markerKey(key), _replaceKind);
+      return _restoreReplaced(key, fileValue);
     }
-    await _files.write(_markerKey(key), _replaceKind);
     await _ensureFlag();
-    await _keyring.write(key, fileValue);
-    if (await _keyring.read(key) != fileValue) return false;
-    _keyringRead[key] = fileValue;
-    await _files.delete(_markerKey(key));
     await _deleteQuietly(_files, key);
     return true;
   }
@@ -481,8 +524,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// stays until a launch with a reachable keyring reconciles it. If the marker
   /// cannot be written, the previous file value is restored and the call fails.
   Future<void> _removeFromFiles(String key, String? previous) async {
-    await _files.delete(key);
     final kind = await _fallbackKind(key);
+    await _files.delete(key);
     try {
       await _files.write(_markerKey(key), kind);
     } on AccountStorageUnavailableException {

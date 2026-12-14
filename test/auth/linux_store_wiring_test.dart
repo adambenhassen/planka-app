@@ -32,9 +32,9 @@ void main() {
   );
 
   test(
-    'with no HOME, Linux uses the keyring over the no-home store and refuses to save',
+    'with no HOME, Linux uses the no-home store and refuses to save',
     () async {
-      expect(linuxKeyValueStoreFor({}), isA<LinuxKeyringStore>());
+      expect(linuxKeyValueStoreFor({}), isA<NoHomeKeyValueStore>());
 
       final store = AccountStore(linuxKeyValueStoreFor({}));
       await expectLater(
