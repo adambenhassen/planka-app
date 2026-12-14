@@ -107,6 +107,46 @@ void main() {
     expect(find.text('PROJECTS'), findsOneWidget);
   });
 
+  testWidgets('sign-in without a home directory names the cause and stays',
+      (tester) async {
+    router = GoRouter(initialLocation: '/login', routes: [
+      GoRoute(path: '/login', builder: (_, _) => const LoginScreen()),
+      GoRoute(
+          path: '/projects',
+          builder: (_, _) => const Scaffold(body: Text('PROJECTS'))),
+    ]);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiFactoryProvider.overrideWithValue((url) {
+          api = RecordingApi(url, null);
+          return api;
+        }),
+        accountStoreProvider.overrideWithValue(
+          AccountStore(const NoHomeKeyValueStore()),
+        ),
+      ],
+      child: MaterialApp.router(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        routerConfig: router,
+      ),
+    ));
+    await tester.enterText(
+        find.widgetWithText(TextFormField, 'Server URL'), 'http://x');
+    await tester.enterText(
+        find.widgetWithText(TextFormField, 'Email or username'), 'demo@d.d');
+    await tester.enterText(
+        find.widgetWithText(TextFormField, 'Password'), 'pw');
+    await tester.tap(find.text('Log in'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('No home directory is set, so this account cannot be saved.'),
+      findsOneWidget,
+    );
+    expect(find.text('PROJECTS'), findsNothing);
+  });
+
   group('fresh-server terms step', () {
     late TermsApi termsApi;
 

@@ -256,6 +256,12 @@ abstract class AppLocalizations {
   /// **'Invalid credentials'**
   String get errorInvalidCredentials;
 
+  /// Snackbar shown when a desktop sign-in cannot be saved because HOME and USERPROFILE are both unset
+  ///
+  /// In en, this message translates to:
+  /// **'No home directory is set, so this account cannot be saved.'**
+  String get errorNoHomeDirectory;
+
   /// Subtitle under the app name on the login screen
   ///
   /// In en, this message translates to:

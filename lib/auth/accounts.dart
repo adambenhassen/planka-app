@@ -72,6 +72,31 @@ class FileKeyValueStore implements SecureKeyValueStore {
   }
 }
 
+/// Thrown when an account cannot be persisted because the desktop platform
+/// reports no home directory. The message is the user-facing cause.
+class AccountStorageUnavailableException implements Exception {
+  const AccountStorageUnavailableException();
+
+  @override
+  String toString() =>
+      'No home directory is set, so this account cannot be saved.';
+}
+
+/// Desktop store for a process with no home directory. It reads nothing and
+/// writes nothing: no fallback location is ever touched, and saving fails with
+/// [AccountStorageUnavailableException] so no account is kept in memory.
+class NoHomeKeyValueStore implements SecureKeyValueStore {
+  const NoHomeKeyValueStore();
+
+  @override
+  Future<String?> read(String key) async => null;
+  @override
+  Future<void> write(String key, String value) async =>
+      throw const AccountStorageUnavailableException();
+  @override
+  Future<void> delete(String key) async {}
+}
+
 class Account {
   final String serverUrl;
   final String token;

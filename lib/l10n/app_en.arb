@@ -112,6 +112,10 @@
   "@errorInvalidCredentials": {
     "description": "Snackbar shown when the server rejects the email/username and password"
   },
+  "errorNoHomeDirectory": "No home directory is set, so this account cannot be saved.",
+  "@errorNoHomeDirectory": {
+    "description": "Snackbar shown when a desktop sign-in cannot be saved because HOME and USERPROFILE are both unset"
+  },
 
   "loginSubtitle": "Sign in to your server",
   "@loginSubtitle": {
