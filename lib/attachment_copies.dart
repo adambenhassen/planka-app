@@ -591,9 +591,15 @@ class AttachmentCopies {
       // is the second case: it is removed rather than left to pile up.
       final readyPath = p.join(entry.path, _readyName);
       if (await _typeOf(readyPath) == FileSystemEntityType.notFound) {
-        if (await _unchangedFor(entry.path, _unpublishedRunAge) &&
-            await _isOwnTree(entry)) {
-          await _removeRun(entry, root, expected);
+        // A run that vanished since the listing is not an old run, so it is
+        // skipped; a run that is old but holds a link is reported.
+        if (await entry.exists() &&
+            await _unchangedFor(entry.path, _unpublishedRunAge)) {
+          if (await _isOwnTree(entry)) {
+            await _removeRun(entry, root, expected);
+          } else {
+            unremovable.add(entry.path);
+          }
         }
         continue;
       }
@@ -664,8 +670,10 @@ class AttachmentCopies {
   /// Whether [path] has not changed for at least [age]. Creating or removing an
   /// entry in a directory changes its modification time.
   static Future<bool> _unchangedFor(String path, Duration age) async {
-    final modified = (await FileStat.stat(path)).modified;
-    return DateTime.now().difference(modified) >= age;
+    final stat = await FileStat.stat(path);
+    // A missing path reports the epoch as its time, so it is not old: it is gone.
+    if (stat.type == FileSystemEntityType.notFound) return false;
+    return DateTime.now().difference(stat.modified) >= age;
   }
 
   /// Deletes a run directory. Copies the default app still has open are left

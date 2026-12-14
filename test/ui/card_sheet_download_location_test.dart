@@ -101,6 +101,8 @@ void main() {
       return switch (call.method) {
         'getTemporaryDirectory' => tmp.path,
         'getApplicationSupportDirectory' => support.path,
+        // macOS keeps copies in the caches directory.
+        'getApplicationCacheDirectory' => support.path,
         _ => null,
       };
     });

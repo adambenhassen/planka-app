@@ -1560,6 +1560,69 @@ void main() {
   });
 
   test(
+    'a run that vanishes during the purge does not fail it',
+    () async {
+      final root = runRoot()..createSync(recursive: true);
+      final gone = Directory(p.join(root.path, 'run-vanish'))..createSync();
+      File(p.join(gone.path, '.lock')).createSync();
+      Process.runSync('touch', [
+        '-t',
+        touchStamp(const Duration(days: 2)),
+        gone.path,
+      ]);
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        // Another process removes the run after the listing, just before the
+        // purge looks at it. The owner lookup is where that happens.
+        ownerUid: (path) async {
+          if (path.endsWith('run-vanish') && gone.existsSync()) {
+            gone.deleteSync(recursive: true);
+          }
+          return me;
+        },
+      );
+
+      await copy.purgeStale();
+
+      expect(gone.existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'an old unpublished run that holds a link is reported, not skipped',
+    () async {
+      final root = runRoot()..createSync(recursive: true);
+      final stuck = Directory(p.join(root.path, 'run-unpublished-link'))
+        ..createSync();
+      File(p.join(stuck.path, '.lock')).createSync();
+      Link(p.join(stuck.path, 'open-0')).createSync(temp.path);
+      Process.runSync('touch', [
+        '-t',
+        touchStamp(const Duration(days: 2)),
+        stuck.path,
+      ]);
+
+      await expectLater(
+        copies().purgeStale(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('runs could not be removed'),
+          ),
+        ),
+      );
+      expect(stuck.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
     'purge waits for a purge another process is running',
     () async {
       // A real file lock held by another process: the child takes an fcntl
