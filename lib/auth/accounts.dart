@@ -112,11 +112,15 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
 /// and the launch uses the file store.
 class LinuxKeyringStore implements SecureKeyValueStore {
   /// Every key [AccountStore] writes.
-  static const storedKeys = [
+  static const _storedKeys = [
     'accounts',
     'accountRemovalFailures',
     'currentAccountId',
   ];
+
+  /// Marker names share the file store with data keys, so no data key may use
+  /// this prefix.
+  static const _markerPrefix = 'fallback.';
 
   final SecureKeyValueStore _keyring;
   final SecureKeyValueStore _files;
@@ -130,24 +134,43 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
     required SecureKeyValueStore files,
-  }) : _keyring = keyring,
+  }) : assert(
+         _storedKeys.every((key) => !key.startsWith(_markerPrefix)),
+         'data keys must not use the marker prefix',
+       ),
+       _keyring = keyring,
        _files = files;
 
-  static String _markerKey(String key) => 'fallback.$key';
+  static String _markerKey(String key) => '$_markerPrefix$key';
+
+  static void _logFailure(String operation, String key, Object error) {
+    debugPrint(
+      'LinuxKeyringStore $operation failed for $key: ${redactDiagnostic(error)}',
+    );
+  }
 
   Future<bool> _keyringReady() async {
     await (_migration ??= _migrate());
     return _keyringActive;
   }
 
+  /// Probes the keyring before reconciling, so a keyring that is down does not
+  /// start the launch as keyring-active.
   Future<void> _migrate() async {
+    try {
+      await _keyring.read(_storedKeys.first);
+    } on Exception catch (e) {
+      _logFailure('probe', _storedKeys.first, e);
+      _keyringActive = false;
+      return;
+    }
     _keyringActive = await _reconcile();
   }
 
   /// Returns false at the first failed step. The file and marker for that key
   /// stay, and the launch uses the file store.
   Future<bool> _reconcile() async {
-    for (final key in storedKeys) {
+    for (final key in _storedKeys) {
       try {
         final marked = await _files.read(_markerKey(key)) != null;
         final fileValue = await _files.read(key);
@@ -156,7 +179,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         } else if (fileValue != null) {
           if (!await _adoptUnmarked(key, fileValue)) return false;
         }
-      } catch (_) {
+      } on Exception catch (e) {
+        _logFailure('reconcile', key, e);
         return false;
       }
     }
@@ -188,7 +212,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final String? keyringValue;
     try {
       keyringValue = await _keyring.read(key);
-    } catch (_) {
+    } on Exception catch (e) {
+      _logFailure('reconcile read', key, e);
       return false;
     }
     if (keyringValue != null) {
@@ -205,10 +230,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _launchValues[key] = fileValue;
         return true;
       }
-    } catch (_) {}
+    } on Exception catch (e) {
+      _logFailure('upgrade write', key, e);
+    }
     try {
       await _files.write(_markerKey(key), key);
-    } catch (_) {
+    } on Exception catch (e) {
+      _logFailure('upgrade marker', key, e);
       // Without a marker the keyring copy would win next launch. Remove only
       // a copy this step wrote.
       if (keyringWritten) await _deleteQuietly(_keyring, key);
@@ -222,7 +250,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       try {
         return await _keyring.read(key);
-      } catch (_) {
+      } on Exception catch (e) {
+        _logFailure('read', key, e);
         _keyringActive = false;
       }
     }
@@ -233,7 +262,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     // Unmarked and absent from the file store, so the keyring still decides.
     try {
       return await _keyring.read(key);
-    } catch (_) {
+    } on Exception catch (e) {
+      _logFailure('read', key, e);
       return null;
     }
   }
@@ -248,7 +278,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         // removed here is removed by the next launch.
         await _deleteQuietly(_files, key);
         return;
-      } catch (_) {
+      } on Exception catch (e) {
+        _logFailure('write', key, e);
         _keyringActive = false;
       }
     }
@@ -260,32 +291,63 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       // The file copy goes first. If it cannot be removed, the keyring copy is
       // left as it was and no unmarked file is left without one.
+      final previous = await _files.read(key);
       await _files.delete(key);
       try {
         await _keyring.delete(key);
         _launchValues[key] = null;
         return;
-      } catch (_) {
+      } on Exception catch (e) {
+        _logFailure('delete', key, e);
         _keyringActive = false;
       }
+      await _removeFromFiles(key, previous);
+      return;
     }
-    await _removeFromFiles(key);
+    await _removeFromFiles(key, await _files.read(key));
   }
 
-  /// A fallback write: the file change first, then its marker. Either failing
-  /// fails the call.
+  /// A fallback write: the file change, then its marker. If the marker cannot
+  /// be written, the previous file value is restored and the call fails, so
+  /// reads in this launch still see the old value.
   Future<void> _writeToFiles(String key, String value) async {
+    final previous = await _files.read(key);
     await _files.write(key, value);
+    try {
+      await _files.write(_markerKey(key), key);
+    } on Exception catch (e) {
+      _logFailure('marker write', key, e);
+      await _restoreFile(key, previous);
+      rethrow;
+    }
     _launchValues[key] = value;
-    await _files.write(_markerKey(key), key);
   }
 
-  /// A fallback delete: the file change first, then its marker. The keyring
-  /// copy stays until a launch with a reachable keyring reconciles it.
-  Future<void> _removeFromFiles(String key) async {
+  /// A fallback delete: the file change, then its marker. The keyring copy
+  /// stays until a launch with a reachable keyring reconciles it. If the marker
+  /// cannot be written, the previous file value is restored and the call fails.
+  Future<void> _removeFromFiles(String key, String? previous) async {
     await _files.delete(key);
+    try {
+      await _files.write(_markerKey(key), key);
+    } on Exception catch (e) {
+      _logFailure('marker write', key, e);
+      await _restoreFile(key, previous);
+      rethrow;
+    }
     _launchValues[key] = null;
-    await _files.write(_markerKey(key), key);
+  }
+
+  Future<void> _restoreFile(String key, String? previous) async {
+    try {
+      if (previous == null) {
+        await _files.delete(key);
+      } else {
+        await _files.write(key, previous);
+      }
+    } on Exception catch (e) {
+      _logFailure('restore', key, e);
+    }
   }
 
   static Future<void> _deleteQuietly(
@@ -294,7 +356,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   ) async {
     try {
       await store.delete(key);
-    } catch (_) {}
+    } on Exception catch (e) {
+      _logFailure('cleanup', key, e);
+    }
   }
 }
 

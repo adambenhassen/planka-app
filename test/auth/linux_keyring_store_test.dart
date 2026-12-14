@@ -16,7 +16,7 @@ class _FakeKeyring implements SecureKeyValueStore {
   final Map<String, String> data = {};
 
   void _check() {
-    if (!reachable) throw StateError('no Secret Service');
+    if (!reachable) throw Exception('no Secret Service');
   }
 
   @override
@@ -30,7 +30,7 @@ class _FakeKeyring implements SecureKeyValueStore {
     _check();
     if (writesToFail > 0) {
       writesToFail--;
-      throw StateError('keyring write failed');
+      throw Exception('keyring write failed');
     }
     data[key] = corruptWrites ? '$value-corrupt' : value;
   }
@@ -87,13 +87,13 @@ class _FaultyFiles implements SecureKeyValueStore {
 
   @override
   Future<void> write(String key, String value) async {
-    if (failWrite.contains(key)) throw StateError('file write failed');
+    if (failWrite.contains(key)) throw Exception('file write failed');
     await _inner.write(key, value);
   }
 
   @override
   Future<void> delete(String key) async {
-    if (failDelete.contains(key)) throw StateError('file delete failed');
+    if (failDelete.contains(key)) throw Exception('file delete failed');
     await _inner.delete(key);
   }
 }
@@ -189,6 +189,7 @@ void main() {
 
         expect(_tokens(await firstLaunch.load()), ['file-token']);
         expect(_fileExists(dir, 'accounts'), isTrue);
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
 
         final repaired = _FakeKeyring()..data.addAll(corrupt.data);
         final nextLaunch = _launch(repaired, dir);
@@ -333,8 +334,9 @@ void main() {
     );
 
     test(
-      'a fallback write fails when its marker cannot be written',
+      'a fallback write fails when its marker cannot be written and reads keep the old value',
       () async {
+        await AccountStore(FileKeyValueStore(dir)).save([_account('old-token')]);
         final keyring = _FakeKeyring(reachable: false);
         final store = AccountStore(
           LinuxKeyringStore(
@@ -348,8 +350,31 @@ void main() {
 
         await expectLater(
           store.save([_account('file-token')]),
-          throwsStateError,
+          throwsException,
         );
+        expect(_tokens(await store.load()), ['old-token']);
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
+      'a removal fails when its marker cannot be written and reads keep the old value',
+      () async {
+        await FileKeyValueStore(dir).write('currentAccountId', 'https://keyring.example#u1');
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failWrite: {_markerKey('currentAccountId')},
+            ),
+          ),
+        );
+
+        await expectLater(store.writeCurrentId(null), throwsException);
+        expect(await store.readCurrentId(), 'https://keyring.example#u1');
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isFalse);
       },
     );
 
@@ -479,7 +504,7 @@ void main() {
             ),
           ),
         );
-        await expectLater(store.writeCurrentId(null), throwsStateError);
+        await expectLater(store.writeCurrentId(null), throwsException);
         expect(keyring.data['currentAccountId'], 'https://keyring.example#u1');
       },
     );
