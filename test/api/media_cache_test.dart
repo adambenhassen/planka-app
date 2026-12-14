@@ -1665,7 +1665,8 @@ void main() {
       final tmp = await Directory.systemTemp.createTemp('media_legacy_startup');
       addTearDown(() => tmp.delete(recursive: true));
       final sha = sha256.convert(utf8.encode('https://planka.example#startup'));
-      Directory(p.join(tmp.path, 'planka-images-$sha')).createSync();
+      final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
+        ..createSync();
       final realDelete = legacyEntryDelete;
       addTearDown(() => legacyEntryDelete = realDelete);
       legacyEntryDelete = (entry) async {
@@ -1694,10 +1695,10 @@ void main() {
         messages,
         contains(startsWith('legacy image cache purge incomplete')),
       );
-      expect(locked.existsSync(), isTrue);
+      expect(legacy.existsSync(), isTrue);
 
-      // The next launch retries the entry once it can be removed.
-      await Process.run('chmod', ['700', locked.path]);
+      // The next launch retries the entry once its removal succeeds.
+      legacyEntryDelete = realDelete;
       await expectLater(purgeLegacyLinuxImageCache(), completes);
       expect(legacy.existsSync(), isFalse);
     },
