@@ -573,6 +573,98 @@ void main() {
   );
 
   test(
+    'copies in a support directory are purged after it becomes shared',
+    () async {
+      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      Process.runSync('chmod', ['700', xdg.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      AttachmentCopies launch() => AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+
+      // First launch: the support directory is private, so the copy goes there.
+      final first = launch();
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+      expect(p.isWithin(xdg.resolveSymbolicLinksSync(), path), isTrue);
+
+      // Second launch: the support directory is shared now. Its copy from the
+      // first launch is still removed.
+      Process.runSync('chmod', ['777', xdg.path]);
+      await launch().purgeStale();
+
+      expect(File(path).existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies root that became writable by others is restored and purged',
+    () async {
+      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      Process.runSync('chmod', ['700', xdg.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final first = AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+      final root = Directory(
+        p.join(xdg.resolveSymbolicLinksSync(), 'opened_attachments'),
+      );
+      Process.runSync('chmod', ['777', root.path]);
+
+      await AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      ).purgeStale();
+
+      expect(File(path).existsSync(), isFalse);
+      expect(mode(root.path), 0x1c0); // 0o700
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies root another user owns is not purged',
+    () async {
+      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      Process.runSync('chmod', ['700', xdg.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final first = AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+      final root = p.join(xdg.resolveSymbolicLinksSync(), 'opened_attachments');
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+
+      final later = AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+        ownerUid: (path) async => path == root ? me + 1 : me,
+      );
+
+      await expectLater(later.purgeRuns(), throwsA(isA<FileSystemException>()));
+      expect(File(path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
     'a purge whose lock fails to close does not stop later purges',
     () async {
       final failing = AttachmentCopies(
@@ -585,7 +677,7 @@ void main() {
       );
 
       await expectLater(
-        failing.purgeRuns(),
+        failing.purgeLegacy(),
         throwsA(isA<FileSystemException>()),
       );
       await expectLater(
