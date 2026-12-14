@@ -710,9 +710,13 @@ class EnvelopeCache {
           // removed by a later successful cache write or delete.
         }
       }
-    } catch (e) {
+    } catch (e, stackTrace) {
       if (e is AccountCacheClosedException) rethrow;
-      debugPrint('Envelope cache write failed: ${redactDiagnostic(e)}');
+      logCacheFailure(
+        'Envelope cache write failed',
+        error: e,
+        stackTrace: stackTrace,
+      );
       // A failed cache write must never break the fetch that produced it.
     }
     lease.ensureOpen();

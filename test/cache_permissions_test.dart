@@ -117,7 +117,10 @@ void main() {
     chmodProcess = (executable, arguments) async =>
         ProcessResult(0, 1, '', 'chmod: Operation not permitted');
 
-    await expectLater(writeCacheFile(marker, ''), throwsA(isA<StateError>()));
+    await expectLater(
+      writeCacheFile(marker, ''),
+      throwsA(isA<CachePermissionException>()),
+    );
 
     expect(marker.existsSync(), isFalse);
     expect(root.listSync().whereType<File>(), isEmpty);
@@ -137,7 +140,7 @@ void main() {
 
       await expectLater(
         writeCacheFile(target, 'x'),
-        throwsA(isA<StateError>()),
+        throwsA(isA<CachePermissionException>()),
       );
 
       expect(target.existsSync(), isFalse);
@@ -195,6 +198,35 @@ void main() {
     expect(file.existsSync(), isFalse);
   });
 
+  test('a failed cleanup does not replace the chmod error', () async {
+    if (!posix) return;
+    final target = File(p.join(root.path, 'unrestricted.json'));
+    final realChmod = chmodProcess;
+    final realDelete = temporaryFileDelete;
+    addTearDown(() {
+      chmodProcess = realChmod;
+      temporaryFileDelete = realDelete;
+    });
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+    temporaryFileDelete = (file) async {
+      throw const FileSystemException('delete denied');
+    };
+
+    await expectLater(
+      writeCacheFile(target, 'new'),
+      throwsA(
+        isA<CachePermissionException>().having(
+          (error) => error.message,
+          'message',
+          contains('could not be restricted'),
+        ),
+      ),
+    );
+
+    expect(target.existsSync(), isFalse);
+  });
+
   test('a failed chmod is an error and leaves the write undone', () async {
     if (!posix) return;
     final file = File(p.join(root.path, 'unrestricted.json'))
@@ -207,7 +239,7 @@ void main() {
 
     await expectLater(
       writeCacheFile(file, 'new'),
-      throwsA(isA<StateError>()),
+      throwsA(isA<CachePermissionException>()),
     );
 
     expect(file.readAsStringSync(), 'old');

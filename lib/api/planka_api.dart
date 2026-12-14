@@ -763,6 +763,12 @@ class AccountImageCacheManager {
         cacheBaseDirectory ?? defaultImageCacheDirectory,
         storageFileSystem,
       ),
+      () => _namespaceDirectory(
+        namespace,
+        directory,
+        cacheBaseDirectory ?? defaultImageCacheDirectory,
+        storageFileSystem,
+      ),
       accountId,
       lifecycle,
       lifecycle.generationFor(accountId),
@@ -823,15 +829,29 @@ class AccountImageCacheManager {
     return CacheManager(config);
   }
 
-  static Future<file.Directory> _accountDirectory(
+  /// Where the namespace directory lives. Reading the path changes nothing.
+  static Future<file.Directory> _namespaceDirectory(
     String namespace,
     Directory? directory,
     AccountCacheDirectoryProvider cacheBaseDirectory,
     file.FileSystem fileSystem,
   ) async {
     final base = directory ?? await cacheBaseDirectory();
-    final namespaceDirectory = fileSystem.directory(
-      p.join(base.path, namespace),
+    return fileSystem.directory(p.join(base.path, namespace));
+  }
+
+  /// Creates the namespace directory owner-only and records its marker.
+  static Future<file.Directory> _accountDirectory(
+    String namespace,
+    Directory? directory,
+    AccountCacheDirectoryProvider cacheBaseDirectory,
+    file.FileSystem fileSystem,
+  ) async {
+    final namespaceDirectory = await _namespaceDirectory(
+      namespace,
+      directory,
+      cacheBaseDirectory,
+      fileSystem,
     );
     final existed = await namespaceDirectory.exists();
     await namespaceDirectory.create(recursive: true);
@@ -1498,7 +1518,7 @@ class _AccountCacheHandle implements BaseCacheManager {
     if (manager case CacheManager concrete) {
       final fileSystem = _rawFileSystem(concrete.config.fileSystem);
       if (fileSystem case _AccountDirectoryFileSystem directory) {
-        await directory.directory;
+        await directory.prepare();
       }
       final repository = concrete.config.repo;
       if (repository is _TrackedCacheInfoRepository) {
@@ -2048,6 +2068,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     bool flush = false,
   }) {
     _withLeaseSync(() {
+      _refuseUnrestrictedSyncWrite();
       delegate.writeAsBytesSync(bytes, mode: mode, flush: flush);
     });
   }
@@ -2078,6 +2099,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     bool flush = false,
   }) {
     _withLeaseSync(() {
+      _refuseUnrestrictedSyncWrite();
       delegate.writeAsStringSync(
         contents,
         mode: mode,
@@ -2086,6 +2108,16 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
       );
     });
   }
+}
+
+/// Synchronous writes cannot wait for the owner-only setup that the async
+/// writers run first, so on platforms that restrict caches they fail rather
+/// than leave a populated file at the default mode.
+void _refuseUnrestrictedSyncWrite() {
+  if (!cachePermissionsApply) return;
+  throw CachePermissionException(
+    'Synchronous cache writes cannot be owner-only; use the async writer',
+  );
 }
 
 class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
@@ -2124,9 +2156,12 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   Future<io.IOSink> _sink() {
     final existing = _opening;
     if (existing != null) return existing;
-    final attempt = (ready ?? Future<void>.value()).then<io.IOSink>(
-      (_) => _openDelegate(),
-    );
+    final attempt = (ready ?? Future<void>.value()).then<io.IOSink>((_) {
+      // Removal can start while the owner-only setup runs. The file must not be
+      // opened in a namespace that is being purged, so check again after setup.
+      _lease.ensureOpen();
+      return _openDelegate();
+    });
     _opening = attempt;
     return attempt;
   }
@@ -2222,7 +2257,14 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   Future<void> _closeDelegateForRemoval() async {
     final opening = _opening;
     if (opening == null) {
-      // Nothing was opened, so there is no descriptor to close.
+      // Nothing was opened, so there is no descriptor to close. The owner-only
+      // setup may still be creating the file, so let it settle before the lease
+      // that guards the namespace is released.
+      try {
+        await ready;
+      } catch (_) {
+        // The setup failure is logged where it was raised. Nothing was opened.
+      }
       _release();
       return;
     }
@@ -2255,21 +2297,28 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
 class _AccountDirectoryFileSystem implements FileSystem {
   _AccountDirectoryFileSystem(
     this._prepare,
+    this._resolve,
     this._accountId,
     this._lifecycle,
     this._generation,
   );
 
   final Future<file.Directory> Function() _prepare;
+  final Future<file.Directory> Function() _resolve;
   Future<file.Directory>? _prepared;
   final String _accountId;
   final AccountCacheLifecycle _lifecycle;
   final int _generation;
 
-  /// The owner-only namespace directory. Preparation runs on first use and is
-  /// kept once it succeeds. A failure is not kept, so the next call prepares
-  /// again after the permission problem is fixed.
-  Future<file.Directory> get directory {
+  /// The namespace directory's path. Reading it neither creates the directory
+  /// nor changes its permissions; [prepare] does both.
+  Future<file.Directory> get directory => _resolve();
+
+  /// Makes the owner-only namespace directory ready. The first success is kept.
+  /// A failure is not kept, so the next call prepares again after the
+  /// permission problem is fixed. The media cache calls this before any
+  /// request, so the library never creates files in an unprepared namespace.
+  Future<file.Directory> prepare() {
     final existing = _prepared;
     if (existing != null) return existing;
     final attempt = _prepare();
@@ -2298,17 +2347,17 @@ class _AccountDirectoryFileSystem implements FileSystem {
       // rejection inside that catch instead of leaking an async error.
       canCreateDirectory = false;
     }
-    // Permission setup happens in [directory], which requests await before the
+    // Permission setup happens in [prepare], which requests await before the
     // cache library runs. Nothing here may throw a permission error: the
     // library does not catch failures from this call.
-    var directory = await this.directory;
+    var directory = await prepare();
     if (canCreateDirectory) {
       if (!await directory.exists()) {
         // The namespace was removed after it was prepared, for example by the
         // OS clearing a temporary directory. Preparing it again restricts the
         // new directory; creating it here would use the default mode.
         _prepared = null;
-        directory = await this.directory;
+        directory = await prepare();
       }
       await directory.create(recursive: true);
     }

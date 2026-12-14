@@ -246,6 +246,7 @@ class _FirstOpenFailsRepository extends JsonCacheInfoRepository {
 class _RecordingFileService extends FileService {
   String? url;
   Map<String, String>? headers;
+  var requests = 0;
 
   @override
   Future<FileServiceResponse> get(
@@ -254,8 +255,24 @@ class _RecordingFileService extends FileService {
   }) async {
     this.url = url;
     this.headers = headers;
+    requests++;
     return _TestFileServiceResponse();
   }
+}
+
+/// Points the path_provider channel at [support] and [temporary] for one test.
+void _mockPathProvider(Directory support, Directory temporary) {
+  const channel = MethodChannel('plugins.flutter.io/path_provider');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(channel, (call) async {
+    return switch (call.method) {
+      'getApplicationSupportDirectory' => support.path,
+      'getTemporaryDirectory' => temporary.path,
+      _ => null,
+    };
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 }
 
 class _TestFileServiceResponse implements FileServiceResponse {
@@ -1301,6 +1318,126 @@ void main() {
 
     expect(base.path, Platform.isLinux ? '/app-support' : '/shared-temp');
   });
+
+  test(
+    'the default repository keeps a fetched image across a relaunch',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_default_restart');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      const account = 'https://planka.example#default-restart';
+      const imageUrl = 'https://planka.example/media/default-restart.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final service = _RecordingFileService();
+
+      final first = AccountImageCacheManager(fileService: service);
+      final fetched = await first
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(await fetched.readAsString(), 'media');
+      await first.dispose();
+
+      final relaunched = AccountImageCacheManager(fileService: service);
+      addTearDown(relaunched.dispose);
+      final restored = await relaunched
+          .forAccount(account)
+          .getFileFromCache(key, ignoreMemCache: true);
+      expect(restored, isNotNull);
+      expect(await restored!.file.readAsString(), 'media');
+      expect(service.requests, 1);
+    },
+  );
+
+  test(
+    'a synchronous write to a cached image is refused on Linux and macOS',
+    () async {
+      if (!cachePermissionsApply) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_sync_refused');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      const account = 'https://planka.example#sync-refused';
+      const imageUrl = 'https://planka.example/media/sync-refused.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final cache = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      await handle.putFile(
+        imageUrl,
+        Uint8List.fromList('A'.codeUnits),
+        key: key,
+      );
+      final cached = (await handle.getFileFromCache(
+        key,
+        ignoreMemCache: true,
+      ))!.file;
+
+      expect(
+        () => cached.writeAsStringSync('late'),
+        throwsA(isA<CachePermissionException>()),
+      );
+      expect(
+        () => cached.writeAsBytesSync('late'.codeUnits),
+        throwsA(isA<CachePermissionException>()),
+      );
+      expect(await cached.readAsString(), 'A');
+    },
+  );
+
+  test(
+    'removal during owner-only setup keeps a later stream from writing',
+    () async {
+      if (!cachePermissionsApply) return;
+      final root = await Directory.systemTemp.createTemp('media_sink_removal');
+      addTearDown(() => root.delete(recursive: true));
+      final cache = AccountImageCacheManager(
+        directory: root,
+        lifecycle: AccountCacheLifecycle(
+          removalTimeout: const Duration(milliseconds: 20),
+        ),
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#sink-removal';
+      const imageUrl = 'https://planka.example/media/sink-removal.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final handle = cache.forAccount(account);
+      await handle.putFile(
+        imageUrl,
+        Uint8List.fromList('A'.codeUnits),
+        key: key,
+      );
+      final file = (await handle.getFileFromCache(
+        key,
+        ignoreMemCache: true,
+      ))!.file;
+      final path = file.path;
+      file.deleteSync();
+
+      // The first permission check of the setup happens once the temporary
+      // sibling exists and before the file is published, so removal is
+      // requested while the owner-only setup is still running.
+      final started = Completer<void>();
+      final realObserver = permissionCheckObserver;
+      addTearDown(() => permissionCheckObserver = realObserver);
+      permissionCheckObserver = (_) {
+        if (!started.isCompleted) started.complete();
+      };
+      final sink = file.openWrite();
+      await started.future;
+
+      await cache.purgeAccount(account);
+      await expectLater(
+        sink.addStream(Stream.value('late'.codeUnits)),
+        throwsA(isA<AccountCacheClosedException>()),
+      );
+      expect(File(path).existsSync(), isFalse);
+    },
+  );
 
   test('legacy image caches in the temporary directory are deleted', () async {
     final tmp = await Directory.systemTemp.createTemp('media_legacy_tmp');

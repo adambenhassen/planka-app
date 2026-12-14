@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'cache_log.dart';
 import 'security_redaction.dart';
 
 /// Owner-only permissions for the board and image caches.
@@ -56,8 +57,18 @@ bool isSharedTemporaryPath(String path) => const [
 
 /// A cache entry could not be made owner-only, or is not the kind of entry the
 /// cache expects. Readers treat it as a miss and log it with its stack.
-class CachePermissionException extends StateError {
-  CachePermissionException(super.message);
+///
+/// It is not a [StateError]: that type marks programmer errors, and a
+/// `catch (StateError)` must not swallow a permission failure. The message is
+/// redacted here so no caller can leak a path or chmod output through it.
+class CachePermissionException implements Exception {
+  CachePermissionException(String message)
+    : message = redactDiagnostic(message);
+
+  final String message;
+
+  @override
+  String toString() => 'CachePermissionException: $message';
 }
 
 const _ownerDirectoryMode = 0x1C0; // 0700
@@ -97,10 +108,26 @@ Future<void> writeCacheFile(File file, String contents) async {
     }
     await temporary.rename(file.path);
   } catch (_) {
-    if (await temporary.exists()) await temporary.delete();
+    try {
+      if (await temporary.exists()) await temporaryFileDelete(temporary);
+    } catch (error, stackTrace) {
+      // The original failure is the one the caller needs. A temporary file that
+      // cannot be removed is logged here instead of replacing it.
+      logCacheFailure(
+        'cache temporary file not removed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
     rethrow;
   }
 }
+
+/// Removes a temporary sibling left by a failed [writeCacheFile]. Tests replace
+/// it to make the removal fail.
+Future<void> Function(File file) temporaryFileDelete = (file) async {
+  await file.delete();
+};
 
 /// Restricts [root] and every directory and file beneath it. Symbolic links
 /// are skipped entirely: chmod follows links, so a link must never be used to
