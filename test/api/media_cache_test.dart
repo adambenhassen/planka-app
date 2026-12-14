@@ -1323,6 +1323,9 @@ void main() {
     'the default repository keeps a fetched image across a relaunch',
     () async {
       TestWidgetsFlutterBinding.ensureInitialized();
+      // The default repository is sqflite on macOS; the host test run has no
+      // native sqflite plugin, so it needs the FFI factory first.
+      databaseFactory = databaseFactoryFfi;
       final root = await createCacheTestRoot('media_default_restart');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
@@ -1355,6 +1358,7 @@ void main() {
     () async {
       if (!cachePermissionsApply) return;
       TestWidgetsFlutterBinding.ensureInitialized();
+      databaseFactory = databaseFactoryFfi;
       final root = await createCacheTestRoot('media_sync_refused');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
@@ -1988,6 +1992,17 @@ void main() {
       const imageUrl = 'https://planka.example/attachments/9/cover.png';
       final key = plankaImageCacheKey(account, imageUrl);
 
+      // A request that arrives while the first open is in flight joins it and
+      // fails with it; a request after that starts a new open. Either order is
+      // allowed, so only a stall is a failure here.
+      try {
+        await cache
+            .forAccount(account)
+            .getSingleFile(imageUrl, key: key)
+            .timeout(const Duration(seconds: 10));
+      } on CacheOperationException {
+        // The first open failed. The next request must recover.
+      }
       final recovered = await cache
           .forAccount(account)
           .getSingleFile(imageUrl, key: key)
