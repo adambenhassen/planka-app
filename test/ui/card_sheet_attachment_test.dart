@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path/path.dart' as p;
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/models.dart';
 import 'package:planka_app/api/planka_api.dart';
@@ -63,23 +65,28 @@ class _UnavailableCopies extends AttachmentCopies {
   @override
   Future<String> prepare(String id, String name) async {
     throw const FileSystemException(
-      'Earlier attachment copies could not be removed; '
-      'opening attachments is unavailable until the next launch',
+      'Attachment copies could not be removed (x). Opening attachments '
+      'stays unavailable until the attachment copies folder is fixed and the '
+      'app is restarted.',
     );
   }
 }
 
-/// Records where the download was asked to write, then fails so the test never
-/// reaches the platform's default app.
+/// Records where the download was asked to write. By default it then fails, so
+/// the test never reaches the platform's default app. With [writeBytes] it writes
+/// a PDF header to the copy and succeeds, as a real download would.
 class _DownloadRecorder extends PlankaApi {
-  _DownloadRecorder() : super('http://card-sheet', 'tok');
+  _DownloadRecorder({this.writeBytes = false})
+    : super('http://card-sheet', 'tok');
 
+  final bool writeBytes;
   final savePaths = <String>[];
 
   @override
   Future<void> download(String urlPath, String savePath) async {
     savePaths.add(savePath);
-    throw ApiException(null, 'download stopped in test');
+    if (!writeBytes) throw ApiException(null, 'download stopped in test');
+    File(savePath).writeAsBytesSync(const [0x25, 0x50, 0x44, 0x46]);
   }
 }
 
@@ -194,9 +201,76 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.textContaining('opening attachments is unavailable'),
+      find.textContaining('Opening attachments stays unavailable'),
       findsOneWidget,
     );
     expect(api.savePaths, isEmpty);
+  });
+
+  testWidgets('a copy the default app cannot open shows the open error', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final dir = Directory.systemTemp.createTempSync('card-sheet-open');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final copyPath = p.join(dir.path, 'planka-att-1-report.pdf');
+    final copies = _RecordingCopies(copyPath);
+    final api = _DownloadRecorder(writeBytes: true);
+    final openedPaths = <String>[];
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(api),
+          // The default app refuses the file, as when none is installed.
+          attachmentOpenerProvider.overrideWithValue((path) async {
+            openedPaths.add(path);
+            return OpenResult(
+              type: ResultType.noAppToOpen,
+              message: 'no app for PDF',
+            );
+          }),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: CardSheet(
+              boardId: cardIdFixture.boardId,
+              cardId: cardIdFixture.cardId,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+
+    expect(api.savePaths, [copyPath]);
+    expect(File(copyPath).readAsBytesSync(), [0x25, 0x50, 0x44, 0x46]);
+    expect(openedPaths, [copyPath]);
+    expect(
+      find.textContaining('Could not open report.pdf: no app for PDF'),
+      findsOneWidget,
+    );
   });
 }

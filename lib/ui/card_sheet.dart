@@ -121,6 +121,11 @@ class _GuardedModalBottomSheetRoute extends ModalBottomSheetRoute<dynamic> {
   }
 }
 
+/// Hands a downloaded copy to the platform's default app. A seam for tests: the
+/// plugin call cannot run under flutter_test.
+final attachmentOpenerProvider =
+    Provider<Future<OpenResult> Function(String path)>((ref) => OpenFilex.open);
+
 class CardSheet extends ConsumerStatefulWidget {
   const CardSheet({
     super.key,
@@ -196,7 +201,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,
     );
-    final result = await OpenFilex.open(path);
+    final result = await ref.read(attachmentOpenerProvider)(path);
     if (result.type != ResultType.done) {
       throw ApiException(
         null,

@@ -194,11 +194,16 @@ void main() {
   test('prepare waits for the legacy scan before it creates a copy', () async {
     final legacy = File(p.join(temp.path, 'planka-1-report.pdf'))
       ..writeAsStringSync('pdf');
-    // The scan reads the temp directory only once this is completed.
-    final tempDir = Completer<Directory>();
+    // The scan itself blocks here, before it removes the legacy copy. Nothing
+    // else is gated, so a prepare that skipped the scan would return at once.
+    final gate = Completer<void>();
     final copy = AttachmentCopies(
       supportDirectory: () async => support,
-      temporaryDirectory: () => tempDir.future,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async {
+        await gate.future;
+        entry.deleteSync();
+      },
     );
 
     final scan = copy.purgeLegacy();
@@ -208,9 +213,10 @@ void main() {
       return path;
     });
     await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(legacy.existsSync(), isTrue);
     expect(created, isFalse);
 
-    tempDir.complete(temp);
+    gate.complete();
     final path = await prepared;
     await scan;
 
@@ -218,6 +224,38 @@ void main() {
     expect(File(path).existsSync(), isTrue);
     await copy.close();
   });
+
+  test(
+    'a legacy copy another user owns is skipped, and attachments still open',
+    () async {
+      final foreign = File(p.join(temp.path, 'planka-1-report.pdf'))
+        ..writeAsStringSync('pdf');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        // The sticky shared temp directory refuses to unlink a file another
+        // user owns: EPERM.
+        deleteEntry: (entry) async {
+          if (entry.path == foreign.path) {
+            throw FileSystemException(
+              'delete failed',
+              entry.path,
+              const OSError('Operation not permitted', 1),
+            );
+          }
+          entry.deleteSync(recursive: true);
+        },
+      );
+
+      await copy.purgeStale();
+      final path = await copy.prepare('a2', 'report.pdf');
+
+      expect(foreign.existsSync(), isTrue);
+      expect(File(path).existsSync(), isTrue);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'EPERM on unlink is a POSIX case' : false,
+  );
 
   test(
     'a legacy copy skipped while open is removed at the next launch',
@@ -707,7 +745,11 @@ void main() {
       File(p.join(run.path, '.lock')).deleteSync();
       Link(p.join(run.path, '.lock')).createSync(target.path);
 
-      await copies().purgeStale();
+      // The run cannot be removed safely, so the purge reports it.
+      await expectLater(
+        copies().purgeStale(),
+        throwsA(isA<FileSystemException>()),
+      );
 
       expect(target.readAsStringSync(), 'keep');
       expect(run.existsSync(), isTrue);
@@ -741,7 +783,10 @@ void main() {
         p.join(runRoot().path, 'run-planted'),
       ).createSync(p.join(victim.path, 'run-victim'));
 
-      await copies().purgeStale();
+      await expectLater(
+        copies().purgeStale(),
+        throwsA(isA<FileSystemException>()),
+      );
 
       expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
     },
@@ -749,14 +794,17 @@ void main() {
   );
 
   test(
-    'a run holding a link is left alone',
+    'a run holding a link is reported, and left alone',
     () async {
       final run = staleRun('linked');
       final target = File(p.join(support.path, 'target.txt'))
         ..writeAsStringSync('keep');
       Link(p.join(run.path, 'open-0')).createSync(target.path);
 
-      await copies().purgeStale();
+      await expectLater(
+        copies().purgeStale(),
+        throwsA(isA<FileSystemException>()),
+      );
 
       expect(run.existsSync(), isTrue);
       expect(target.readAsStringSync(), 'keep');
@@ -971,6 +1019,154 @@ void main() {
 
       expect(legacy.existsSync(), isFalse);
       expect(File(s.path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a fallback that cannot be resolved fails the purge',
+    () async {
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async {
+          throw FileSystemException('HOME is not set', support.path);
+        },
+      );
+
+      await expectLater(
+        copy.purgeRuns(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            'HOME is not set',
+          ),
+        ),
+      );
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a shared support directory with no HOME names that cause in prepare',
+    () async {
+      final shared = otherWritable('no-home');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async {
+          throw FileSystemException('HOME is not set', support.path);
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('HOME is not set'),
+          ),
+        ),
+      );
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a run whose chmod fails at creation leaves no partial run behind',
+    () async {
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        runProcess: (executable, arguments) async {
+          // Only the chmod of a new run fails; every other one succeeds.
+          final failed =
+              executable == 'chmod' && arguments.last.contains('run-');
+          return ProcessResult(
+            0,
+            failed ? 1 : 0,
+            '',
+            'chmod: Operation not permitted',
+          );
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final leftover = runRoot().existsSync()
+          ? runRoot().listSync().where(
+              (e) => p.basename(e.path).startsWith('run-'),
+            )
+          : const <FileSystemEntity>[];
+      expect(leftover, isEmpty);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a run another user owns is reported, not skipped',
+    () async {
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      final run = staleRun('foreign');
+      final runReal = run.resolveSymbolicLinksSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        ownerUid: (path) async => path == runReal ? me + 1 : me,
+      );
+
+      await expectLater(
+        copy.purgeStale(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('not owned by this user'),
+          ),
+        ),
+      );
+      expect(run.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a failure to close the purge lock does not hide the purge error',
+    () async {
+      staleRun('close');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          throw FileSystemException(
+            'delete denied',
+            entry.path,
+            const OSError('Permission denied', 13),
+          );
+        },
+        closeLock: (lock) async {
+          await lock.close();
+          throw FileSystemException('close failed', support.path);
+        },
+      );
+
+      await expectLater(
+        copy.purgeRuns(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            'delete denied',
+          ),
+        ),
+      );
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );

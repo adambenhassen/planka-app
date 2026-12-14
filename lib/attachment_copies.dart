@@ -42,8 +42,8 @@ class AttachmentCopies {
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
     Future<void> Function(Directory directory)? excludeFromBackup,
     Future<Directory> Function(Directory support)? fallbackSupportDirectory,
-    Future<int?> Function(String path)? ownerUid,
-    Future<int?> Function()? currentUid,
+    Future<int> Function(String path)? ownerUid,
+    Future<int> Function()? currentUid,
   }) : _supportDirectory = supportDirectory ?? _defaultBaseDirectory,
        _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
        _fallbackSupportDirectory =
@@ -119,14 +119,14 @@ class AttachmentCopies {
   final Future<Directory> Function() _temporaryDirectory;
   final Future<void> Function(FileSystemEntity entry) _deleteEntry;
   final Future<void> Function(Directory directory) _excludeFromBackup;
-  final Future<int?> Function(String path) _ownerUid;
-  final Future<int?> Function() _currentUid;
+  final Future<int> Function(String path) _ownerUid;
+  final Future<int> Function() _currentUid;
 
   Future<Directory>? _run;
   Future<void>? _legacyScan;
   Future<void>? _staleScan;
   int _opened = 0;
-  Future<int?>? _myUid;
+  Future<int>? _myUid;
 
   /// Every error that stopped a purge, in order. [prepare] reports all of them.
   final List<Object> _purgeErrors = [];
@@ -151,35 +151,42 @@ class AttachmentCopies {
   /// The canonical directories copies may have been written under, in the order
   /// they are tried: the support directory, then the fallback. Each is resolved,
   /// so later operations never go through a link in a shared parent.
-  Future<List<Directory>> _candidateBases() async {
+  ///
+  /// A fallback that cannot be computed (HOME is unset) is returned as
+  /// [fallbackError], not dropped. It may hide copies an earlier launch left
+  /// there, so a purge reports it, and copy creation names it when there is no
+  /// other private directory.
+  Future<({List<Directory> bases, Object? fallbackError})>
+  _candidateBases() async {
     final support = await _supportDirectory();
-    if (!_usesPosixModes()) return [support];
+    if (!_usesPosixModes()) return (bases: [support], fallbackError: null);
     final primary = Directory(await _resolvedPath(support.path));
     final bases = [primary];
-    Directory? fallback;
+    Object? fallbackError;
     try {
-      fallback = await _fallbackSupportDirectory(support);
-    } on FileSystemException {
-      // No fallback exists here (HOME is unset), so only the support directory
-      // can hold copies.
-    }
-    if (fallback != null) {
+      final fallback = await _fallbackSupportDirectory(support);
       final resolved = await _resolvedPath(fallback.path);
       if (resolved != primary.path) bases.add(Directory(resolved));
+    } on FileSystemException catch (e) {
+      fallbackError = e;
     }
-    return bases;
+    return (bases: bases, fallbackError: fallbackError);
   }
 
   /// The candidates that are private now. Copies are only created under these,
   /// the first one first.
   Future<List<Directory>> _requirePrivateBases() async {
+    final candidates = await _candidateBases();
     final bases = <Directory>[];
-    for (final base in await _candidateBases()) {
+    for (final base in candidates.bases) {
       if (!_usesPosixModes() || await _isPrivate(base.path)) bases.add(base);
     }
     if (bases.isEmpty) {
+      final cause = candidates.fallbackError;
       throw FileSystemException(
-        'no private directory outside shared directories',
+        cause == null
+            ? 'no private directory outside shared directories'
+            : 'no private directory outside shared directories: $cause',
         (await _supportDirectory()).path,
       );
     }
@@ -236,21 +243,19 @@ class AttachmentCopies {
     return _isOwnedByUser(path);
   }
 
-  /// Whether [path] is owned by this user.
-  Future<bool> _isOwnedByUser(String path) async {
-    final owner = await _ownerUid(path);
-    return owner != null && owner == await _uid();
-  }
+  /// Whether [path] is owned by this user. A failed lookup throws, so it is never
+  /// read as "not owned".
+  Future<bool> _isOwnedByUser(String path) async =>
+      await _ownerUid(path) == await _uid();
 
   /// Whether [path] is owned by this user or by root.
   Future<bool> _isTrustedOwner(String path) async {
     final owner = await _ownerUid(path);
-    if (owner == null) return false;
     return owner == 0 || owner == await _uid();
   }
 
   /// This process's user id, read once per instance.
-  Future<int?> _uid() => _myUid ??= _currentUid();
+  Future<int> _uid() => _myUid ??= _currentUid();
 
   /// Whether [path], with symbolic links resolved, is one of [dirs] or inside
   /// one of them.
@@ -313,8 +318,11 @@ class AttachmentCopies {
   Future<void> purgeRuns() => _queuePurge(() async {
     // Every candidate is tried, even after one fails. The first failure is
     // raised at the end, so no candidate is left out of this launch's cleanup.
-    Object? failure;
-    for (final base in await _candidateBases()) {
+    // A fallback that cannot be resolved is a failure too: copies it held from
+    // an earlier launch cannot be seen, so they are not reported as removed.
+    final candidates = await _candidateBases();
+    Object? failure = candidates.fallbackError;
+    for (final base in candidates.bases) {
       try {
         await _purgeRoot(base);
       } catch (e) {
@@ -415,13 +423,14 @@ class AttachmentCopies {
     }
   }
 
-  /// Whether everything under [dir] is a file or directory this user owns.
-  /// Links are listed, never followed, and one is a reason to leave the tree
-  /// alone, so a planted link can never point an operation somewhere else.
+  /// Whether everything under [dir] is a file or directory, with no link. Links
+  /// are listed, never followed, and one is a reason to leave the tree alone, so
+  /// a planted link can never point an operation somewhere else. The run itself
+  /// is checked for ownership once, by the caller. Checking every entry would
+  /// cost a process per copy, and [prepare] waits for the purge.
   Future<bool> _isOwnTree(Directory dir) async {
     await for (final entry in dir.list(recursive: true, followLinks: false)) {
       if (entry is Link) return false;
-      if (_usesPosixModes() && !await _isOwnedByUser(entry.path)) return false;
     }
     return true;
   }
@@ -503,39 +512,73 @@ class AttachmentCopies {
     try {
       await lock.lock(FileLock.blockingExclusive);
       await purge();
-    } finally {
-      await _closeLock(lock);
+    } catch (_) {
+      // The purge's own error is the one to report, so a failure to close the
+      // lock here must not replace it.
+      try {
+        await _closeLock(lock);
+      } catch (_) {}
+      rethrow;
     }
+    // Closed on success, so a failure to close is the purge's failure.
+    await _closeLock(lock);
   }
 
-  /// Removes the runs under [root], whose resolved path is [expected]. A run
-  /// that is not wholly this user's, or whose marker or lock is not a regular
-  /// file this user owns, is left alone.
+  /// Removes the runs under [root], whose resolved path is [expected]. A run that
+  /// another user made, or that holds a link, or whose marker or lock is not a
+  /// regular file this user owns, cannot be removed safely. Those are counted
+  /// and reported after the rest are purged, so they are never left without a
+  /// notice. A run still being created, or held by a live instance, is expected
+  /// and is left alone.
   Future<void> _purgeRunsIn(Directory root, String expected) async {
+    final unremovable = <String>[];
     // Listed without following links: a link is never taken for a run.
     final entries = await root.list(followLinks: false).toList();
     for (final entry in entries) {
       await _assertUnchanged(root, expected);
+      // A link in the root is never followed, and it is reported, not ignored.
+      if (entry is Link) {
+        unremovable.add(entry.path);
+        continue;
+      }
       if (entry is! Directory) continue;
       // A run another user created is not ours to remove.
       if (_usesPosixModes()) {
-        if (!await _isOwnedByUser(entry.path)) continue;
+        if (!await _isOwnedByUser(entry.path)) {
+          unremovable.add(entry.path);
+          continue;
+        }
         await _restrictOwnedDirectory(entry.path);
       }
       // A run renamed by an earlier purge, whose delete was cut short. It was
       // unlocked when it was renamed, and nothing else is created under this
       // name, so it is removed as it is.
       if (p.basename(entry.path).startsWith(_removingPrefix)) {
-        if (await _isOwnTree(entry)) await _deleteRun(entry);
+        if (await _isOwnTree(entry)) {
+          await _deleteRun(entry);
+        } else {
+          unremovable.add(entry.path);
+        }
         continue;
       }
       // Checked before the live set: a run registers itself in that set before
       // it is published, so a published run is always in one of them. No marker
       // means the run is still being created; leave it.
-      if (!await _isOwnRegularFile(p.join(entry.path, _readyName))) continue;
+      final readyPath = p.join(entry.path, _readyName);
+      if (await _typeOf(readyPath) == FileSystemEntityType.notFound) continue;
+      if (!await _isOwnRegularFile(readyPath)) {
+        unremovable.add(entry.path);
+        continue;
+      }
       if (_liveRuns.containsKey(entry.path)) continue;
-      if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) continue;
-      if (!await _isOwnTree(entry)) continue;
+      if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) {
+        unremovable.add(entry.path);
+        continue;
+      }
+      if (!await _isOwnTree(entry)) {
+        unremovable.add(entry.path);
+        continue;
+      }
       final lock = await File(
         p.join(entry.path, _lockName),
       ).open(mode: FileMode.append);
@@ -566,6 +609,13 @@ class AttachmentCopies {
         rethrow;
       }
       await _deleteRun(removing);
+    }
+    if (unremovable.isNotEmpty) {
+      throw FileSystemException(
+        'runs could not be removed: not owned by this user, or holding a link '
+        '(${unremovable.join(', ')})',
+        root.path,
+      );
     }
   }
 
@@ -671,12 +721,21 @@ class AttachmentCopies {
     final causes = _purgeErrors
         .map((e) => e is FileSystemException ? e.message : '$e')
         .join('; ');
-    final first = _purgeErrors.whereType<FileSystemException>().firstOrNull;
+    final failures = _purgeErrors.whereType<FileSystemException>();
+    final paths = {
+      for (final e in failures)
+        if (e.path != null) e.path!,
+    };
+    final where = paths.isEmpty
+        ? 'the attachment copies folder'
+        : paths.join(', ');
+    // A cause that is still there is found again on every launch, so the
+    // message names what to fix rather than promising a retry.
     throw FileSystemException(
-      'Earlier attachment copies could not be removed ($causes); '
-      'opening attachments is unavailable until the next launch',
-      first?.path,
-      first?.osError,
+      'Attachment copies could not be removed ($causes). Opening attachments '
+      'stays unavailable until $where is fixed and the app is restarted.',
+      failures.firstOrNull?.path,
+      failures.firstOrNull?.osError,
     );
   }
 
@@ -705,21 +764,30 @@ class AttachmentCopies {
     ).join();
     final run = Directory(p.join(root.path, 'run-$token'));
     await run.create();
-    await _chmod(run.path, '700');
-    final lockFile = File(p.join(run.path, _lockName));
-    await lockFile.create();
-    await _chmod(lockFile.path, '600');
-    final lock = await lockFile.open(mode: FileMode.append);
+    RandomAccessFile? lock;
     try {
+      await _chmod(run.path, '700');
+      final lockFile = File(p.join(run.path, _lockName));
+      await lockFile.create();
+      await _chmod(lockFile.path, '600');
+      lock = await lockFile.open(mode: FileMode.append);
       await _lockExclusive(lock);
+      _liveRuns[run.path] = lock;
+      // Published last, once the lock is held: purgeStale skips the run until
+      // this marker exists.
+      await File(p.join(run.path, _readyName)).create();
     } catch (_) {
-      await lock.close();
+      // A run without its marker is never purged, so a failed launch must not
+      // leave one behind. Removed here, before the error is raised.
+      _liveRuns.remove(run.path);
+      try {
+        await lock?.close();
+      } catch (_) {}
+      try {
+        await run.delete(recursive: true);
+      } catch (_) {}
       rethrow;
     }
-    _liveRuns[run.path] = lock;
-    // Published last, once the lock is held: purgeStale skips the run until
-    // this marker exists.
-    await File(p.join(run.path, _readyName)).create();
     return run;
   }
 
@@ -740,22 +808,40 @@ class AttachmentCopies {
     );
   }
 
-  /// The owner of [path] by its numeric user id, or null if it cannot be read.
-  /// Dart's FileStat has no owner, so `stat` reports it.
-  static Future<int?> _defaultOwnerUid(String path) async {
+  /// The owner of [path] by its numeric user id. Dart's FileStat has no owner, so
+  /// `stat` reports it. A failed lookup throws with its exit code and stderr.
+  static Future<int> _defaultOwnerUid(String path) async {
     final result = await Process.run(
       'stat',
       Platform.isMacOS ? ['-f', '%u', path] : ['-c', '%u', path],
     );
-    if (result.exitCode != 0) return null;
-    return int.tryParse(result.stdout.toString().trim());
+    final uid = result.exitCode == 0
+        ? int.tryParse(result.stdout.toString().trim())
+        : null;
+    if (uid == null) {
+      throw FileSystemException(
+        'could not read the owner (exit ${result.exitCode}): '
+        '${result.stderr.toString().trim()}',
+        path,
+      );
+    }
+    return uid;
   }
 
-  /// The numeric user id this process runs as, or null if it cannot be read.
-  static Future<int?> _defaultCurrentUid() async {
+  /// The numeric user id this process runs as. A failed lookup throws with its
+  /// exit code and stderr.
+  static Future<int> _defaultCurrentUid() async {
     final result = await Process.run('id', ['-u']);
-    if (result.exitCode != 0) return null;
-    return int.tryParse(result.stdout.toString().trim());
+    final uid = result.exitCode == 0
+        ? int.tryParse(result.stdout.toString().trim())
+        : null;
+    if (uid == null) {
+      throw FileSystemException(
+        'could not read this user id (exit ${result.exitCode}): '
+        '${result.stderr.toString().trim()}',
+      );
+    }
+    return uid;
   }
 
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in
@@ -767,7 +853,10 @@ class AttachmentCopies {
     if (!_usesPosixModes()) return;
     final result = await _runProcess('chmod', [mode, path]);
     if (result.exitCode != 0) {
-      throw FileSystemException('chmod $mode failed', path);
+      throw FileSystemException(
+        'chmod $mode failed: ${result.stderr.toString().trim()}',
+        path,
+      );
     }
   }
 }

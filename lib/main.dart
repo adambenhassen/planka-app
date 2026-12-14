@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:developer' as developer;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +7,7 @@ import 'attachment_copies.dart';
 import 'auth/auth_providers.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
+import 'security_redaction.dart';
 import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
@@ -19,11 +19,7 @@ Future<void> main() async {
   // is downloaded before it finishes.
   unawaited(
     copies.purgeStale().catchError((Object e) {
-      developer.log(
-        'purging attachment copies failed',
-        name: 'attachments',
-        error: e,
-      );
+      debugPrint('attachment copies purge failed: ${redactDiagnostic(e)}');
     }),
   );
   // Rehydrate the persisted session before the first frame so a returning user
