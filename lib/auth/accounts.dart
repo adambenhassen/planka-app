@@ -187,6 +187,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// The file-store record that a key's merge is staged. It holds the key name.
   static String _stagedKey(String key) => 'staged.$key';
 
+  /// Logs that a step did not verify, naming the step and the key only, and
+  /// reports the failure.
+  static bool _unverified(String step, String key) {
+    debugPrint('LinuxKeyringStore $step did not verify for $key');
+    return false;
+  }
+
   /// Logs the operation, the key and the error type only. An error's text can
   /// quote a value, such as a FormatException's source, so it is never logged.
   static void _logFailure(String operation, String key, Object error) {
@@ -312,11 +319,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<bool> _restoreReplaced(String key, String? fileValue) async {
     if (fileValue == null) {
       await _keyring.delete(key);
-      if (await _keyring.read(key) != null) return false;
+      if (await _keyring.read(key) != null) return _unverified('restore', key);
     } else {
       await _ensureFlag();
       await _keyring.write(key, fileValue);
-      if (await _keyring.read(key) != fileValue) return false;
+      if (await _keyring.read(key) != fileValue)
+        return _unverified('restore', key);
     }
     _keyringRead[key] = fileValue;
     await _files.delete(_markerKey(key));
@@ -351,11 +359,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final preMerge = _preMergeKey(key);
     if (main == null) {
       await _keyring.delete(preMerge);
-      if (await _keyring.read(preMerge) != null) return false;
+      if (await _keyring.read(preMerge) != null)
+        return _unverified('stage merge', key);
     } else {
       await _ensureFlag();
       await _keyring.write(preMerge, main);
-      if (await _keyring.read(preMerge) != main) return false;
+      if (await _keyring.read(preMerge) != main)
+        return _unverified('stage merge', key);
     }
     await _files.write(_stagedKey(key), key);
     return true;
@@ -373,7 +383,15 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (combined != null) {
       await _ensureFlag();
       await _keyring.write(key, combined);
-      if (await _keyring.read(key) != combined) return false;
+      if (await _keyring.read(key) != combined) {
+        return _unverified('merge', key);
+      }
+    } else {
+      // An earlier attempt may have left its value in the keyring, so it is
+      // removed before the marker clears.
+      await _keyring.delete(key);
+      if (await _keyring.read(key) != null)
+        return _unverified('merge clear', key);
     }
     _keyringRead[key] = combined;
     await _files.delete(_markerKey(key));
@@ -558,6 +576,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// reads in this launch still see the old value.
   Future<void> _writeToFiles(String key, String value) async {
     final kind = await _fallbackKind(key);
+    await _forgetStaleStage(key);
     final previous = await _files.read(key);
     await _files.write(key, value);
     try {
@@ -575,22 +594,25 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// cannot be written, the previous file value is restored and the call fails.
   Future<void> _removeFromFiles(String key, String? previous) async {
     final kind = await _fallbackKind(key);
+    await _forgetStaleStage(key);
     await _files.delete(key);
     try {
       await _files.write(_markerKey(key), kind);
-    } on AccountStorageUnavailableException {
-      // A no-home store refuses every write. With no file value to remove, the
-      // delete completes without a marker, as it did before markers existed.
-      if (previous != null) {
-        await _restoreFile(key, previous);
-        rethrow;
-      }
     } on Object catch (e) {
       _logFailure('marker write', key, e);
       await _restoreFile(key, previous);
       rethrow;
     }
     _launchValues[key] = null;
+  }
+
+  /// A marker created where none existed means no merge is in progress. A
+  /// staged record left by a finished merge is then stale, so it is removed
+  /// before the marker, and a later launch does not reuse its pre-merge copy.
+  Future<void> _forgetStaleStage(String key) async {
+    if (await _files.read(_markerKey(key)) == null) {
+      await _files.delete(_stagedKey(key));
+    }
   }
 
   Future<void> _restoreFile(String key, String? previous) async {

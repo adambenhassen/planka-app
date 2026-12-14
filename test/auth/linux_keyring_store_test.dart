@@ -21,6 +21,9 @@ class _FakeKeyring implements SecureKeyValueStore {
   bool corruptWrites;
   final Set<String> corruptKeys;
   bool deletesFail;
+
+  /// Keys whose deletes always fail, while their writes still work.
+  final Set<String> undeletableKeys = {};
   int writesToFail = 0;
 
   /// Reads that succeed before every later read fails. Negative means no limit.
@@ -54,7 +57,9 @@ class _FakeKeyring implements SecureKeyValueStore {
   @override
   Future<void> delete(String key) async {
     _check();
-    if (deletesFail) throw Exception('keyring delete failed');
+    if (deletesFail || undeletableKeys.contains(key)) {
+      throw Exception('keyring delete failed');
+    }
     data.remove(key);
   }
 }
@@ -1091,9 +1096,9 @@ void main() {
       'with no home directory and no keyring, removing the current account completes',
       () async {
         final store = AccountStore(
-          LinuxKeyringStore(
+          linuxKeyValueStore(
+            home: null,
             keyring: _FakeKeyring(reachable: false),
-            files: const NoHomeKeyValueStore(),
           ),
         );
 
@@ -1218,6 +1223,69 @@ void main() {
 
         expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
         expect(keyring.data.containsKey('accounts.premerge'), isFalse);
+      },
+    );
+
+    test(
+      'a merge that clears the marker after an empty keyring is undone by a removal does not bring the earlier value back',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).writeCurrentId('https://keyring.example#c');
+
+        keyring.reachable = true;
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {_markerKey('currentAccountId')},
+            ),
+          ),
+        );
+        await failing.writeCurrentId(null);
+
+        expect(await _launch(keyring, dir).readCurrentId(), isNull);
+        expect(keyring.data.containsKey('currentAccountId'), isFalse);
+      },
+    );
+
+    test(
+      'a merge that finished with its staged record left behind does not reuse the old pre-merge copy after a later sign-in',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+
+        keyring.reachable = true;
+        keyring.undeletableKeys.add('accounts.premerge');
+        final finished = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {'staged.accounts'},
+            ),
+          ),
+        );
+        expect(_tokens(await finished.load()), ['a-token', 'c-token']);
+        expect(_fileExists(dir, 'staged.accounts'), isTrue);
+
+        keyring.reachable = false;
+        final cold = _launch(keyring, dir);
+        expect(await cold.load(), isEmpty);
+        await cold.save([_userAccount('d', 'd-token')]);
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'c-token',
+          'd-token',
+        ]);
       },
     );
   });
