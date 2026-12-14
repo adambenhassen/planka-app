@@ -46,26 +46,37 @@ class FileKeyValueStore implements SecureKeyValueStore {
   File _fileFor(String key) => File('${_dir.path}/$key');
 
   /// Removes the temporary files that an interrupted write left, once per
-  /// store, before its first operation. Such a file can hold a token, so it must
-  /// not outlive the write that created it. A failed attempt is not cached, so
-  /// the next operation tries again.
-  Future<void> _tidy() {
-    return _tidied ??= _removeTemporaryFiles().catchError((Object _) {
+  /// store. Such a file can hold a token, so it must not outlive the write that
+  /// created it. Fails while one cannot be removed. A failed attempt is not
+  /// cached, so the next call tries again.
+  Future<void> removeTemporaryFiles() {
+    final pending = _tidied ??= _removeTemporaryFiles();
+    return pending.catchError((Object error) {
       _tidied = null;
+      throw error;
     });
   }
 
-  /// One file that cannot be removed, or that another instance removed first,
-  /// does not stop the others from being removed.
+  /// Reads, writes and deletes clear the temporary files first, best effort: a
+  /// file that cannot be removed does not stop the operation.
+  Future<void> _tidy() => removeTemporaryFiles().catchError((Object _) {});
+
+  /// Every temporary file is tried, so one that cannot be removed does not stop
+  /// the others from being removed. A file that another instance removed first
+  /// is not a failure.
   Future<void> _removeTemporaryFiles() async {
     if (!await _dir.exists()) return;
+    var remaining = false;
     await for (final entry in _dir.list()) {
       if (entry is! File || !entry.path.endsWith('.tmp')) continue;
       try {
         await entry.delete();
       } on FileSystemException {
-        // Already gone, or not removable; the remaining entries are still tidied.
+        if (await entry.exists()) remaining = true;
       }
+    }
+    if (remaining) {
+      throw const FileSystemException('temporary file cannot be removed');
     }
   }
 
@@ -341,6 +352,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// reconcile. Returns false if any key failed, and the launch then uses the
   /// file store.
   Future<bool> _reconcile() async {
+    if (!await _removeStaleTemporaryFiles()) return false;
     if (!await _clearLeftovers()) return false;
     if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
@@ -350,6 +362,23 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       allReconciled = false;
     }
     return allReconciled;
+  }
+
+  /// A temporary file that a crash left can hold a token, so the keyring is not
+  /// activated over it. The keyring reads this launch has made stay usable, as
+  /// they do after a failed leftover clear.
+  Future<bool> _removeStaleTemporaryFiles() async {
+    final files = _files;
+    if (files is! FileKeyValueStore) return true;
+    try {
+      await files.removeTemporaryFiles();
+      return true;
+    } on Object catch (e) {
+      debugPrint(
+        'LinuxKeyringStore temporary cleanup failed: ${e.runtimeType}',
+      );
+      return false;
+    }
   }
 
   /// Marks every unmarked file value that has no keyring copy as a replace

@@ -221,6 +221,16 @@ class _FaultyFiles implements SecureKeyValueStore {
   }
 }
 
+/// File store whose stale temporary file cannot be removed. Reads, writes and
+/// deletes work as they do on [FileKeyValueStore].
+class _UncleanableTemporaryFiles extends FileKeyValueStore {
+  _UncleanableTemporaryFiles(Directory dir) : super(dir);
+
+  @override
+  Future<void> removeTemporaryFiles() async =>
+      throw const FileSystemException('temporary file cannot be removed');
+}
+
 void main() {
   late Directory dir;
 
@@ -1639,6 +1649,58 @@ void main() {
         addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
 
         expect(await FileKeyValueStore(dir).read('fallback.accounts'), 'merge');
+      },
+    );
+
+    test(
+      'removing temporary files fails while one cannot be removed, and succeeds once it can',
+      () async {
+        dir.createSync(recursive: true);
+        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
+        Process.runSync('chmod', ['500', dir.path]);
+        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+
+        final files = FileKeyValueStore(dir);
+        await expectLater(
+          files.removeTemporaryFiles(),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(_fileExists(dir, 'fallback.accounts.tmp'), isTrue);
+
+        Process.runSync('chmod', ['700', dir.path]);
+        await files.removeTemporaryFiles();
+        expect(_fileExists(dir, 'fallback.accounts.tmp'), isFalse);
+      },
+    );
+
+    test(
+      'a stale temporary file that cannot be removed keeps the keyring out of that launch',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.touched.clear();
+        final stuck = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _UncleanableTemporaryFiles(dir),
+          ),
+        );
+        await stuck.save([
+          _userAccount('a', 'a-token'),
+          _userAccount('b', 'b-token'),
+        ]);
+
+        expect(
+          keyring.touched.where((call) => call.startsWith('write')),
+          isEmpty,
+        );
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'b-token',
+        ]);
       },
     );
 
