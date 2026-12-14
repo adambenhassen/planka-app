@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
@@ -60,7 +61,7 @@ void main() {
     if (temp.existsSync()) temp.deleteSync(recursive: true);
   });
 
-  AttachmentCopies copies() => AttachmentCopies(
+  AttachmentCopies copies() => AttachmentCopies.forTesting(
     supportDirectory: () async => support,
     temporaryDirectory: () async => temp,
   );
@@ -230,7 +231,7 @@ void main() {
     // The scan itself blocks here, before it removes the legacy copy. Nothing
     // else is gated, so a prepare that skipped the scan would return at once.
     final gate = Completer<void>();
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       deleteEntry: (entry) async {
@@ -267,7 +268,7 @@ void main() {
       final foreign = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
       final deleted = <String>[];
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         // A shared temp dir without the sticky bit lets this user unlink a file
@@ -296,7 +297,7 @@ void main() {
     () async {
       final held = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
-      final first = AttachmentCopies(
+      final first = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) => throw sharingViolation(entry.path),
@@ -338,7 +339,7 @@ void main() {
     () async {
       final held = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) => throw sharingViolation(entry.path),
@@ -355,7 +356,7 @@ void main() {
 
   test('a stale run still open in another app is skipped, not fatal', () async {
     staleRun('held');
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       deleteEntry: (entry) => throw sharingViolation(entry.path),
@@ -378,7 +379,7 @@ void main() {
     'a run whose delete fails part way is removed at the next launch',
     () async {
       final stale = staleRun('partial');
-      final failing = AttachmentCopies(
+      final failing = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
@@ -425,7 +426,7 @@ void main() {
       final redirected = Directory(p.join(shared.path, 'planka_app'))
         ..createSync();
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => redirected,
         temporaryDirectory: () async => shared,
         fallbackSupportDirectory: (support) async => Directory(
@@ -451,7 +452,7 @@ void main() {
       final link = Link(p.join(support.path, 'linked'))
         ..createSync(shared.path);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(link.path),
         temporaryDirectory: () async => shared,
         fallbackSupportDirectory: (support) async => Directory(
@@ -480,7 +481,7 @@ void main() {
     () async {
       final shared = otherWritable('world-writable');
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -502,7 +503,7 @@ void main() {
       () async {
         final shared = otherWritable('group-writable-$mode', mode: mode);
         final home = Directory(p.join(support.path, 'home'))..createSync();
-        final copy = AttachmentCopies(
+        final copy = AttachmentCopies.forTesting(
           supportDirectory: () async => Directory(p.join(shared.path, 'data')),
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => home,
@@ -531,7 +532,7 @@ void main() {
         final foreign = otherWritable('foreign-owned-$mode', mode: mode);
         final foreignReal = foreign.resolveSymbolicLinksSync();
         final home = Directory(p.join(support.path, 'home'))..createSync();
-        final copy = AttachmentCopies(
+        final copy = AttachmentCopies.forTesting(
           supportDirectory: () async => Directory(p.join(foreign.path, 'data')),
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => home,
@@ -555,7 +556,7 @@ void main() {
       final dir = Directory(p.join(support.path, 'cache-and-temp'))
         ..createSync();
       Process.runSync('chmod', ['700', dir.path]);
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => dir,
         temporaryDirectory: () async => dir,
       );
@@ -577,7 +578,7 @@ void main() {
         ..createSync();
       Process.runSync('chmod', ['755', shared.path]);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => shared,
         temporaryDirectory: () async => shared,
         fallbackSupportDirectory: (_) async => home,
@@ -601,7 +602,7 @@ void main() {
       final shared = otherWritable('linked-parent');
       final link = Link(p.join(shared.path, 'link'))..createSync(private.path);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(link.path),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -627,7 +628,7 @@ void main() {
       final xdg = Directory(p.join(parent.path, 'xdg'))..createSync();
       final home = Directory(p.join(support.path, 'home'))..createSync();
       Process.runSync('chmod', ['700', xdg.path]);
-      AttachmentCopies launch() => AttachmentCopies(
+      AttachmentCopies launch() => AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -657,7 +658,7 @@ void main() {
       final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
       Process.runSync('chmod', ['700', xdg.path]);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      AttachmentCopies launch() => AttachmentCopies(
+      AttachmentCopies launch() => AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -686,7 +687,7 @@ void main() {
       final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
       Process.runSync('chmod', ['700', xdg.path]);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final first = AttachmentCopies(
+      final first = AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -699,7 +700,7 @@ void main() {
       );
       Process.runSync('chmod', ['777', root.path]);
 
-      await AttachmentCopies(
+      await AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -717,7 +718,7 @@ void main() {
       final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
       Process.runSync('chmod', ['700', xdg.path]);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final first = AttachmentCopies(
+      final first = AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -730,7 +731,7 @@ void main() {
         Process.runSync('id', ['-u']).stdout.toString().trim(),
       );
 
-      final later = AttachmentCopies(
+      final later = AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -856,7 +857,7 @@ void main() {
       staleRun('two');
       final victim = victimDirectory();
       var swapped = false;
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
@@ -885,7 +886,7 @@ void main() {
     final data = Directory(p.join(parent.path, 'data'))..createSync();
     Process.runSync('chmod', ['700', data.path]);
     final home = Directory(p.join(support.path, 'home'))..createSync();
-    final first = AttachmentCopies(
+    final first = AttachmentCopies.forTesting(
       supportDirectory: () async => data,
       temporaryDirectory: () async => temp,
       fallbackSupportDirectory: (_) async => home,
@@ -904,7 +905,7 @@ void main() {
       final s = await sharedParentWithCopy();
 
       await expectLater(
-        AttachmentCopies(
+        AttachmentCopies.forTesting(
           supportDirectory: () async => s.data,
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => s.home,
@@ -923,7 +924,7 @@ void main() {
     'a copies directory under a shared parent with copies stops new copies',
     () async {
       final s = await sharedParentWithCopy();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => s.data,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => s.home,
@@ -948,7 +949,7 @@ void main() {
       Process.runSync('chmod', ['700', data.path]);
       Process.runSync('chmod', ['777', parent.path]);
 
-      await AttachmentCopies(
+      await AttachmentCopies.forTesting(
         supportDirectory: () async => data,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async =>
@@ -972,7 +973,7 @@ void main() {
       final dataReal = s.data.resolveSymbolicLinksSync();
 
       await expectLater(
-        AttachmentCopies(
+        AttachmentCopies.forTesting(
           supportDirectory: () async => s.data,
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => s.home,
@@ -1006,7 +1007,7 @@ void main() {
       final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
       Process.runSync('chmod', ['700', xdg.path]);
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      final first = AttachmentCopies(
+      final first = AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
@@ -1017,7 +1018,7 @@ void main() {
 
       final victim = victimDirectory();
       var swapped = false;
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         // Called after the candidates are resolved and before any is purged.
@@ -1046,7 +1047,7 @@ void main() {
         ..writeAsStringSync('pdf');
 
       await expectLater(
-        AttachmentCopies(
+        AttachmentCopies.forTesting(
           supportDirectory: () async => s.data,
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => s.home,
@@ -1063,7 +1064,7 @@ void main() {
   test(
     'a fallback that cannot be resolved fails the purge',
     () async {
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         homeDirectory: () => null,
@@ -1088,7 +1089,7 @@ void main() {
     () async {
       final shared = otherWritable('no-home');
       final supportPath = p.join(shared.path, 'data');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(supportPath),
         temporaryDirectory: () async => temp,
         homeDirectory: () => null,
@@ -1114,7 +1115,7 @@ void main() {
   test(
     'a run whose chmod fails at creation leaves no partial run behind',
     () async {
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         runProcess: (executable, arguments) async {
@@ -1163,7 +1164,7 @@ void main() {
   test(
     'a partial run whose removal also fails still raises the creation error',
     () async {
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         runProcess: (executable, arguments) async {
@@ -1216,7 +1217,7 @@ void main() {
     'a partial run whose lock fails to close logs the close, and raises the creation error',
     () async {
       var lockDenied = false;
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         lockExclusive: (_) async {
@@ -1264,7 +1265,7 @@ void main() {
       );
       final run = staleRun('foreign');
       final runReal = run.resolveSymbolicLinksSync();
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         ownerUid: (path) async => path == runReal ? me + 1 : me,
@@ -1289,7 +1290,7 @@ void main() {
     'a failure to close the purge lock does not hide the purge error',
     () async {
       staleRun('close');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
@@ -1333,7 +1334,7 @@ void main() {
   test(
     'a purge whose lock fails to close does not stop later purges',
     () async {
-      final failing = AttachmentCopies(
+      final failing = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         closeLock: (lock) async {
@@ -1359,7 +1360,7 @@ void main() {
     'copies are refused when neither support nor fallback directory is private',
     () async {
       final shared = otherWritable('world-writable');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async =>
@@ -1393,7 +1394,7 @@ void main() {
     test(
       'a failed chmod $mode refuses to return a copy path',
       () async {
-        final copy = AttachmentCopies(
+        final copy = AttachmentCopies.forTesting(
           supportDirectory: () async => support,
           temporaryDirectory: () async => temp,
           runProcess: (executable, arguments) async {
@@ -1429,6 +1430,22 @@ void main() {
       expect(update.existsSync(), isTrue);
     },
   );
+
+  test('launch removes an earlier run before any copy is opened', () async {
+    final earlier = copies();
+    await earlier.prepare('a1', 'report.pdf');
+    await earlier.close();
+    final stale = runRoot().listSync().single;
+
+    final container = ProviderContainer(
+      overrides: [attachmentCopiesProvider.overrideWithValue(copies())],
+    );
+    addTearDown(container.dispose);
+
+    await purgeStaleCopiesAtLaunch(container);
+
+    expect(stale.existsSync(), isFalse);
+  });
 
   test('purge still removes a legacy copy whose name ends in .apk', () async {
     final legacy = File(p.join(temp.path, 'planka-42-1.0.apk'))
@@ -1494,7 +1511,7 @@ void main() {
 
   test('purge skips a run whose lock another process holds', () async {
     final stale = staleRun('held');
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       lockExclusive: (_) async => throw FileSystemException(
@@ -1603,7 +1620,7 @@ void main() {
           Process.runSync('id', ['-u']).stdout.toString().trim(),
         );
         var lookups = 0;
-        final copy = AttachmentCopies(
+        final copy = AttachmentCopies.forTesting(
           supportDirectory: () async => support,
           temporaryDirectory: () async => temp,
           // Another process removes the run after the listing. The lookup then
@@ -1636,7 +1653,7 @@ void main() {
       final me = int.parse(
         Process.runSync('id', ['-u']).stdout.toString().trim(),
       );
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         ownerUid: (path) async {
@@ -1666,7 +1683,7 @@ void main() {
     'a support directory another launch creates first is accepted',
     () async {
       final raced = p.join(support.path, 'race');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(raced, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async =>
@@ -1689,7 +1706,7 @@ void main() {
       final home = Directory(p.join(support.path, 'home'))..createSync();
       final raced = p.join(home.path, 'race');
       final shared = otherWritable('shared-for-race', mode: '777');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => Directory(p.join(raced, 'data')),
@@ -1709,7 +1726,7 @@ void main() {
     'a directory another launch creates readable by others is refused',
     () async {
       final raced = p.join(support.path, 'race');
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(raced, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async =>
@@ -1758,7 +1775,7 @@ void main() {
       final fallback = Directory(p.join(home.path, '.cache', 'fresh'));
       final shared = Directory(p.join(support.path, 'shared'))..createSync();
       Process.runSync('chmod', ['775', shared.path]);
-      final copy = AttachmentCopies(
+      final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => fallback,
@@ -1859,7 +1876,7 @@ void main() {
       final stale = staleRun('raced');
       late AttachmentCopies second;
       late Future<void> secondPurge;
-      final first = AttachmentCopies(
+      final first = AttachmentCopies.forTesting(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
@@ -1885,7 +1902,7 @@ void main() {
 
   test('purge stops on a lock error that is not contention', () async {
     final stale = staleRun('broken');
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       lockExclusive: (_) async => throw FileSystemException(
@@ -1922,7 +1939,7 @@ void main() {
   test('an identical cause from two cleanups is named once', () async {
     staleRun('broken-twice');
     File(p.join(temp.path, 'planka-1-report.pdf')).writeAsStringSync('pdf');
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       // The run purge fails on its lock, and the legacy scan fails on a
@@ -1986,16 +2003,46 @@ void main() {
 
     await expectLater(
       copies().prepare('a1', 'report.pdf'),
-      throwsA(isA<PlatformException>()),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => e.message,
+          'message',
+          contains('backup'),
+        ),
+      ),
     );
 
     final root = Directory(p.join(support.path, 'opened_attachments'));
     expect(root.existsSync() ? root.listSync() : <FileSystemEntity>[], isEmpty);
   });
 
+  test(
+    'a chmod that cannot run refuses the copy as a file error',
+    () async {
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        runProcess: (executable, arguments) async {
+          if (executable == 'chmod') {
+            throw ProcessException(executable, arguments, 'no such program');
+          }
+          return Process.run(executable, arguments);
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+    },
+    skip: Platform.isLinux || Platform.isMacOS
+        ? false
+        : 'POSIX modes apply only on Linux and macOS',
+  );
+
   test('copies on iOS and Android never launch chmod', () async {
     final launched = <String>[];
-    final copy = AttachmentCopies(
+    final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       usesPosixModes: () => false,

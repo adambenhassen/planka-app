@@ -14,6 +14,18 @@ final attachmentCopiesProvider = Provider<AttachmentCopies>(
   (ref) => AttachmentCopies(),
 );
 
+/// Removes the copies of earlier runs; call once at launch. The returned future
+/// completes when the purge has finished. A failure is logged, and
+/// [AttachmentCopies.prepare] refuses new copies until it is fixed, so the owner
+/// sees it when they open an attachment.
+Future<void> purgeStaleCopiesAtLaunch(ProviderContainer container) {
+  return container.read(attachmentCopiesProvider).purgeStale().catchError((
+    Object e,
+  ) {
+    debugPrint('attachment copies purge failed: ${redactDiagnostic(e)}');
+  });
+}
+
 /// Owner-only copies of card attachments, handed to the platform's default app.
 ///
 /// Each app run gets its own `700` directory under the application support
@@ -34,7 +46,12 @@ final attachmentCopiesProvider = Provider<AttachmentCopies>(
 /// deletes copies a running instance may still be reading. Copies are not
 /// deleted after opening, because the default app may still be reading them.
 class AttachmentCopies {
-  AttachmentCopies({
+  AttachmentCopies() : this.forTesting();
+
+  /// Takes every seam the tests replace. The public constructor takes none, so
+  /// a check turned off in a test is always visible at the call site.
+  @visibleForTesting
+  AttachmentCopies.forTesting({
     Future<Directory> Function()? supportDirectory,
     bool Function()? usesPosixModes,
     Future<ProcessResult> Function(String, List<String>)? runProcess,
@@ -109,11 +126,6 @@ class AttachmentCopies {
   /// `planka-<id>-<name>`. Planka ids are numeric, so other `planka-` files,
   /// such as a log, do not match.
   static final _legacyCopy = RegExp(r'^planka-\d+-');
-
-  /// Update APKs that downloadUpdate writes to the temp directory as
-  /// `planka-<version>.apk`. They are not copies, and a pending install needs
-  /// them, so the legacy purge leaves them alone.
-  static final _updateApk = RegExp(r'^planka-\d+(\.\d+)*\.apk$');
 
   /// Locks of runs alive in this process. Advisory file locks belong to the
   /// process, so a purge in the same process must check this set itself.
@@ -773,7 +785,6 @@ class AttachmentCopies {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
       if (!_legacyCopy.hasMatch(name)) continue;
-      if (_updateApk.hasMatch(name)) continue;
       // Unlinking needs write access to the directory, not ownership of the file.
       // A shared temp dir without the sticky bit lets this user delete another
       // user's copy, so ownership is checked before anything is removed.
@@ -945,10 +956,22 @@ class AttachmentCopies {
   /// excluded. Other platforms have no such attribute here.
   static Future<void> _excludeIosFromBackup(Directory directory) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return;
-    await _backupChannel.invokeMethod<void>(
-      'excludeFromBackup',
-      directory.path,
-    );
+    try {
+      await _backupChannel.invokeMethod<void>(
+        'excludeFromBackup',
+        directory.path,
+      );
+    } on PlatformException catch (e) {
+      // The owner sees this message, so it names the step, not the raw error.
+      debugPrint(
+        'attachment copies backup exclusion failed: ${redactDiagnostic(e)}',
+      );
+      throw FileSystemException(
+        'Attachment copies could not be excluded from backup, so the attachment '
+        'was not opened',
+        directory.path,
+      );
+    }
   }
 
   /// The owner of [path] by its numeric user id. Dart's FileStat has no owner, so
@@ -1003,7 +1026,12 @@ class AttachmentCopies {
   // allowed.
   Future<void> _chmod(String path, String mode) async {
     if (!_usesPosixModes()) return;
-    final result = await _runProcess('chmod', [mode, path]);
+    final ProcessResult result;
+    try {
+      result = await _runProcess('chmod', [mode, path]);
+    } on ProcessException catch (e) {
+      throw FileSystemException('chmod $mode failed: ${e.message}', path);
+    }
     if (result.exitCode != 0) {
       throw FileSystemException(
         'chmod $mode failed: ${result.stderr.toString().trim()}',
