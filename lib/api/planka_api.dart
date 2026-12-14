@@ -2420,8 +2420,10 @@ class _AccountDirectoryFileSystem implements FileSystem {
     }
     // Permission setup happens in [prepare], which requests await before the
     // cache library runs. Nothing here may throw a permission error: the
-    // library does not catch failures from this call.
-    var directory = await prepare();
+    // library does not catch failures from this call. A closed generation
+    // only resolves the path. Preparing it would recreate a namespace that
+    // removal has purged, with the owner-only marker and chmod in it.
+    var directory = canCreateDirectory ? await prepare() : await this.directory;
     if (canCreateDirectory) {
       if (!await directory.exists()) {
         // The namespace was removed after it was prepared, for example by the

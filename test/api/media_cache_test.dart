@@ -2213,6 +2213,51 @@ void main() {
   });
 
   test(
+    'a download that finishes after its account was removed creates nothing',
+    () async {
+      if (!Platform.isLinux) return;
+      final root = await createCacheTestRoot('media_closed_create');
+      addTearDown(() => root.delete(recursive: true));
+      const account = 'https://planka.example#closed-create';
+      const imageUrl = 'https://planka.example/attachments/80/cover.png';
+      final service = _DelayedFileService();
+      final cache = AccountImageCacheManager(
+        directory: root,
+        fileService: service,
+        lifecycle: AccountCacheLifecycle(
+          removalTimeout: const Duration(milliseconds: 20),
+        ),
+      );
+      addTearDown(cache.dispose);
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      final download = cache
+          .forAccount(account)
+          .getSingleFile(
+            imageUrl,
+            key: plankaImageCacheKey(account, imageUrl),
+          )
+          .then<Object?>((_) => null, onError: (Object error) => error);
+      await service.started.future;
+      await cache.purgeAccount(account).then((_) {}, onError: (_) {});
+
+      // A failing chmod must not matter either: nothing should be restricted.
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async =>
+          ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      service.release.complete();
+
+      expect(await download, isA<AccountCacheClosedException>());
+      expect(namespace.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'a download after its namespace was removed owns a new owner-only namespace',
     () async {
       if (!Platform.isLinux) return;
