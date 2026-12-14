@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math';
 
@@ -313,37 +314,100 @@ class AttachmentCopies {
   /// when the holder exits.
   Future<void> purgeRuns() => _queuePurge(() async {
     for (final base in await _candidateBases()) {
-      final root = Directory(p.join(base.path, _rootName));
-      if (await FileSystemEntity.type(root.path, followLinks: false) ==
-          FileSystemEntityType.notFound) {
-        continue;
-      }
-      await _purgeRoot(root);
+      if (await _typeOf(base.path) == FileSystemEntityType.notFound) continue;
+      await _purgeRoot(base);
     }
   });
 
-  /// Purges the runs under [root], a copies root some launch created. The root
-  /// must be a real directory this user owns. If its group or others can write
-  /// to it, this user restores 700 first, so no one else can change its entries
-  /// while they are removed. Anything else refuses the purge, which blocks new
-  /// copies and is reported when an attachment is opened.
-  Future<void> _purgeRoot(Directory root) async {
+  /// Purges the runs under the copies root in [base]. Each directory on the way
+  /// is checked from the top down. [base] is made owner-only before anything
+  /// under it is inspected, so once it is private no other user can replace the
+  /// root between a check and its use.
+  ///
+  /// A candidate that cannot be checked this way is skipped and logged, not
+  /// purged: a directory this user does not own, a shared directory above
+  /// [base], or a root that is a link or not owned by this user. Skipping keeps
+  /// the candidate out of reach of the purge, and it does not block new copies
+  /// elsewhere. A root swapped for a link during the purge still throws.
+  Future<void> _purgeRoot(Directory base) async {
+    if (await _typeOf(base.path) != FileSystemEntityType.directory) return;
+    final root = Directory(p.join(base.path, _rootName));
     if (_usesPosixModes()) {
-      if (await FileSystemEntity.isLink(root.path)) {
-        throw FileSystemException('copies root is a symbolic link', root.path);
+      if (!await _isOwnedByUser(base.path)) {
+        return _skipPurge(base.path, 'not owned by this user');
       }
-      if (!await _isOwnedByUser(root.path)) {
-        throw FileSystemException(
-          'copies root is not owned by this user',
-          root.path,
-        );
-      }
-      final mode = (await FileStat.stat(root.path)).mode;
-      if ((mode & (_groupWrite | _otherWrite)) != 0) {
-        await _chmod(root.path, '700');
+      await _restrictOwnedDirectory(base.path);
+      if (!await _isPrivate(base.path)) {
+        return _skipPurge(base.path, 'shared and cannot be made private');
       }
     }
-    await _underLock(root, () => _purgeRunsIn(root));
+    final type = await _typeOf(root.path);
+    if (type == FileSystemEntityType.notFound) return;
+    if (type != FileSystemEntityType.directory) {
+      return _skipPurge(root.path, 'copies root is a link or a file');
+    }
+    if (_usesPosixModes()) {
+      if (!await _isOwnedByUser(root.path)) {
+        return _skipPurge(root.path, 'copies root not owned by this user');
+      }
+      await _restrictOwnedDirectory(root.path);
+    }
+    final expected = await Directory(root.path).resolveSymbolicLinks();
+    await _underLock(root, () => _purgeRunsIn(root, expected));
+  }
+
+  /// Records that [path] was not purged and why. Copies there, if any, stay.
+  void _skipPurge(String path, String reason) {
+    developer.log(
+      'not purging attachment copies: $reason',
+      name: 'attachments',
+      error: path,
+    );
+  }
+
+  /// The type of [path], without following a link.
+  static Future<FileSystemEntityType> _typeOf(String path) =>
+      FileSystemEntity.type(path, followLinks: false);
+
+  /// Whether [path] is a regular file this user owns. A link is never one.
+  Future<bool> _isOwnRegularFile(String path) async {
+    if (await _typeOf(path) != FileSystemEntityType.file) return false;
+    return !_usesPosixModes() || await _isOwnedByUser(path);
+  }
+
+  /// Makes [path], a directory this user owns, owner-only again when its group
+  /// or others can write to it. A directory another user owns is refused.
+  Future<void> _restrictOwnedDirectory(String path) async {
+    if (!await _isOwnedByUser(path)) {
+      throw FileSystemException('directory is not owned by this user', path);
+    }
+    final mode = (await FileStat.stat(path)).mode;
+    if ((mode & (_groupWrite | _otherWrite)) != 0) {
+      await _chmod(path, '700');
+    }
+  }
+
+  /// Whether everything under [dir] is a file or directory this user owns.
+  /// Links are listed, never followed, and one is a reason to leave the tree
+  /// alone, so a planted link can never point an operation somewhere else.
+  Future<bool> _isOwnTree(Directory dir) async {
+    await for (final entry in dir.list(recursive: true, followLinks: false)) {
+      if (entry is Link) return false;
+      if (_usesPosixModes() && !await _isOwnedByUser(entry.path)) return false;
+    }
+    return true;
+  }
+
+  /// Throws if [root] no longer resolves to [expected], the path it had when
+  /// the purge began. A root swapped for a link is refused before anything under
+  /// it is touched.
+  Future<void> _assertUnchanged(Directory root, String expected) async {
+    if (await Directory(root.path).resolveSymbolicLinks() != expected) {
+      throw FileSystemException(
+        'copies root changed during the purge',
+        root.path,
+      );
+    }
   }
 
   /// Removes the legacy copies in the temp directory. The scan runs once per
@@ -380,13 +444,21 @@ class AttachmentCopies {
     }
   }
 
-  /// Runs [purge] while holding the purge lock file in [dir]. A failure to
-  /// close the lock is a purge failure too, and it is raised here.
+  /// Runs [purge] while holding the purge lock file in [dir]. A lock entry that
+  /// is a link, or that this user does not own, is replaced rather than opened,
+  /// so the lock never writes to a file someone else chose. A failure to close
+  /// the lock is a purge failure too, and it is raised here.
   Future<void> _underLock(Directory dir, Future<void> Function() purge) async {
     await dir.create(recursive: true);
-    final lock = await File(
-      p.join(dir.path, _purgeLockName),
-    ).open(mode: FileMode.write);
+    final lockPath = p.join(dir.path, _purgeLockName);
+    if (await _typeOf(lockPath) != FileSystemEntityType.notFound &&
+        !await _isOwnRegularFile(lockPath)) {
+      // Deleting a link removes the link, not what it points to.
+      await File(lockPath).delete();
+    }
+    // Append never truncates, so even a lock file that was a link to something
+    // else could not lose its contents here.
+    final lock = await File(lockPath).open(mode: FileMode.append);
     try {
       await lock.lock(FileLock.blockingExclusive);
       await purge();
@@ -395,26 +467,37 @@ class AttachmentCopies {
     }
   }
 
-  Future<void> _purgeRunsIn(Directory root) async {
-    if (!await root.exists()) return;
-    final entries = await root.list().toList();
+  /// Removes the runs under [root], whose resolved path is [expected]. A run
+  /// that is not wholly this user's, or whose marker or lock is not a regular
+  /// file this user owns, is left alone.
+  Future<void> _purgeRunsIn(Directory root, String expected) async {
+    // Listed without following links: a link is never taken for a run.
+    final entries = await root.list(followLinks: false).toList();
     for (final entry in entries) {
+      await _assertUnchanged(root, expected);
       if (entry is! Directory) continue;
+      // A run another user created is not ours to remove.
+      if (_usesPosixModes()) {
+        if (!await _isOwnedByUser(entry.path)) continue;
+        await _restrictOwnedDirectory(entry.path);
+      }
       // A run renamed by an earlier purge, whose delete was cut short. It was
       // unlocked when it was renamed, and nothing else is created under this
       // name, so it is removed as it is.
       if (p.basename(entry.path).startsWith(_removingPrefix)) {
-        await _deleteRun(entry);
+        if (await _isOwnTree(entry)) await _deleteRun(entry);
         continue;
       }
       // Checked before the live set: a run registers itself in that set before
       // it is published, so a published run is always in one of them. No marker
       // means the run is still being created; leave it.
-      if (!await File(p.join(entry.path, _readyName)).exists()) continue;
+      if (!await _isOwnRegularFile(p.join(entry.path, _readyName))) continue;
       if (_liveRuns.containsKey(entry.path)) continue;
+      if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) continue;
+      if (!await _isOwnTree(entry)) continue;
       final lock = await File(
         p.join(entry.path, _lockName),
-      ).open(mode: FileMode.write);
+      ).open(mode: FileMode.append);
       try {
         await _lockExclusive(lock);
       } catch (e) {
@@ -427,6 +510,7 @@ class AttachmentCopies {
       }
       await lock.close();
       if (!await entry.exists()) continue;
+      await _assertUnchanged(root, expected);
       // The run is renamed before any file is removed. A recursive delete can
       // stop part way and remove the marker first; the `removing-` name is kept
       // by the next purge instead, so the rest of the run is never skipped.
@@ -583,7 +667,7 @@ class AttachmentCopies {
     final lockFile = File(p.join(run.path, _lockName));
     await lockFile.create();
     await _chmod(lockFile.path, '600');
-    final lock = await lockFile.open(mode: FileMode.write);
+    final lock = await lockFile.open(mode: FileMode.append);
     try {
       await _lockExclusive(lock);
     } catch (_) {

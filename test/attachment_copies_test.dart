@@ -546,25 +546,29 @@ void main() {
   test(
     'copies from a shared support directory are purged once it is private again',
     () async {
-      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      // The support directory sits under a parent that can be shared, so its
+      // own mode is not what makes it shared.
+      final parent = Directory(p.join(support.path, 'parent'))..createSync();
+      final xdg = Directory(p.join(parent.path, 'xdg'))..createSync();
       final home = Directory(p.join(support.path, 'home'))..createSync();
-      Process.runSync('chmod', ['777', xdg.path]);
+      Process.runSync('chmod', ['700', xdg.path]);
       AttachmentCopies launch() => AttachmentCopies(
         supportDirectory: () async => xdg,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async => home,
       );
 
-      // First launch: the support directory is shared, so the copy goes home.
+      // First launch: the parent is shared, so the copy goes home.
+      Process.runSync('chmod', ['777', parent.path]);
       final first = launch();
       final path = await first.prepare('a1', 'report.pdf');
       File(path).writeAsStringSync('pdf');
       await first.close();
       expect(p.isWithin(home.path, path), isTrue);
 
-      // Second launch: the support directory is private again. The copy from
-      // the first launch must still be removed.
-      Process.runSync('chmod', ['700', xdg.path]);
+      // Second launch: the parent is private again. The copy from the first
+      // launch must still be removed.
+      Process.runSync('chmod', ['755', parent.path]);
       await launch().purgeStale();
 
       expect(File(path).existsSync(), isFalse);
@@ -658,7 +662,156 @@ void main() {
         ownerUid: (path) async => path == root ? me + 1 : me,
       );
 
-      await expectLater(later.purgeRuns(), throwsA(isA<FileSystemException>()));
+      // Skipped, not deleted: the root belongs to another user.
+      await later.purgeRuns();
+      expect(File(path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  // A directory outside the copies root with a run in it that no purge may touch.
+  Directory victimDirectory() {
+    final victim = Directory(p.join(support.path, 'victim'))..createSync();
+    final run = Directory(p.join(victim.path, 'run-victim'))..createSync();
+    File(p.join(run.path, '.lock')).createSync();
+    File(p.join(run.path, '.ready')).createSync();
+    File(p.join(run.path, 'keep.pdf')).writeAsStringSync('keep');
+    return victim;
+  }
+
+  String victimPdf(Directory victim) =>
+      p.join(victim.path, 'run-victim', 'keep.pdf');
+
+  test(
+    'a copies root that is a link is skipped, and its target is untouched',
+    () async {
+      final victim = victimDirectory();
+      Link(runRoot().path).createSync(victim.path);
+
+      await copies().purgeRuns();
+
+      expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a lock that is a link is never opened, so its target keeps its contents',
+    () async {
+      final run = staleRun('planted');
+      final target = File(p.join(support.path, 'target.txt'))
+        ..writeAsStringSync('keep');
+      File(p.join(run.path, '.lock')).deleteSync();
+      Link(p.join(run.path, '.lock')).createSync(target.path);
+
+      await copies().purgeStale();
+
+      expect(target.readAsStringSync(), 'keep');
+      expect(run.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a purge lock that is a link is replaced, not written through',
+    () async {
+      staleRun('lockfile');
+      final target = File(p.join(support.path, 'target.txt'))
+        ..writeAsStringSync('keep');
+      Link(
+        p.join(runRoot().path, '.attachment_purge.lock'),
+      ).createSync(target.path);
+
+      await copies().purgeStale();
+
+      expect(target.readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a run planted as a link to another directory is not purged',
+    () async {
+      final victim = victimDirectory();
+      runRoot().createSync(recursive: true);
+      Link(
+        p.join(runRoot().path, 'run-planted'),
+      ).createSync(p.join(victim.path, 'run-victim'));
+
+      await copies().purgeStale();
+
+      expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a run holding a link is left alone',
+    () async {
+      final run = staleRun('linked');
+      final target = File(p.join(support.path, 'target.txt'))
+        ..writeAsStringSync('keep');
+      Link(p.join(run.path, 'open-0')).createSync(target.path);
+
+      await copies().purgeStale();
+
+      expect(run.existsSync(), isTrue);
+      expect(target.readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies root swapped for a link during the purge stops the purge',
+    () async {
+      staleRun('one');
+      staleRun('two');
+      final victim = victimDirectory();
+      var swapped = false;
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          entry.deleteSync(recursive: true);
+          if (swapped) return;
+          // Another user replaces the root after the first run is removed.
+          swapped = true;
+          final root = runRoot();
+          root.renameSync(p.join(support.path, 'moved-root'));
+          Link(root.path).createSync(victim.path);
+        },
+      );
+
+      await expectLater(copy.purgeRuns(), throwsA(isA<FileSystemException>()));
+      expect(swapped, isTrue);
+      expect(File(victimPdf(victim)).readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a copies directory under a shared parent is not purged',
+    () async {
+      final parent = Directory(p.join(support.path, 'parent'))..createSync();
+      final data = Directory(p.join(parent.path, 'data'))..createSync();
+      Process.runSync('chmod', ['700', data.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final first = AttachmentCopies(
+        supportDirectory: () async => data,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+
+      // Another user can now write to a directory above the copies directory.
+      Process.runSync('chmod', ['777', parent.path]);
+      await AttachmentCopies(
+        supportDirectory: () async => data,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      ).purgeRuns();
       expect(File(path).existsSync(), isTrue);
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
@@ -794,6 +947,9 @@ void main() {
     () async {
       final stale = staleRun('stale');
       final root = stale.parent;
+      // The purge lock is created before the root goes read-only, so the purge
+      // fails at the removal, not when it opens its lock.
+      File(p.join(root.path, '.attachment_purge.lock')).createSync();
       // Entries cannot be removed from a directory the owner cannot write to.
       Process.runSync('chmod', ['500', root.path]);
       addTearDown(() => Process.runSync('chmod', ['700', root.path]));
