@@ -686,5 +686,38 @@ void main() {
         expect(_fileExists(dir, 'accounts'), isFalse);
       },
     );
+
+    test(
+      'a platform keyring that throws an error at launch leaves the file store in use',
+      () async {
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: const _ErrorKeyring(),
+            files: FileKeyValueStore(dir),
+          ),
+        );
+
+        expect(await store.load(), isEmpty);
+        await store.save([_account('file-token')]);
+        expect(_tokens(await store.load()), ['file-token']);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+      },
+    );
   });
+}
+
+/// A keyring whose plugin fails with an error rather than an exception, as a
+/// platform channel with no binding does.
+class _ErrorKeyring implements SecureKeyValueStore {
+  const _ErrorKeyring();
+
+  @override
+  Future<String?> read(String key) async => throw StateError('no binding');
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw StateError('no binding');
+
+  @override
+  Future<void> delete(String key) async => throw StateError('no binding');
 }

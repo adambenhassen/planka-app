@@ -180,11 +180,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// Reads the flag, then probes the keyring, so a keyring that is down does not
   /// start the launch as keyring-active. The probe's value counts as a read.
+  /// The probe catches any failure, including a platform plugin that is not
+  /// set up, because each means the keyring cannot be used for this launch.
   Future<void> _migrate() async {
     _flagged = await _readFlag();
     try {
       _keyringRead[_storedKeys.first] = await _keyring.read(_storedKeys.first);
-    } on Exception catch (e) {
+    } on Object catch (e) {
       _logFailure('probe', _storedKeys.first, e);
       _keyringActive = false;
       return;
@@ -403,23 +405,15 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return _readFromFiles(key);
   }
 
-  /// A read while the keyring is not in use for this launch.
+  /// A read while the keyring is not in use for this launch. It never calls the
+  /// keyring: an unflagged profile has never held account data there, and a
+  /// flagged profile cannot tell an unmarked file copy from a stale one.
   Future<String?> _readFromFiles(String key) async {
     final fileValue = await _files.read(key);
     if (await _files.read(_markerKey(key)) != null) return fileValue;
     if (_keyringRead.containsKey(key)) return _keyringRead[key];
-    // The keyring copy is unknown on a flagged profile, so an unmarked file
-    // copy is never served.
     if (_flagged) return null;
-    if (fileValue != null) return fileValue;
-    try {
-      final value = await _keyring.read(key);
-      _keyringRead[key] = value;
-      return value;
-    } on Exception catch (e) {
-      _logFailure('read', key, e);
-      return null;
-    }
+    return fileValue;
   }
 
   @override
