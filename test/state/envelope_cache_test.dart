@@ -832,4 +832,121 @@ void main() {
     );
     expect(temporary.listSync(recursive: true), isEmpty);
   });
+
+  test('a warm board read does not re-check the base directory per root', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    await cache.put('k', env('hello'));
+    final checked = <String>[];
+    final realObserver = permissionCheckObserver;
+    addTearDown(() => permissionCheckObserver = realObserver);
+    permissionCheckObserver = checked.add;
+
+    expect(await cache.get('k'), isNotNull);
+
+    expect(checked.where((path) => path == dir.path), isEmpty);
+  });
+
+  test('a failed base restriction is retried by the next write', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    await chmod('755', dir.path);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+    final failed = await cache.putReplacement('k', env('first'));
+    expect(failed, isFalse);
+
+    chmodProcess = realChmod;
+    expect(await cache.putReplacement('k', env('second')), isTrue);
+
+    expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
+  });
+
+  test('a truncated entry logs its parse offset and never its contents', () async {
+    if (Platform.isWindows) return;
+    const title = 'Private card title 7c1e';
+    final encoded = base64Url.encode(utf8.encode('k'));
+    Directory('${dir.path}/envelope_cache').createSync(recursive: true);
+    File('${dir.path}/envelope_cache/$encoded.json').writeAsStringSync(
+      '{"item":{"id":"1","name":"$title"',
+    );
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final cold = EnvelopeCache(
+      directory: dir,
+      lifecycle: AccountCacheLifecycle(),
+    );
+
+    expect(await cold.get('k'), isNull);
+
+    expect(messages.join('\n'), isNot(contains(title)));
+    expect(messages, contains(contains('not valid JSON: offset ')));
+  });
+
+  test('an upgrade moves board data out of shared storage and account removal clears it', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const account = 'https://planka.example#upgrade';
+    const key = '$account-board-1';
+    final sandbox = await Directory(
+      p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+    ).create(recursive: true).then((base) => base.createTemp('envelope_upgrade'));
+    addTearDown(() => sandbox.delete(recursive: true));
+    // The support directory an earlier build used, under the shared /tmp.
+    final shared = Directory('/tmp/envelope-upgrade-$pid')..createSync();
+    addTearDown(() {
+      if (shared.existsSync()) shared.deleteSync(recursive: true);
+    });
+    await EnvelopeCache(
+      directory: shared,
+      lifecycle: AccountCacheLifecycle(),
+    ).put(key, env('kept'));
+
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => shared.path,
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() => cacheFallbackDirectory = realFallback);
+    final fallback = Directory(p.join(sandbox.path, 'private'));
+    cacheFallbackDirectory = (appName) async => fallback;
+
+    final lifecycle = AccountCacheLifecycle();
+    final upgraded = EnvelopeCache(lifecycle: lifecycle);
+    final migrated = await upgraded.get(key);
+    expect(migrated?.raw['item'], containsPair('name', 'kept'));
+    expect(
+      Directory('${shared.path}/envelope_cache').existsSync(),
+      isFalse,
+    );
+
+    await upgraded.purgeAccount(account);
+    // A removed account stays closed until it is signed in again.
+    lifecycle.completeRemoval(account);
+    lifecycle.reopen(account);
+
+    expect(await upgraded.get(key), isNull);
+    final bucket = Directory(
+      p.join(
+        fallback.path,
+        'envelope_cache',
+        'account-${sha256.convert(utf8.encode(account))}',
+      ),
+    );
+    expect(
+      !bucket.existsSync() ||
+          bucket.listSync().whereType<File>().isEmpty,
+      isTrue,
+    );
+  });
 }

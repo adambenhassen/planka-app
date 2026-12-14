@@ -33,12 +33,19 @@ String Function() cachePlatformName = () => Platform.operatingSystem;
 /// user's private data directory instead.
 Future<Directory> cacheSupportDirectory() async {
   final support = await getApplicationSupportDirectory();
-  if (!isSharedTemporaryPath(support.path)) return support;
+  if (!await isSharedTemporaryLocation(support.path)) return support;
   final fallback = await cacheFallbackDirectory(p.basename(support.path));
+  if (await isSharedTemporaryLocation(fallback.path)) {
+    throw CachePermissionException(
+      'Cache fallback ${redactDiagnostic(fallback.path)} is in a shared '
+      'temporary directory',
+    );
+  }
   debugPrint(
     'Cache directory is in a shared temporary directory; using '
     '${redactDiagnostic(fallback.path)}',
   );
+  await _migrateSharedSupportOnce(support, fallback);
   return fallback;
 }
 
@@ -57,7 +64,7 @@ Future<Directory> _userDataDirectory(String appName) async {
     throw CachePermissionException('No home directory for the cache fallback');
   }
   final directory = Directory(p.join(home, '.local', 'share', appName));
-  if (isSharedTemporaryPath(directory.path)) {
+  if (await isSharedTemporaryLocation(directory.path)) {
     throw CachePermissionException(
       'Cache fallback ${redactDiagnostic(directory.path)} is in a shared '
       'temporary directory',
@@ -66,12 +73,188 @@ Future<Directory> _userDataDirectory(String appName) async {
   return directory;
 }
 
+const _sharedTemporaryRoots = ['/tmp', '/var/tmp'];
+
 /// Whether [path] is the shared temporary directory or lies inside it. Other
 /// local users can write there, so no cache may live under it.
-bool isSharedTemporaryPath(String path) => const [
-  '/tmp',
-  '/var/tmp',
-].any((shared) => p.equals(shared, path) || p.isWithin(shared, path));
+bool isSharedTemporaryPath(String path) => _sharedTemporaryRoots.any(
+  (shared) => p.equals(shared, path) || p.isWithin(shared, path),
+);
+
+/// Whether [path], once every symbolic link in it is resolved, lies in shared
+/// temporary storage. A link in an ancestor can redirect a path that looks
+/// private, so the resolved location is what counts. The roots are resolved
+/// too, because /tmp is itself a link on macOS.
+Future<bool> isSharedTemporaryLocation(String path) async {
+  if (isSharedTemporaryPath(path)) return true;
+  final resolved = await _resolveLinks(path);
+  if (isSharedTemporaryPath(resolved)) return true;
+  for (final root in _sharedTemporaryRoots) {
+    final realRoot = await _resolveLinks(root);
+    if (p.equals(realRoot, resolved) || p.isWithin(realRoot, resolved)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// [path] with its symbolic links resolved. A part that does not exist yet is
+/// appended to the resolved nearest existing ancestor, so a link above it still
+/// counts. A link that cannot be resolved, such as a dangling one, is refused:
+/// creating through it would write to an unknown location.
+Future<String> _resolveLinks(String path) async {
+  var existing = p.normalize(path);
+  final missing = <String>[];
+  while (await FileSystemEntity.type(existing, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    final parent = p.dirname(existing);
+    if (parent == existing) break;
+    missing.insert(0, p.basename(existing));
+    existing = parent;
+  }
+  if (await FileSystemEntity.type(existing, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    try {
+      existing = await File(existing).resolveSymbolicLinks();
+    } catch (_) {
+      throw CachePermissionException(
+        'Cache location ${redactDiagnostic(path)} cannot be resolved',
+      );
+    }
+  }
+  return p.joinAll([existing, ...missing]);
+}
+
+/// Sessions that migrated the same old support directory, keyed by its path,
+/// so the migration runs once per process.
+final _sharedSupportMigrations = <String, Future<void>>{};
+
+Future<void> _migrateSharedSupportOnce(Directory from, Directory to) =>
+    _sharedSupportMigrations.putIfAbsent(
+      '${from.path}\u0000${to.path}',
+      () => _migrateSharedSupport(from, to),
+    );
+
+/// Moves the cache an earlier build left in the shared support directory [from]
+/// into [to]. Board roots move: each regular file owned by the current user is
+/// copied owner-only, unless the same file already exists in [to], and the old
+/// root is then removed. Image entries are removed. Links are removed and never
+/// followed, and nothing that is not owned by the current user is copied.
+///
+/// This never throws. An entry that cannot be moved or removed is logged, and
+/// the next launch tries it again. Startup is not blocked by it.
+Future<void> _migrateSharedSupport(Directory from, Directory to) async {
+  try {
+    final type = await FileSystemEntity.type(from.path, followLinks: false);
+    if (type != FileSystemEntityType.directory) return;
+    // Created owner-only here, so the directories beneath it are not made under
+    // a base that was left at the default mode.
+    await _createRestrictedDirectory(to.path);
+    final entries = await from.list(followLinks: false).toList();
+    for (final entry in entries) {
+      final name = p.basename(entry.path);
+      try {
+        final entryType = await FileSystemEntity.type(
+          entry.path,
+          followLinks: false,
+        );
+        if (entryType == FileSystemEntityType.link ||
+            name.startsWith(_imageCachePrefix)) {
+          await _removeWithoutFollowing(entry.path);
+        } else if (entryType == FileSystemEntityType.directory &&
+            name.startsWith(_boardCachePrefix)) {
+          await _moveBoardRoot(entry.path, to);
+        }
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'shared cache entry not migrated',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'shared cache migration incomplete',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+/// Name prefixes of the entries an earlier build wrote into the support
+/// directory: the board roots and the image index with its namespaces.
+const _boardCachePrefix = 'envelope_cache';
+const _imageCachePrefix = 'planka-images-';
+
+Future<void> _moveBoardRoot(String rootPath, Directory to) async {
+  final directories = <String>[];
+  final files = <String>[];
+  await for (final entry in Directory(
+    rootPath,
+  ).list(recursive: true, followLinks: false)) {
+    if (entry is Directory) {
+      directories.add(entry.path);
+    } else if (entry is File) {
+      files.add(entry.path);
+    }
+  }
+  final owned = await _filesOwnedByCurrentUser(files);
+  final destination = p.join(to.path, p.basename(rootPath));
+  await _createRestrictedDirectory(destination);
+  directories.sort();
+  for (final directory in directories) {
+    await _createRestrictedDirectory(
+      p.join(destination, p.relative(directory, from: rootPath)),
+    );
+  }
+  for (final file in files) {
+    if (!owned.contains(file)) continue;
+    final target = p.join(destination, p.relative(file, from: rootPath));
+    if (await FileSystemEntity.type(target, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      continue;
+    }
+    await writeCacheFile(File(target), await File(file).readAsString());
+  }
+  await Directory(rootPath).delete(recursive: true);
+}
+
+Future<void> _createRestrictedDirectory(String path) async {
+  await Directory(path).create(recursive: true);
+  await restrictCacheDirectory(path);
+}
+
+/// The files that the current user owns. Dart does not expose an owner, so
+/// `stat` reports it. A file whose owner cannot be read is not owned.
+Future<Set<String>> _filesOwnedByCurrentUser(List<String> paths) async {
+  final owned = <String>{};
+  if (paths.isEmpty) return owned;
+  final id = await Process.run('id', ['-u']);
+  if (id.exitCode != 0) return owned;
+  final uid = (id.stdout as String).trim();
+  for (final path in paths) {
+    final stat = await Process.run('stat', ['-c', '%u', '--', path]);
+    if (stat.exitCode == 0 && (stat.stdout as String).trim() == uid) {
+      owned.add(path);
+    }
+  }
+  return owned;
+}
+
+/// Removes [path] by its own type. A link is removed, never followed.
+Future<void> _removeWithoutFollowing(String path) async {
+  switch (await FileSystemEntity.type(path, followLinks: false)) {
+    case FileSystemEntityType.link:
+      await Link(path).delete();
+    case FileSystemEntityType.directory:
+      await Directory(path).delete(recursive: true);
+    case FileSystemEntityType.file:
+      await File(path).delete();
+    default:
+      break;
+  }
+}
 
 /// A cache entry could not be made owner-only, or is not the kind of entry the
 /// cache expects. Readers treat it as a miss and log it with its stack.
@@ -102,10 +285,11 @@ Future<void> restrictCacheFile(String path) =>
     _restrict(path, FileSystemEntityType.file, _ownerFileMode);
 
 /// Writes [contents] to [file] owner-only. The bytes go to a temporary sibling
-/// first, which is restricted and checked before it is renamed over [file].
-/// A failed chmod or write therefore never publishes a populated file at the
-/// default mode, and a file that disappears during the chmod is not recreated
-/// at the default mode by the write.
+/// first, which is renamed over [file] only once it is restricted and checked.
+/// The sibling is created empty and secured before any byte is written, and the
+/// bytes go through the same handle, so no populated file ever exists at the
+/// default mode, even when the restriction and the cleanup both fail. A file
+/// that disappears during the chmod is not recreated at the default mode.
 Future<void> writeCacheFile(File file, String contents) async {
   if (!cachePermissionsApply) {
     await file.writeAsString(contents);
@@ -116,13 +300,18 @@ Future<void> writeCacheFile(File file, String contents) async {
     '.${Random().nextInt(1 << 31)}.tmp',
   );
   try {
-    await temporary.writeAsString(contents);
-    await restrictCacheFile(temporary.path);
-    final mode = (await FileStat.stat(temporary.path)).mode & _permissionBits;
-    if (mode != _ownerFileMode) {
-      throw CachePermissionException(
-        'Cache file ${redactDiagnostic(file.path)} was not restricted',
-      );
+    final handle = await temporary.open(mode: FileMode.writeOnly);
+    try {
+      await restrictCacheFile(temporary.path);
+      final mode = (await FileStat.stat(temporary.path)).mode & _permissionBits;
+      if (mode != _ownerFileMode) {
+        throw CachePermissionException(
+          'Cache file ${redactDiagnostic(file.path)} was not restricted',
+        );
+      }
+      await handle.writeString(contents);
+    } finally {
+      await handle.close();
     }
     await temporary.rename(file.path);
   } catch (_) {

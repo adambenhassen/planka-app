@@ -125,7 +125,13 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final realFallback = cacheFallbackDirectory;
     addTearDown(() => cacheFallbackDirectory = realFallback);
-    final fallback = Directory(p.join(root.path, 'fallback'));
+    // Not under the system temporary directory, which is /tmp on Linux.
+    final fallback = Directory(
+      p.join(Directory.current.path, '.dart_tool', 'redirect-fallback-$pid'),
+    );
+    addTearDown(() {
+      if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+    });
     cacheFallbackDirectory = (appName) async {
       expect(appName, 'planka-redirect-$pid');
       return fallback;
@@ -312,6 +318,12 @@ void main() {
     );
 
     expect(target.existsSync(), isFalse);
+    // The temporary sibling survives, but it must hold no board contents.
+    final leftovers = root.listSync().whereType<File>().toList();
+    expect(leftovers, isNotEmpty);
+    for (final leftover in leftovers) {
+      expect(leftover.readAsBytesSync(), isEmpty, reason: leftover.path);
+    }
   });
 
   test('a failed chmod is an error and leaves the write undone', () async {
@@ -347,5 +359,174 @@ void main() {
 
     await expectLater(restrictCacheTree(root.path), completes);
     expect(_mode(kept.path), 0x180);
+  });
+
+  group('symbolic links in the cache location', () {
+    // The test root is under the shared temporary directory on Linux, so the
+    // negative cases live under the project instead.
+    late Directory privateRoot;
+
+    setUp(() {
+      privateRoot = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-links-$pid'),
+      )..createSync(recursive: true);
+    });
+
+    tearDown(() => privateRoot.deleteSync(recursive: true));
+
+    test('a symlinked ancestor into shared storage counts as shared', () async {
+      if (!posix) return;
+      Link(p.join(privateRoot.path, 'share')).createSync('/tmp');
+
+      expect(
+        await isSharedTemporaryLocation(
+          p.join(privateRoot.path, 'share', 'planka'),
+        ),
+        isTrue,
+      );
+      expect(
+        await isSharedTemporaryLocation(
+          p.join(privateRoot.path, 'private', 'planka'),
+        ),
+        isFalse,
+      );
+    });
+
+    test('a link that cannot be resolved is refused, not trusted', () async {
+      if (!posix) return;
+      Link(
+        p.join(privateRoot.path, 'dangling'),
+      ).createSync(p.join(privateRoot.path, 'missing-target'));
+
+      await expectLater(
+        isSharedTemporaryLocation(p.join(privateRoot.path, 'dangling', 'x')),
+        throwsA(isA<CachePermissionException>()),
+      );
+    });
+
+    test('a fallback reached through a symlinked ancestor is refused', () async {
+      if (!posix) return;
+      final home = Directory(p.join(privateRoot.path, 'home'))..createSync();
+      Link(p.join(home.path, '.local')).createSync('/tmp');
+      final realHome = homeDirectory;
+      addTearDown(() => homeDirectory = realHome);
+      homeDirectory = () => home.path;
+
+      await expectLater(
+        cacheFallbackDirectory('planka'),
+        throwsA(isA<CachePermissionException>()),
+      );
+    });
+
+    test('a support directory reached through a symlink into /tmp redirects', () async {
+      if (!posix) return;
+      Link(p.join(privateRoot.path, 'share')).createSync('/tmp');
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => p.join(
+            privateRoot.path,
+            'share',
+            'planka-link-$pid',
+          ),
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      final fallback = Directory(p.join(privateRoot.path, 'fallback'));
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      final support = await cacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+    });
+  });
+
+  group('upgrading a cache left in shared storage', () {
+    late Directory privateRoot;
+    late Directory shared;
+
+    setUp(() {
+      privateRoot = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-upgrade-$pid'),
+      )..createSync(recursive: true);
+      shared = Directory('/tmp/planka-upgrade-$pid')..createSync();
+    });
+
+    tearDown(() {
+      if (shared.existsSync()) shared.deleteSync(recursive: true);
+      privateRoot.deleteSync(recursive: true);
+    });
+
+    test('populated board data moves to private storage and the old index is removed', () async {
+      if (!posix) return;
+      // Default-mode files written by an earlier build.
+      final bucket = Directory(
+        p.join(shared.path, 'envelope_cache', 'account-a'),
+      )..createSync(recursive: true);
+      final board = File(p.join(bucket.path, 'board.json'))
+        ..writeAsStringSync('{"board":"kept"}');
+      await Process.run('chmod', ['644', board.path]);
+      final failed = Directory(
+        p.join(shared.path, 'envelope_cache_fail_closed', 'account-a'),
+      )..createSync(recursive: true);
+      File(p.join(failed.path, 'x.failed')).writeAsStringSync('');
+      final index = File(p.join(shared.path, 'planka-images-abc.json'))
+        ..writeAsStringSync('[]');
+      final images = Directory(p.join(shared.path, 'planka-images-abc'))
+        ..createSync();
+      File(p.join(images.path, 'image.bin')).writeAsStringSync('img');
+      // A link planted in the shared bucket must never be followed.
+      final outside = File(p.join(privateRoot.path, 'outside.txt'))
+        ..writeAsStringSync('not ours');
+      Link(p.join(bucket.path, 'planted')).createSync(outside.path);
+
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => shared.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      final fallback = Directory(p.join(privateRoot.path, 'private'));
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      final support = await cacheSupportDirectory();
+
+      final moved = File(
+        p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
+      );
+      expect(moved.readAsStringSync(), '{"board":"kept"}');
+      expect(_mode(moved.path), 0x180);
+      expect(_mode(moved.parent.path), 0x1C0);
+      expect(
+        File(
+          p.join(support.path, 'envelope_cache_fail_closed', 'account-a', 'x.failed'),
+        ).existsSync(),
+        isTrue,
+      );
+      expect(bucket.existsSync(), isFalse);
+      expect(index.existsSync(), isFalse);
+      expect(images.existsSync(), isFalse);
+      expect(
+        FileSystemEntity.typeSync(
+          p.join(bucket.path, 'planted'),
+          followLinks: false,
+        ),
+        FileSystemEntityType.notFound,
+      );
+      expect(outside.readAsStringSync(), 'not ours');
+    });
   });
 }

@@ -93,8 +93,41 @@ class EnvelopeCache {
     return File('${dir.path}/$safe.failed');
   }
 
-  Future<Directory> _baseDirectory() async =>
-      _override ?? await cacheSupportDirectory();
+  /// The base directory, created and restricted once. Every root under it
+  /// shares that preparation, so a warm read does not repeat it for each root.
+  /// A failed preparation is not kept: the next call prepares the base again.
+  Future<Directory>? _preparedBase;
+
+  Future<Directory> _baseDirectory() async {
+    final prepared = _preparedBase;
+    if (prepared != null) {
+      try {
+        final base = await prepared;
+        // The OS can clear the base, so a prepared base is checked to exist. That
+        // is a lookup, not a permission check, and it restores nothing itself.
+        if (await base.exists()) return base;
+      } catch (_) {
+        // The failed preparation is retried below.
+      }
+    }
+    final attempt = _prepareBase();
+    _preparedBase = attempt;
+    try {
+      return await attempt;
+    } catch (_) {
+      if (identical(_preparedBase, attempt)) _preparedBase = null;
+      rethrow;
+    }
+  }
+
+  Future<Directory> _prepareBase() async {
+    final base = _override ?? await cacheSupportDirectory();
+    // The base is created here at the default mode unless restricted first,
+    // so the board cache does not depend on the image cache having run.
+    await base.create(recursive: true);
+    await restrictCacheDirectory(base.path);
+    return base;
+  }
 
   Future<Directory> _cacheDirectory(
     String name, {
@@ -102,10 +135,6 @@ class EnvelopeCache {
     bool requireBackupExclusion = false,
   }) async {
     final base = await _baseDirectory();
-    // The base is created here at the default mode unless restricted first,
-    // so the board cache does not depend on the image cache having run.
-    await base.create(recursive: true);
-    await restrictCacheDirectory(base.path);
     final root = Directory('${base.path}/$name');
     final rootExisted = await root.exists();
     await root.create(recursive: true);
@@ -750,10 +779,20 @@ class EnvelopeCache {
         source = await _legacyFile(key);
         if (!await source.exists()) return null;
       }
-      final env = Envelope.parse(
-        (jsonDecode(redactDiagnostic(await source.readAsString())) as Map)
-            .cast(),
-      );
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(redactDiagnostic(await source.readAsString()));
+      } on FormatException catch (error) {
+        // The message quotes the source around the failure, and the source is
+        // the cached board. Only the position is logged.
+        logCacheFailure(
+          'Envelope cache entry is not valid JSON',
+          error: 'offset ${error.offset ?? 'unknown'}',
+        );
+        lease.ensureOpen();
+        return null;
+      }
+      final env = Envelope.parse((decoded as Map).cast());
       lease.ensureOpen();
       return env;
     } catch (e, stackTrace) {

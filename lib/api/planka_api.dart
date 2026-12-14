@@ -866,6 +866,10 @@ class AccountImageCacheManager {
     );
     final existed = await namespaceDirectory.exists();
     await namespaceDirectory.create(recursive: true);
+    // Mobile caches sit in app-private storage with no owner-only mode to set,
+    // so there is no marker to write. A marker write could fail on a full or
+    // read-only disk and block reads that need nothing from it.
+    if (!cachePermissionsApply) return namespaceDirectory;
     // Restricted on every preparation, even when the directory already exists:
     // a chmod that failed on an earlier attempt leaves it at the default mode.
     await restrictCacheDirectory(namespaceDirectory.path);
@@ -910,24 +914,27 @@ class AccountImageCacheManager {
     if (manager case CacheManager concrete) {
       final repository = concrete.config.repo;
       final targets = <file.File>[];
+      final fileSystem = _rawFileSystem(concrete.config.fileSystem);
+      // Resolved once for the whole purge. Each resolution reads the platform
+      // directories, so resolving it per entry repeats that work for every image.
+      file.Directory? namespace;
       var opened = false;
       try {
         // Purge must fail rather than list an empty index as an empty cache.
         // A failed open throws its cause, such as a permission failure.
         await _openForPurge(repository);
         opened = true;
+        if (fileSystem case _AccountDirectoryFileSystem fs) {
+          namespace = await fs.directory;
+        }
         final objects = await repository.getAllObjects();
         for (final object in objects) {
           try {
-            final fileSystem = _rawFileSystem(concrete.config.fileSystem);
-            final target = switch (fileSystem) {
-              _AccountDirectoryFileSystem fs => await fs.rawFile(
-                object.relativePath,
-              ),
-              _ => await concrete.config.fileSystem.createFile(
-                object.relativePath,
-              ),
-            };
+            final target = namespace != null
+                ? namespace.childFile(_safeRelativePath(object.relativePath))
+                : await concrete.config.fileSystem.createFile(
+                    object.relativePath,
+                  );
             targets.add(target);
           } catch (e, s) {
             onFailure(e, s);
@@ -949,16 +956,12 @@ class AccountImageCacheManager {
       // insert failed. Enumerate the owned physical directory independently
       // so that orphan files are still deleted and verified on retry.
       try {
-        final fileSystem = _rawFileSystem(concrete.config.fileSystem);
-        if (fileSystem case _AccountDirectoryFileSystem fs) {
-          final directory = await fs.directory;
-          if (await directory.exists()) {
-            await for (final entry in directory.list(
-              recursive: true,
-              followLinks: false,
-            )) {
-              if (entry is file.File) targets.add(entry);
-            }
+        if (namespace != null && await namespace.exists()) {
+          await for (final entry in namespace.list(
+            recursive: true,
+            followLinks: false,
+          )) {
+            if (entry is file.File) targets.add(entry);
           }
         }
       } catch (e, s) {
@@ -1954,13 +1957,17 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     this._delegate,
     this._lifecycle,
     this._accountId,
-    this._generation,
-  );
+    this._generation, {
+    this._directoryReady,
+  });
 
   final file.FileSystem _fileSystem;
   final io.File _delegate;
   final AccountCacheLifecycle _lifecycle;
   final String _accountId;
+  // Settles when the namespace holding this file is back. Writes await it
+  // before preparing the file, so a failed restore is raised to the write.
+  final Future<void>? _directoryReady;
   final int _generation;
 
   @override
@@ -1989,6 +1996,16 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     _accountId,
     _generation,
   );
+
+  /// Settles when [path] may be written: the namespace is back, and the file is
+  /// owner-only. Null when there is nothing to wait for. The write awaiting it
+  /// reports a failure, so nothing is raised to the cache library's createFile.
+  Future<void>? _writeReady(String path) {
+    final directoryReady = _directoryReady;
+    if (!cachePermissionsApply) return directoryReady;
+    if (directoryReady == null) return _prepareOwnerOnlyFile(path);
+    return directoryReady.then<void>((_) => _prepareOwnerOnlyFile(path));
+  }
 
   AccountCacheLease _acquire() =>
       _lifecycle.acquire(_accountId, generation: _generation);
@@ -2079,7 +2096,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
       // The file is owner-only before its first byte. A stream that fails
       // after one chunk never reaches close, so restricting only on close would
       // leave the partial download at the default mode.
-      final ready = cachePermissionsApply ? _prepareOwnerOnlyFile(path) : null;
+      final ready = _writeReady(path);
       if (ready != null) {
         // Settled here too, so a failure that no write awaits is not unhandled.
         unawaited(
@@ -2120,7 +2137,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     // Owner-only before the first byte, as openWrite does. A chmod that fails
     // after the bytes are written would leave a populated file at the default
     // mode, and the namespace marker never sweeps it again.
-    if (cachePermissionsApply) await _prepareOwnerOnlyFile(delegate.path);
+    await _writeReady(delegate.path);
     final written = await delegate.writeAsBytes(
       bytes,
       mode: mode,
@@ -2149,7 +2166,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     Encoding encoding = utf8,
     bool flush = false,
   }) => _withLease(() async {
-    if (cachePermissionsApply) await _prepareOwnerOnlyFile(delegate.path);
+    await _writeReady(delegate.path);
     return wrap(
       await delegate.writeAsString(
         contents,
@@ -2457,21 +2474,27 @@ class _AccountDirectoryFileSystem implements FileSystem {
       // rejection inside that catch instead of leaking an async error.
       canCreateDirectory = false;
     }
-    // Permission setup happens in [prepare], which requests await before the
-    // cache library runs. Nothing here may throw a permission error: the
-    // library does not catch failures from this call. A closed generation
-    // only resolves the path. Preparing it would recreate a namespace that
-    // removal has purged, with the owner-only marker and chmod in it.
-    var directory = canCreateDirectory ? await prepare() : await this.directory;
-    if (canCreateDirectory) {
-      if (!await directory.exists()) {
-        // The namespace was removed after it was prepared, for example by the
-        // OS clearing a temporary directory. Preparing it again restricts the
-        // new directory; creating it here would use the default mode.
-        _prepared = null;
-        directory = await prepare();
-      }
-      await directory.create(recursive: true);
+    // Cache Manager awaits this call outside its save try/catch, so a failure
+    // raised here never settles the download. Preparing the namespace is
+    // therefore started here but reported by the write that awaits it. A closed
+    // generation only resolves the path. Preparing it would recreate a
+    // namespace that removal has purged, with the owner-only marker and chmod
+    // in it.
+    final directory = await this.directory;
+    final directoryReady = canCreateDirectory ? _ensureDirectory() : null;
+    if (directoryReady != null) {
+      unawaited(
+        directoryReady.then<void>(
+          (_) {},
+          onError: (Object error, StackTrace stackTrace) {
+            logCacheFailure(
+              'cache namespace not restored',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          },
+        ),
+      );
     }
     return _LifecycleFile(
       directory.fileSystem,
@@ -2479,13 +2502,21 @@ class _AccountDirectoryFileSystem implements FileSystem {
       _lifecycle,
       _accountId,
       _generation,
+      directoryReady: directoryReady,
     );
   }
 
-  Future<file.File> rawFile(String name) async {
-    final safeName = _safeRelativePath(name);
-    final directory = await this.directory;
-    return directory.childFile(safeName);
+  /// Prepares the namespace and recreates it if the OS removed it after it was
+  /// prepared, for example by clearing a temporary directory. Recreating it goes
+  /// through [prepare], so the new directory is restricted. It is never created
+  /// directly here: this check can run after the namespace was removed again, and
+  /// a direct create would then make it at the default mode.
+  Future<void> _ensureDirectory() async {
+    final directory = await prepare();
+    if (!await directory.exists()) {
+      _prepared = null;
+      await prepare();
+    }
   }
 }
 

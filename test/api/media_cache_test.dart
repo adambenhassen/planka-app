@@ -3401,4 +3401,140 @@ void main() {
       );
     },
   );
+
+  test(
+    'a cleared namespace that cannot be restricted fails the download promptly, and a later purge succeeds',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#cleared-namespace';
+      const imageUrl = 'https://planka.example/media/cleared.png';
+      final root = await createCacheTestRoot('media_cleared_namespace');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      final lifecycle = AccountCacheLifecycle();
+      final cache = AccountImageCacheManager(
+        lifecycle: lifecycle,
+        cacheBaseDirectory: () async => root,
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      await handle
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl))
+          .timeout(const Duration(seconds: 10));
+
+      // The OS clears the prepared namespace, and the next chmod fails.
+      Directory(
+        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      ).deleteSync(recursive: true);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async =>
+          ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      const retryUrl = 'https://planka.example/media/retry.png';
+
+      await expectLater(
+        handle
+            .getSingleFile(
+              retryUrl,
+              key: plankaImageCacheKey(account, retryUrl),
+            )
+            .timeout(const Duration(seconds: 10)),
+        throwsA(isNot(isA<TimeoutException>())),
+      );
+
+      chmodProcess = realChmod;
+      await cache
+          .purgeAccount(account)
+          .timeout(const Duration(seconds: 10));
+      // A removed account stays closed until it is signed in again.
+      lifecycle.completeRemoval(account);
+      lifecycle.reopen(account);
+      final file = await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl))
+          .timeout(const Duration(seconds: 10));
+      expect(file.readAsStringSync(), 'media');
+    },
+  );
+
+  for (final platform in ['android', 'ios']) {
+    test(
+      'an existing unmarked $platform cache is used without writing a marker',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final realPlatform = cachePlatformName;
+        addTearDown(() => cachePlatformName = realPlatform);
+        cachePlatformName = () => platform;
+        const account = 'https://planka.example#mobile-unmarked';
+        const imageUrl = 'https://planka.example/media/mobile.png';
+        final root = await createCacheTestRoot('media_mobile_unmarked');
+        addTearDown(() => root.delete(recursive: true));
+        final namespace = p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        );
+        // A directory where the marker belongs makes any marker write fail, the
+        // way a full or read-only cache would. Reads must not depend on it.
+        Directory(p.join(namespace, '.owner-only')).createSync(recursive: true);
+        final cache = AccountImageCacheManager(
+          lifecycle: AccountCacheLifecycle(),
+          cacheBaseDirectory: () async => root,
+          createRepository: (name) => JsonCacheInfoRepository.withFile(
+            File(p.join(root.path, '$name.json')),
+          ),
+          fileService: _RecordingFileService(),
+        );
+        addTearDown(cache.dispose);
+
+        final file = await cache
+            .forAccount(account)
+            .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl))
+            .timeout(const Duration(seconds: 10));
+
+        expect(file.readAsStringSync(), 'media');
+        expect(
+          FileSystemEntity.typeSync(p.join(namespace, '.owner-only')),
+          FileSystemEntityType.directory,
+        );
+      },
+    );
+  }
+
+  test('purging resolves the image namespace once, however many images are cached', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const account = 'https://planka.example#resolve-once';
+
+    Future<int> resolutionsForPurge(int images) async {
+      final root = await createCacheTestRoot('media_resolve_once');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      var resolutions = 0;
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async {
+          resolutions++;
+          return root;
+        },
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      for (var i = 0; i < images; i++) {
+        final url = 'https://planka.example/media/$i.png';
+        await handle
+            .getSingleFile(url, key: plankaImageCacheKey(account, url))
+            .timeout(const Duration(seconds: 10));
+      }
+      resolutions = 0;
+      await cache.purgeAccount(account).timeout(const Duration(seconds: 10));
+      return resolutions;
+    }
+
+    expect(await resolutionsForPurge(20), await resolutionsForPurge(2));
+  });
 }
