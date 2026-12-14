@@ -405,6 +405,40 @@ void main() {
     );
 
     test(
+      'a stale file left by a failed cleanup does not overwrite the keyring after an outage',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        await FileKeyValueStore(dir).write(
+          'accounts',
+          jsonEncode([_userAccount('old', 'old-token').toJson()]),
+        );
+
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failDelete: {'accounts'},
+            ),
+          ),
+        );
+        await failing.save([_userAccount('b', 'b-token')]);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).load();
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+
+        keyring.reachable = true;
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['b-token']);
+        expect(keyring.data['accounts'], contains('b-token'));
+        expect(_fileExists(dir, 'accounts'), isFalse);
+      },
+    );
+
+    test(
       'a stale file copy that cannot be removed does not win when the keyring drops mid-launch',
       () async {
         final keyring = _FakeKeyring();

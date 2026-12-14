@@ -181,17 +181,23 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }
 
   /// An unmarked file value is stale when the keyring holds a value for the key,
-  /// and an upgrade otherwise. Any doubt about the keyring leaves a marker, so
-  /// the file keeps its value and wins for this launch.
+  /// and an upgrade otherwise. A failed keyring read leaves the file unmarked:
+  /// nothing was read or written, and a later launch can decide. A failed
+  /// upgrade write leaves a marker, so the file keeps its value.
   Future<bool> _adoptUnmarked(String key, String fileValue) async {
+    final String? keyringValue;
+    try {
+      keyringValue = await _keyring.read(key);
+    } catch (_) {
+      return false;
+    }
+    if (keyringValue != null) {
+      _launchValues[key] = keyringValue;
+      await _deleteQuietly(_files, key);
+      return true;
+    }
     var keyringWritten = false;
     try {
-      final keyringValue = await _keyring.read(key);
-      if (keyringValue != null) {
-        _launchValues[key] = keyringValue;
-        await _deleteQuietly(_files, key);
-        return true;
-      }
       keyringWritten = true;
       await _keyring.write(key, fileValue);
       if (await _keyring.read(key) == fileValue) {
