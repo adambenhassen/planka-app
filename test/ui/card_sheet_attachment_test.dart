@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -76,16 +77,20 @@ class _UnavailableCopies extends AttachmentCopies {
 /// the test never reaches the platform's default app. With [writeBytes] it writes
 /// a PDF header to the copy and succeeds, as a real download would.
 class _DownloadRecorder extends PlankaApi {
-  _DownloadRecorder({this.writeBytes = false})
+  _DownloadRecorder({this.writeBytes = false, this.gate})
     : super('http://card-sheet', 'tok');
 
   final bool writeBytes;
+
+  /// When set, the download waits for this before it writes the copy.
+  final Future<void>? gate;
   final savePaths = <String>[];
 
   @override
   Future<void> download(String urlPath, String savePath) async {
     savePaths.add(savePath);
     if (!writeBytes) throw ApiException(null, 'download stopped in test');
+    await gate;
     File(savePath).writeAsBytesSync(const [0x25, 0x50, 0x44, 0x46]);
   }
 }
@@ -274,5 +279,87 @@ void main() {
       find.textContaining('Could not open report.pdf: no app for PDF'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('dismissing the sheet during a download still opens the copy', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final dir = Directory.systemTemp.createTempSync('card-sheet-dismiss');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final copyPath = p.join(dir.path, 'planka-att-1-report.pdf');
+    final copies = _RecordingCopies(copyPath);
+    final gate = Completer<void>();
+    final api = _DownloadRecorder(writeBytes: true, gate: gate.future);
+    final openedPaths = <String>[];
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(api),
+          attachmentOpenerProvider.overrideWithValue((path) async {
+            openedPaths.add(path);
+            return OpenResult(type: ResultType.done, message: '');
+          }),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        body: CardSheet(
+                          boardId: cardIdFixture.boardId,
+                          cardId: cardIdFixture.cardId,
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: const Text('open sheet'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('open sheet'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+
+    // The download is still waiting when the owner dismisses the sheet.
+    Navigator.of(tester.element(find.byType(CardSheet))).pop();
+    await tester.pumpAndSettle();
+    expect(find.byType(CardSheet), findsNothing);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    expect(api.savePaths, [copyPath]);
+    expect(openedPaths, [copyPath]);
   });
 }

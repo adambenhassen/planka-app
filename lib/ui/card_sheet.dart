@@ -198,9 +198,13 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     PlankaApi api,
     PlankaAttachment a,
   ) async {
+    // Read before the first await: dismissing the sheet disposes this ref, and
+    // the download can outlive the sheet.
+    final copies = ref.read(attachmentCopiesProvider);
+    final opener = ref.read(attachmentOpenerProvider);
     final String path;
     try {
-      path = await ref.read(attachmentCopiesProvider).prepare(a.id, a.name);
+      path = await copies.prepare(a.id, a.name);
     } on FileSystemException catch (e) {
       // The message is for the owner and names what to fix. The raw error, with
       // its path, goes to the log only.
@@ -211,7 +215,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,
     );
-    final result = await ref.read(attachmentOpenerProvider)(path);
+    final result = await opener(path);
     if (result.type != ResultType.done) {
       throw ApiException(
         null,

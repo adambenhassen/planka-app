@@ -236,35 +236,36 @@ void main() {
   });
 
   test(
-    'a legacy copy another user owns is skipped, and attachments still open',
+    'a legacy copy another user owns survives even where this user could delete it',
     () async {
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
       final foreign = File(p.join(temp.path, 'planka-1-report.pdf'))
         ..writeAsStringSync('pdf');
+      final deleted = <String>[];
       final copy = AttachmentCopies(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
-        // The sticky shared temp directory refuses to unlink a file another
-        // user owns: EPERM.
+        // A shared temp dir without the sticky bit lets this user unlink a file
+        // another user owns, so nothing refuses the delete. Only ownership keeps
+        // the file.
+        ownerUid: (path) async => path == foreign.path ? me + 1 : me,
         deleteEntry: (entry) async {
-          if (entry.path == foreign.path) {
-            throw FileSystemException(
-              'delete failed',
-              entry.path,
-              const OSError('Operation not permitted', 1),
-            );
-          }
-          entry.deleteSync(recursive: true);
+          deleted.add(entry.path);
+          entry.deleteSync();
         },
       );
 
       await copy.purgeStale();
       final path = await copy.prepare('a2', 'report.pdf');
 
+      expect(deleted, isNot(contains(foreign.path)));
       expect(foreign.existsSync(), isTrue);
       expect(File(path).existsSync(), isTrue);
       await copy.close();
     },
-    skip: Platform.isWindows ? 'EPERM on unlink is a POSIX case' : false,
+    skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
   );
 
   test(
@@ -494,32 +495,35 @@ void main() {
     );
   }
 
-  test(
-    'a support directory under a directory another user owns is not used',
-    () async {
-      final me = int.parse(
-        Process.runSync('id', ['-u']).stdout.toString().trim(),
-      );
-      // Owner-writable, so the owner controls its entries; not group or world
-      // writable, so the mode check alone would accept it.
-      final foreign = otherWritable('foreign-owned', mode: '755');
-      final foreignReal = foreign.resolveSymbolicLinksSync();
-      final home = Directory(p.join(support.path, 'home'))..createSync();
-      final copy = AttachmentCopies(
-        supportDirectory: () async => Directory(p.join(foreign.path, 'data')),
-        temporaryDirectory: () async => temp,
-        fallbackSupportDirectory: (_) async => home,
-        ownerUid: (path) async => path == foreignReal ? me + 1 : me,
-      );
+  // 0755 is owner-writable, so the owner controls its entries. 0555 has no
+  // owner-write bit, but its owner can restore it at any time.
+  for (final mode in ['755', '555']) {
+    test(
+      'a support directory under a directory another user owns ($mode) is not used',
+      () async {
+        final me = int.parse(
+          Process.runSync('id', ['-u']).stdout.toString().trim(),
+        );
+        // Not group or world writable, so the mode check alone would accept it.
+        final foreign = otherWritable('foreign-owned-$mode', mode: mode);
+        final foreignReal = foreign.resolveSymbolicLinksSync();
+        final home = Directory(p.join(support.path, 'home'))..createSync();
+        final copy = AttachmentCopies(
+          supportDirectory: () async => Directory(p.join(foreign.path, 'data')),
+          temporaryDirectory: () async => temp,
+          fallbackSupportDirectory: (_) async => home,
+          ownerUid: (path) async => path == foreignReal ? me + 1 : me,
+        );
 
-      final path = await copy.prepare('a1', 'report.pdf');
+        final path = await copy.prepare('a1', 'report.pdf');
 
-      expect(p.isWithin(home.path, path), isTrue);
-      expect(p.isWithin(foreign.path, path), isFalse);
-      await copy.close();
-    },
-    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
-  );
+        expect(p.isWithin(home.path, path), isTrue);
+        expect(p.isWithin(foreign.path, path), isFalse);
+        await copy.close();
+      },
+      skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+    );
+  }
 
   test(
     'a support directory that is also the temp directory is used when owner-only',
@@ -1559,36 +1563,124 @@ void main() {
     expect(young.existsSync(), isTrue);
   });
 
+  // Both owner lookups on a run: the purge's check, then the chmod's check.
+  for (final lookup in [1, 2]) {
+    test(
+      'a run that vanishes during owner lookup $lookup does not fail the purge',
+      () async {
+        final root = runRoot()..createSync(recursive: true);
+        final gone = Directory(p.join(root.path, 'run-vanish'))..createSync();
+        File(p.join(gone.path, '.lock')).createSync();
+        Process.runSync('touch', [
+          '-t',
+          touchStamp(const Duration(days: 2)),
+          gone.path,
+        ]);
+        final me = int.parse(
+          Process.runSync('id', ['-u']).stdout.toString().trim(),
+        );
+        var lookups = 0;
+        final copy = AttachmentCopies(
+          supportDirectory: () async => support,
+          temporaryDirectory: () async => temp,
+          // Another process removes the run after the listing. The lookup then
+          // fails, as stat does for a missing path.
+          ownerUid: (path) async {
+            if (path.endsWith('run-vanish') && ++lookups == lookup) {
+              gone.deleteSync(recursive: true);
+              throw FileSystemException('could not read the owner', path);
+            }
+            return me;
+          },
+        );
+
+        await copy.purgeStale();
+
+        expect(gone.existsSync(), isFalse);
+      },
+      skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+    );
+  }
+
   test(
-    'a run that vanishes during the purge does not fail it',
+    'a failing owner lookup on a run that is still there fails the purge',
     () async {
       final root = runRoot()..createSync(recursive: true);
-      final gone = Directory(p.join(root.path, 'run-vanish'))..createSync();
-      File(p.join(gone.path, '.lock')).createSync();
-      Process.runSync('touch', [
-        '-t',
-        touchStamp(const Duration(days: 2)),
-        gone.path,
-      ]);
+      final stuck = Directory(p.join(root.path, 'run-lookup-fails'))
+        ..createSync();
+      File(p.join(stuck.path, '.lock')).createSync();
+      File(p.join(stuck.path, '.ready')).createSync();
       final me = int.parse(
         Process.runSync('id', ['-u']).stdout.toString().trim(),
       );
       final copy = AttachmentCopies(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
-        // Another process removes the run after the listing, just before the
-        // purge looks at it. The owner lookup is where that happens.
         ownerUid: (path) async {
-          if (path.endsWith('run-vanish') && gone.existsSync()) {
-            gone.deleteSync(recursive: true);
+          if (path.endsWith('run-lookup-fails')) {
+            throw FileSystemException('could not read the owner', path);
           }
           return me;
         },
       );
 
-      await copy.purgeStale();
+      await expectLater(
+        copy.purgeStale(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('could not read the owner'),
+          ),
+        ),
+      );
+      expect(stuck.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
 
-      expect(gone.existsSync(), isFalse);
+  test(
+    'an old unrelated directory under the copies root is left alone',
+    () async {
+      final root = runRoot()..createSync(recursive: true);
+      final unrelated = Directory(p.join(root.path, 'keep-me'))..createSync();
+      final notes = File(p.join(unrelated.path, 'notes.txt'))
+        ..writeAsStringSync('mine');
+      Process.runSync('chmod', ['775', unrelated.path]);
+      Process.runSync('touch', [
+        '-t',
+        touchStamp(const Duration(days: 2)),
+        unrelated.path,
+      ]);
+
+      await copies().purgeStale();
+
+      expect(unrelated.existsSync(), isTrue);
+      expect(notes.readAsStringSync(), 'mine');
+      // Cleanup changes no mode on a folder it does not recognise.
+      expect(mode(unrelated.path), 0x1fd); // 0o775
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a fallback directory created for the copies is owner-only, whatever the umask',
+    () async {
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final fallback = Directory(p.join(home.path, '.cache', 'fresh'));
+      final shared = Directory(p.join(support.path, 'shared'))..createSync();
+      Process.runSync('chmod', ['775', shared.path]);
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => fallback,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(mode(fallback.path), 0x1c0); // 0o700
+      expect(p.isWithin(fallback.path, path), isTrue);
+      await copy.close();
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );

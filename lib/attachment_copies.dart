@@ -62,7 +62,9 @@ class AttachmentCopies {
            lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive)),
        _closeLock = closeLock ?? ((lock) => lock.close()),
        _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
-       _deleteEntry = deleteEntry ?? ((entry) => entry.delete(recursive: true)),
+       _deleteEntry =
+           deleteEntry ??
+           ((entry) => entry.delete(recursive: entry is Directory)),
        _ownerUid = ownerUid ?? _defaultOwnerUid,
        _currentUid = currentUid ?? _defaultCurrentUid;
 
@@ -72,9 +74,6 @@ class AttachmentCopies {
 
   /// The copies root inside a base directory: `<base>/opened_attachments`.
   static const _rootName = 'opened_attachments';
-
-  /// The owner-write mode bit (S_IWUSR, 0o200).
-  static const _ownerWrite = 0x80;
 
   /// The group-write mode bit (S_IWGRP, 0o020). A group member can create
   /// entries in a group-writable directory just as another user can in a
@@ -91,6 +90,11 @@ class AttachmentCopies {
   /// Name prefix of a run that a purge renamed before deleting it. Such a
   /// directory is removed by the next purge that finds it.
   static const _removingPrefix = 'removing-';
+
+  /// The names runs get: `run-<token>`, and `removing-run-<token>` once a purge
+  /// has renamed one. Nothing else under the copies root is touched by a purge.
+  static final _runName = RegExp(r'^run-[a-z0-9-]+$');
+  static final _removingRunName = RegExp(r'^removing-run-[a-z0-9-]+$');
 
   /// How long an unpublished run must go unchanged before a purge removes it.
   static const _unpublishedRunAge = Duration(days: 1);
@@ -230,21 +234,18 @@ class AttachmentCopies {
   }
 
   /// Whether [path] or one of its ancestors is writable by other users or their
-  /// group, or is writable by its owner while the owner is neither this user
-  /// nor root. The sticky bit does not help: anyone can still create an entry
-  /// in a sticky directory such as /var/tmp, so a path under it can be
-  /// pre-created.
+  /// group, or is owned by a user who is neither this user nor root. The owner
+  /// is checked whatever the mode: an owner can restore write access to a
+  /// read-only directory at any time. The sticky bit does not help: anyone can
+  /// still create an entry in a sticky directory such as /var/tmp, so a path
+  /// under it can be pre-created.
   Future<bool> _hasOtherWritableAncestor(String path) async {
     var dir = p.normalize(path);
     while (true) {
       final stat = await FileStat.stat(dir);
       if (stat.type != FileSystemEntityType.notFound) {
         if ((stat.mode & (_otherWrite | _groupWrite)) != 0) return true;
-        // The owner of a directory controls its entries, so a writable one
-        // must belong to this user or to root.
-        if ((stat.mode & _ownerWrite) != 0 && !await _isTrustedOwner(dir)) {
-          return true;
-        }
+        if (!await _isTrustedOwner(dir)) return true;
       }
       final parent = p.dirname(dir);
       if (parent == dir) return false;
@@ -265,6 +266,19 @@ class AttachmentCopies {
   /// read as "not owned".
   Future<bool> _isOwnedByUser(String path) async =>
       await _ownerUid(path) == await _uid();
+
+  /// Runs [check] on [path]. A failure after [path] has been removed, such as an
+  /// entry another process deleted since it was listed, gives null, so the
+  /// caller skips it. A failure while [path] still exists is rethrown, so a
+  /// lookup error is never read as "gone".
+  Future<T?> _unlessGone<T>(String path, Future<T> Function() check) async {
+    try {
+      return await check();
+    } on FileSystemException {
+      if (await _typeOf(path) == FileSystemEntityType.notFound) return null;
+      rethrow;
+    }
+  }
 
   /// Whether [path] is owned by this user or by root.
   Future<bool> _isTrustedOwner(String path) async {
@@ -515,12 +529,46 @@ class AttachmentCopies {
     }
   }
 
+  /// Creates [dir] and any missing parent. On Linux and macOS each new directory
+  /// is made owner-only by mkdir, not left to the umask: under a umask of 0002 it
+  /// would be group-writable, and every later privacy check would reject it. The
+  /// existing ancestor must not be writable by other users, so no one can swap an
+  /// entry into the new path.
+  Future<void> _createDirectory(Directory dir) async {
+    if (!_usesPosixModes()) {
+      await dir.create(recursive: true);
+      return;
+    }
+    final missing = <Directory>[];
+    var existing = dir;
+    while (await _typeOf(existing.path) == FileSystemEntityType.notFound) {
+      missing.insert(0, existing);
+      existing = Directory(p.dirname(existing.path));
+    }
+    if (missing.isEmpty) return;
+    if (await _hasOtherWritableAncestor(existing.path)) {
+      throw FileSystemException(
+        'copies directory is under a shared directory',
+        dir.path,
+      );
+    }
+    for (final created in missing) {
+      final result = await _runProcess('mkdir', ['-m', '700', created.path]);
+      if (result.exitCode != 0) {
+        throw FileSystemException(
+          'mkdir 700 failed: ${result.stderr.toString().trim()}',
+          created.path,
+        );
+      }
+    }
+  }
+
   /// Runs [purge] while holding the purge lock file in [dir]. A lock entry that
   /// is a link, or that this user does not own, is replaced rather than opened,
   /// so the lock never writes to a file someone else chose. A failure to close
   /// the lock is a purge failure too, and it is raised here.
   Future<void> _underLock(Directory dir, Future<void> Function() purge) async {
-    await dir.create(recursive: true);
+    await _createDirectory(dir);
     final lockPath = p.join(dir.path, _purgeLockName);
     if (await _typeOf(lockPath) != FileSystemEntityType.notFound &&
         !await _isOwnRegularFile(lockPath)) {
@@ -565,18 +613,33 @@ class AttachmentCopies {
         continue;
       }
       if (entry is! Directory) continue;
-      // A run another user created is not ours to remove.
+      // Only names this app gives its runs are touched. An unrelated folder under
+      // the copies root is left alone, whatever its age or contents.
+      final name = p.basename(entry.path);
+      final removing = _removingRunName.hasMatch(name);
+      if (!removing && !_runName.hasMatch(name)) continue;
+      // A run another user created is not ours to remove. A run that vanished
+      // since the listing is skipped; a failed lookup on one still there is not.
       if (_usesPosixModes()) {
-        if (!await _isOwnedByUser(entry.path)) {
+        final owned = await _unlessGone(
+          entry.path,
+          () => _isOwnedByUser(entry.path),
+        );
+        if (owned == null) continue;
+        if (!owned) {
           unremovable.add(entry.path);
           continue;
         }
-        await _restrictOwnedDirectory(entry.path);
+        final restricted = await _unlessGone(entry.path, () async {
+          await _restrictOwnedDirectory(entry.path);
+          return true;
+        });
+        if (restricted == null) continue;
       }
       // A run renamed by an earlier purge, whose delete was cut short. It was
       // unlocked when it was renamed, and nothing else is created under this
       // name, so it is removed as it is.
-      if (p.basename(entry.path).startsWith(_removingPrefix)) {
+      if (removing) {
         if (await _isOwnTree(entry)) {
           await _deleteRun(entry);
         } else {
@@ -701,20 +764,23 @@ class AttachmentCopies {
       final name = p.basename(entry.path);
       if (!_legacyCopy.hasMatch(name)) continue;
       if (_updateApk.hasMatch(name)) continue;
+      // Unlinking needs write access to the directory, not ownership of the file.
+      // A shared temp dir without the sticky bit lets this user delete another
+      // user's copy, so ownership is checked before anything is removed.
+      if (_usesPosixModes()) {
+        final owned = await _unlessGone(
+          entry.path,
+          () => _isOwnRegularFile(entry.path),
+        );
+        if (owned != true) continue;
+      }
       try {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
-        if (_isForeignOwned(e) || _isSharingViolation(e)) continue;
+        if (_isSharingViolation(e)) continue;
         rethrow;
       }
     }
-  }
-
-  /// Whether [e] is `EPERM` from deleting a file: the sticky shared `/tmp`
-  /// refuses to unlink a file owned by another user. Windows has no such case.
-  static bool _isForeignOwned(FileSystemException e) {
-    if (Platform.isWindows) return false;
-    return e.osError?.errorCode == 1; // EPERM
   }
 
   /// Whether [e] is a sharing violation from deleting a file or run directory
