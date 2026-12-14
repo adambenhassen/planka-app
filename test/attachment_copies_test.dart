@@ -109,8 +109,10 @@ void main() {
 
       expect(second, isNot(first));
       expect(File(first).readAsStringSync(), 'first');
-      expect(mode(second), 0x180); // 0o600
-      expect(mode(p.dirname(second)), 0x1c0); // 0o700
+      if (!Platform.isWindows) {
+        expect(mode(second), 0x180); // 0o600
+        expect(mode(p.dirname(second)), 0x1c0); // 0o700
+      }
       await copy.close();
     },
   );
@@ -366,6 +368,7 @@ void main() {
       expect(File(path).existsSync(), isTrue);
       await copy.close();
     },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
   test(
@@ -390,6 +393,7 @@ void main() {
       expect(p.isWithin(shared.path, path), isFalse);
       await copy.close();
     },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
   // A directory other users can write to, one level under the test support dir.
@@ -419,14 +423,88 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
+  // 0775 is the usual shared-group mode; 0770 has no other-write bit at all.
+  for (final mode in ['770', '775']) {
+    test(
+      'a support directory under a group-writable ($mode) directory is not used',
+      () async {
+        final shared = otherWritable('group-writable-$mode', mode: mode);
+        final home = Directory(p.join(support.path, 'home'))..createSync();
+        final copy = AttachmentCopies(
+          supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+          temporaryDirectory: () async => temp,
+          fallbackSupportDirectory: (_) async => home,
+        );
+
+        final path = await copy.prepare('a1', 'report.pdf');
+
+        expect(p.isWithin(home.path, path), isTrue);
+        expect(p.isWithin(shared.path, path), isFalse);
+        await copy.close();
+      },
+      skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+    );
+  }
+
   test(
-    'a support directory under a group-writable directory is not used',
+    'a support directory under a directory another user owns is not used',
     () async {
-      final shared = otherWritable('group-writable', mode: '770');
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      // Owner-writable, so the owner controls its entries; not group or world
+      // writable, so the mode check alone would accept it.
+      final foreign = otherWritable('foreign-owned', mode: '755');
+      final foreignReal = foreign.resolveSymbolicLinksSync();
       final home = Directory(p.join(support.path, 'home'))..createSync();
       final copy = AttachmentCopies(
-        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        supportDirectory: () async => Directory(p.join(foreign.path, 'data')),
         temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+        ownerUid: (path) async => path == foreignReal ? me + 1 : me,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(home.path, path), isTrue);
+      expect(p.isWithin(foreign.path, path), isFalse);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a support directory that is also the temp directory is used when owner-only',
+    () async {
+      // macOS can return one directory for both the cache and the temp dir.
+      final dir = Directory(p.join(support.path, 'cache-and-temp'))
+        ..createSync();
+      Process.runSync('chmod', ['700', dir.path]);
+      final copy = AttachmentCopies(
+        supportDirectory: () async => dir,
+        temporaryDirectory: () async => dir,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(dir.path, path), isTrue);
+      expect(mode(p.dirname(path)), 0x1c0); // 0o700
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a support directory that is a shared temp directory is not used',
+    () async {
+      // The same layout as the temp directory, but readable by others: shared.
+      final shared = Directory(p.join(support.path, 'shared-temp'))
+        ..createSync();
+      Process.runSync('chmod', ['755', shared.path]);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => shared,
+        temporaryDirectory: () async => shared,
         fallbackSupportDirectory: (_) async => home,
       );
 
@@ -437,6 +515,86 @@ void main() {
       await copy.close();
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a shared path that links into private storage is used by its resolved path',
+    () async {
+      final private = Directory(p.join(support.path, 'private-store'))
+        ..createSync();
+      Process.runSync('chmod', ['700', private.path]);
+      final shared = otherWritable('linked-parent');
+      final link = Link(p.join(shared.path, 'link'))..createSync(private.path);
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(link.path),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      // The copy must sit under the private directory itself, not through the
+      // shared link, so nothing done later can be redirected by it.
+      expect(p.isWithin(private.resolveSymbolicLinksSync(), path), isTrue);
+      expect(p.isWithin(shared.path, path), isFalse);
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'copies from a shared support directory are purged once it is private again',
+    () async {
+      final xdg = Directory(p.join(support.path, 'xdg'))..createSync();
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      Process.runSync('chmod', ['777', xdg.path]);
+      AttachmentCopies launch() => AttachmentCopies(
+        supportDirectory: () async => xdg,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => home,
+      );
+
+      // First launch: the support directory is shared, so the copy goes home.
+      final first = launch();
+      final path = await first.prepare('a1', 'report.pdf');
+      File(path).writeAsStringSync('pdf');
+      await first.close();
+      expect(p.isWithin(home.path, path), isTrue);
+
+      // Second launch: the support directory is private again. The copy from
+      // the first launch must still be removed.
+      Process.runSync('chmod', ['700', xdg.path]);
+      await launch().purgeStale();
+
+      expect(File(path).existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a purge whose lock fails to close does not stop later purges',
+    () async {
+      final failing = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        closeLock: (lock) async {
+          await lock.close();
+          throw FileSystemException('close failed', support.path);
+        },
+      );
+
+      await expectLater(
+        failing.purgeRuns(),
+        throwsA(isA<FileSystemException>()),
+      );
+      await expectLater(
+        failing.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      // A later purge in this process must still run rather than wait forever.
+      await copies().purgeRuns().timeout(const Duration(seconds: 10));
+    },
   );
 
   test(

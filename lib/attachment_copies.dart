@@ -19,6 +19,11 @@ final attachmentCopiesProvider = Provider<AttachmentCopies>(
 /// where other local users can read or pre-create the path. Each copy is `600`
 /// on Linux and macOS; other platforms keep their sandbox permissions.
 ///
+/// When the support directory is not private (see [_isPrivate]), copies go to a
+/// fallback directory under the home directory instead. Copies are purged from
+/// every private directory, so a launch that picks a different one still
+/// removes what an earlier launch left behind.
+///
 /// A run holds an exclusive lock on the `.lock` file in its directory for as
 /// long as it is alive. The run is published with an empty `.ready` marker only
 /// after that lock is held, so [purgeStale] never sees an unlocked run. It
@@ -31,31 +36,46 @@ class AttachmentCopies {
     bool Function()? usesPosixModes,
     Future<ProcessResult> Function(String, List<String>)? runProcess,
     Future<void> Function(RandomAccessFile lock)? lockExclusive,
+    Future<void> Function(RandomAccessFile lock)? closeLock,
     Future<Directory> Function()? temporaryDirectory,
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
     Future<void> Function(Directory directory)? excludeFromBackup,
     Future<Directory> Function(Directory support)? fallbackSupportDirectory,
+    Future<int?> Function(String path)? ownerUid,
+    Future<int?> Function()? currentUid,
   }) : _supportDirectory = supportDirectory ?? _defaultBaseDirectory,
        _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
        _fallbackSupportDirectory =
-           fallbackSupportDirectory ?? _homeDataDirectory,
+           fallbackSupportDirectory ?? _homeCacheDirectory,
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
        _lockExclusive =
            lockExclusive ?? ((lock) => lock.lock(FileLock.exclusive)),
+       _closeLock = closeLock ?? ((lock) => lock.close()),
        _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
-       _deleteEntry = deleteEntry ?? ((entry) => entry.delete(recursive: true));
+       _deleteEntry = deleteEntry ?? ((entry) => entry.delete(recursive: true)),
+       _ownerUid = ownerUid ?? _defaultOwnerUid,
+       _currentUid = currentUid ?? _defaultCurrentUid;
 
   static const _lockName = '.lock';
   static const _readyName = '.ready';
   static const _purgeLockName = '.attachment_purge.lock';
 
-  /// The other-write mode bit (S_IWOTH, 0o002) and the group-write bit
-  /// (S_IWGRP, 0o020). A group member can create entries in a group-writable
-  /// directory just as another user can in a world-writable one.
-  static const _otherWrite = 0x2;
+  /// The owner-write mode bit (S_IWUSR, 0o200).
+  static const _ownerWrite = 0x80;
+
+  /// The group-write mode bit (S_IWGRP, 0o020). A group member can create
+  /// entries in a group-writable directory just as another user can in a
+  /// world-writable one.
   static const _groupWrite = 0x10;
+
+  /// The other-write mode bit (S_IWOTH, 0o002).
+  static const _otherWrite = 0x2;
+
+  /// The group and other permission bits (0o077): any set means the directory
+  /// is not owner-only.
+  static const _groupOrOtherBits = 0x3f;
 
   /// Name prefix of a run that a purge renamed before deleting it. Such a
   /// directory is removed by the next purge that finds it.
@@ -91,20 +111,26 @@ class AttachmentCopies {
   final bool Function() _usesPosixModes;
   final Future<ProcessResult> Function(String, List<String>) _runProcess;
   final Future<void> Function(RandomAccessFile lock) _lockExclusive;
+  final Future<void> Function(RandomAccessFile lock) _closeLock;
   final Future<Directory> Function() _temporaryDirectory;
   final Future<void> Function(FileSystemEntity entry) _deleteEntry;
   final Future<void> Function(Directory directory) _excludeFromBackup;
+  final Future<int?> Function(String path) _ownerUid;
+  final Future<int?> Function() _currentUid;
 
   Future<Directory>? _run;
   Future<void>? _legacyScan;
+  Future<void>? _staleScan;
   int _opened = 0;
+  Future<int?>? _myUid;
 
   /// The first error that stopped a purge. Later purges do not replace it, so
   /// [prepare] can report the cause.
   Object? _purgeError;
 
-  Future<Directory> _root() async {
-    final base = await _baseDirectory();
+  /// The copies root under [base], a canonical private directory. The root
+  /// itself must not be a link and must be private.
+  Future<Directory> _rootIn(Directory base) async {
     final root = Directory(p.join(base.path, 'opened_attachments'));
     if (_usesPosixModes()) {
       // This app never creates a link here. Following one could send copies to
@@ -119,49 +145,110 @@ class AttachmentCopies {
     return root;
   }
 
-  /// The directory copies and the purge lock live under. The support directory
-  /// is used unless it is not private (see [_isPrivate]), for example when
-  /// XDG_DATA_HOME points under a shared directory. Then the user's home data
-  /// directory is used, and it must be private too.
-  Future<Directory> _baseDirectory() async {
+  /// The canonical private directories copies may live under, in the order
+  /// they are tried: the support directory, then the fallback. A copy is only
+  /// created under the first one, but every one is purged.
+  Future<List<Directory>> _privateBases() async {
     final support = await _supportDirectory();
-    if (!_usesPosixModes()) return support;
-    if (await _isPrivate(support.path)) return support;
-    final fallback = await _fallbackSupportDirectory(support);
-    if (await _isPrivate(fallback.path)) return fallback;
-    throw FileSystemException(
-      'no private directory outside shared directories',
-      support.path,
-    );
+    if (!_usesPosixModes()) return [support];
+    final bases = <Directory>[];
+    final primary = await _privateCopy(support.path);
+    if (primary != null) bases.add(Directory(primary));
+    Directory? fallback;
+    try {
+      fallback = await _fallbackSupportDirectory(support);
+    } on FileSystemException {
+      // No fallback exists here (HOME is unset), so only the support directory
+      // can hold copies.
+    }
+    if (fallback != null) {
+      final resolved = await _privateCopy(fallback.path);
+      if (resolved != null && !bases.any((b) => b.path == resolved)) {
+        bases.add(Directory(resolved));
+      }
+    }
+    return bases;
   }
 
-  /// Whether [path], with symbolic links resolved, is outside the shared temp
-  /// directories, and no directory on its path is writable by other users or
-  /// their group.
+  Future<List<Directory>> _requirePrivateBases() async {
+    final bases = await _privateBases();
+    if (bases.isEmpty) {
+      throw FileSystemException(
+        'no private directory outside shared directories',
+        (await _supportDirectory()).path,
+      );
+    }
+    return bases;
+  }
+
+  /// The canonical directory copies are created under: the first private base.
+  Future<Directory> _baseDirectory() async =>
+      (await _requirePrivateBases()).first;
+
+  /// [path] with its symbolic links resolved, or null when that directory is
+  /// not private. Callers use the returned path, never [path], so a link in a
+  /// shared parent cannot redirect later operations.
+  Future<String?> _privateCopy(String path) async {
+    final resolved = await _resolvedPath(path);
+    return await _isPrivate(resolved) ? resolved : null;
+  }
+
+  /// Whether [path], with symbolic links resolved, is outside `/tmp` and no
+  /// directory on its path is writable by other users, their group, or a user
+  /// other than the owner and root. The temp directory itself is shared unless
+  /// it is owner-only, as the per-user temp directory on macOS is.
   Future<bool> _isPrivate(String path) async {
     final resolved = await _resolvedPath(path);
-    final shared = ['/tmp', (await _temporaryDirectory()).path];
-    if (await _isInAny(resolved, shared)) return false;
+    if (await _isInAny(resolved, ['/tmp'])) return false;
+    final temp = await _resolvedPath((await _temporaryDirectory()).path);
+    if (p.equals(resolved, temp) || p.isWithin(temp, resolved)) {
+      if (!await _isOwnerOnly(temp)) return false;
+    }
     return !await _hasOtherWritableAncestor(resolved);
   }
 
-  /// Whether [path] or one of its ancestors is writable by other users or by
-  /// their group. The sticky bit does not help: anyone can still create an
-  /// entry in a sticky directory such as /var/tmp, so a path under it can be
+  /// Whether [path] or one of its ancestors is writable by other users or their
+  /// group, or is writable by its owner while the owner is neither this user
+  /// nor root. The sticky bit does not help: anyone can still create an entry
+  /// in a sticky directory such as /var/tmp, so a path under it can be
   /// pre-created.
-  static Future<bool> _hasOtherWritableAncestor(String path) async {
+  Future<bool> _hasOtherWritableAncestor(String path) async {
     var dir = p.normalize(path);
     while (true) {
       final stat = await FileStat.stat(dir);
-      if (stat.type != FileSystemEntityType.notFound &&
-          (stat.mode & (_otherWrite | _groupWrite)) != 0) {
-        return true;
+      if (stat.type != FileSystemEntityType.notFound) {
+        if ((stat.mode & (_otherWrite | _groupWrite)) != 0) return true;
+        // The owner of a directory controls its entries, so a writable one
+        // must belong to this user or to root.
+        if ((stat.mode & _ownerWrite) != 0 && !await _isTrustedOwner(dir)) {
+          return true;
+        }
       }
       final parent = p.dirname(dir);
       if (parent == dir) return false;
       dir = parent;
     }
   }
+
+  /// Whether [path] is a directory with no group or other permission bits and
+  /// owned by this user.
+  Future<bool> _isOwnerOnly(String path) async {
+    final stat = await FileStat.stat(path);
+    if (stat.type == FileSystemEntityType.notFound) return false;
+    if ((stat.mode & _groupOrOtherBits) != 0) return false;
+    final owner = await _ownerUid(path);
+    return owner != null && owner == await _uid();
+  }
+
+  /// Whether [path] is owned by this user or by root.
+  Future<bool> _isTrustedOwner(String path) async {
+    final owner = await _ownerUid(path);
+    if (owner == null) return false;
+    return owner == 0 || owner == await _uid();
+  }
+
+  /// This process's user id, read once per instance.
+  Future<int?> _uid() => _myUid ??= _currentUid();
 
   /// Whether [path], with symbolic links resolved, is one of [dirs] or inside
   /// one of them.
@@ -190,9 +277,11 @@ class AttachmentCopies {
     return p.joinAll([real, ...missing]);
   }
 
-  /// Where copies go when the support directory is under a shared temp
-  /// directory: the XDG data home, under the user's home directory.
-  static Future<Directory> _homeDataDirectory(Directory support) async {
+  /// Where copies go when the support directory is not private: the user's
+  /// cache directory under home. It is a different directory from the XDG data
+  /// directory the support directory usually is, so a support directory that
+  /// is rejected is never retried.
+  static Future<Directory> _homeCacheDirectory(Directory support) async {
     final home = Platform.environment['HOME'];
     if (home == null || home.isEmpty) {
       throw FileSystemException(
@@ -200,7 +289,7 @@ class AttachmentCopies {
         support.path,
       );
     }
-    return Directory(p.join(home, '.local', 'share', p.basename(support.path)));
+    return Directory(p.join(home, '.cache', p.basename(support.path)));
   }
 
   /// Removes the copies of every earlier run that has exited. Runs that are
@@ -211,53 +300,72 @@ class AttachmentCopies {
   ///
   /// Only this app's own run copies are removed here, so the time before the
   /// first frame does not grow with the shared temp directory. [purgeLegacy]
-  /// handles that directory, and [prepare] waits for it.
+  /// handles that directory.
   ///
-  /// Purges hold an exclusive lock on a file in the support directory for their
-  /// whole run, so two launches never delete the same copy at once. A launch
-  /// that finds another launch's purge running waits for it: the lock is only
-  /// held for that purge, and the OS frees it when the holder exits.
-  Future<void> purgeRuns() => _underPurgeLock(_purgeRuns);
+  /// Each private directory is purged under its own lock file, so two launches
+  /// never delete the same copy at once. A launch that finds another launch's
+  /// purge running waits for it: the lock is only held for that purge, and the
+  /// OS frees it when the holder exits. A directory that has become shared
+  /// since copies were written there is skipped, since deleting in it would
+  /// trust entries other users can change.
+  Future<void> purgeRuns() => _queuePurge(() async {
+    for (final base in await _requirePrivateBases()) {
+      if (!await base.exists()) continue;
+      await _underLock(base, () => _purgeRunsIn(base));
+    }
+  });
 
-  /// Removes the legacy copies in the temp directory. Call after the first
-  /// frame. The scan runs once per instance; [prepare] waits for it, and starts
-  /// it if no caller has, so no copy is created before it finishes. A failed
-  /// scan blocks new copies, as a failed [purgeRuns] does.
-  Future<void> purgeLegacy() => _legacyScan ??= _underPurgeLock(_purgeLegacy);
+  /// Removes the legacy copies in the temp directory. The scan runs once per
+  /// instance; [prepare] waits for it, and starts it if no caller has, so no
+  /// copy is created before it finishes. A failed scan blocks new copies, as a
+  /// failed [purgeRuns] does.
+  Future<void> purgeLegacy() => _legacyScan ??= _queuePurge(() async {
+    final base = await _baseDirectory();
+    await _underLock(base, _purgeLegacy);
+  });
 
-  /// Both purges, in order: the run copies, then the legacy copies.
-  Future<void> purgeStale() async {
+  /// Both purges, in order: the run copies, then the legacy copies. Started
+  /// once per instance; [prepare] waits for it.
+  Future<void> purgeStale() => _staleScan ??= () async {
     await purgeRuns();
     await purgeLegacy();
-  }
+  }();
 
-  /// Runs [purge] while holding the purge lock, queued behind any purge already
-  /// running in this process. A failure blocks new copies in [prepare].
-  Future<void> _underPurgeLock(Future<void> Function() purge) async {
+  /// Queues [purge] behind any purge already running in this process. The queue
+  /// always advances, even when the purge fails, and a failure blocks new copies
+  /// in [prepare].
+  Future<void> _queuePurge(Future<void> Function() purge) async {
     final earlier = _purgeQueue;
     final done = Completer<void>();
     _purgeQueue = done.future;
     await earlier;
-    RandomAccessFile? purgeLock;
     try {
-      final base = await _baseDirectory();
-      await base.create(recursive: true);
-      purgeLock = await File(
-        p.join(base.path, _purgeLockName),
-      ).open(mode: FileMode.write);
-      await purgeLock.lock(FileLock.blockingExclusive);
       await purge();
     } catch (e) {
       _purgeError ??= e;
       rethrow;
     } finally {
-      await purgeLock?.close();
       done.complete();
     }
   }
 
-  Future<void> _purgeRuns() async {
-    final root = await _root();
+  /// Runs [purge] while holding the purge lock file in [base]. A failure to
+  /// close the lock is a purge failure too, and it is raised here.
+  Future<void> _underLock(Directory base, Future<void> Function() purge) async {
+    await base.create(recursive: true);
+    final lock = await File(
+      p.join(base.path, _purgeLockName),
+    ).open(mode: FileMode.write);
+    try {
+      await lock.lock(FileLock.blockingExclusive);
+      await purge();
+    } finally {
+      await _closeLock(lock);
+    }
+  }
+
+  Future<void> _purgeRunsIn(Directory base) async {
+    final root = await _rootIn(base);
     if (!await root.exists()) return;
     final entries = await root.list().toList();
     for (final entry in entries) {
@@ -382,7 +490,7 @@ class AttachmentCopies {
     _throwIfPurgeFailed();
     // Earlier copies are removed before this launch creates its first copy. A
     // failed scan sets _purgeError, which the check below reports.
-    await purgeLegacy().catchError((Object _) {});
+    await purgeStale().catchError((Object _) {});
     _throwIfPurgeFailed();
     final run = await _runDir();
     // Each open gets a new directory, so reopening an attachment never
@@ -426,7 +534,9 @@ class AttachmentCopies {
   }
 
   Future<Directory> _createRun() async {
-    final root = await _root();
+    // The base is canonical and private, so no other user can swap a link into
+    // the copies root once it is checked.
+    final root = await _rootIn(await _baseDirectory());
     await root.create(recursive: true);
     // Before any copy exists. A failure refuses the copy: on iOS the support
     // directory is backed up, and a copy must not reach a backup.
@@ -472,6 +582,24 @@ class AttachmentCopies {
       'excludeFromBackup',
       directory.path,
     );
+  }
+
+  /// The owner of [path] by its numeric user id, or null if it cannot be read.
+  /// Dart's FileStat has no owner, so `stat` reports it.
+  static Future<int?> _defaultOwnerUid(String path) async {
+    final result = await Process.run(
+      'stat',
+      Platform.isMacOS ? ['-f', '%u', path] : ['-c', '%u', path],
+    );
+    if (result.exitCode != 0) return null;
+    return int.tryParse(result.stdout.toString().trim());
+  }
+
+  /// The numeric user id this process runs as, or null if it cannot be read.
+  static Future<int?> _defaultCurrentUid() async {
+    final result = await Process.run('id', ['-u']);
+    if (result.exitCode != 0) return null;
+    return int.tryParse(result.stdout.toString().trim());
   }
 
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in
