@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -8,10 +7,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../api/envelope.dart';
 import '../cache_lifecycle.dart';
+import '../cache_log.dart';
 import '../cache_permissions.dart';
 import '../cache_purge.dart';
 import '../security_redaction.dart';
@@ -45,6 +44,10 @@ class EnvelopeCache {
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
   final Set<String> _restrictedRoots = {};
+  // Root sweeps and bucket preparations in progress. Concurrent first reads
+  // share one walk instead of each walking the same tree.
+  final Map<String, Future<void>> _rootSweeps = {};
+  final Map<String, Future<void>> _bucketPreparations = {};
   // Account buckets this instance has created or verified owner-only. A purge
   // removes its bucket and forgets it here, so the next write checks it again.
   final Set<String> _preparedBuckets = {};
@@ -91,7 +94,7 @@ class EnvelopeCache {
   }
 
   Future<Directory> _baseDirectory() async =>
-      _override ?? await getApplicationSupportDirectory();
+      _override ?? await cacheSupportDirectory();
 
   Future<Directory> _cacheDirectory(
     String name, {
@@ -107,17 +110,7 @@ class EnvelopeCache {
     final rootExisted = await root.exists();
     await root.create(recursive: true);
     if (!rootExisted) await restrictCacheDirectory(root.path);
-    if (!_restrictedRoots.contains(root.path)) {
-      // The first use of a root restricts what an earlier build wrote with
-      // default permissions. A marker records that the walk finished, so later
-      // launches skip it. Current builds restrict each entry as it is created.
-      final marker = File('${root.path}/$_ownerOnlyMarker');
-      if (!await marker.exists()) {
-        await restrictCacheTree(root.path);
-        await writeCacheFile(marker, '');
-      }
-      _restrictedRoots.add(root.path);
-    }
+    if (!_restrictedRoots.contains(root.path)) await _sweepRoot(root);
     if (!await _excludeFromBackup(root) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
@@ -140,13 +133,15 @@ class EnvelopeCache {
   /// removed; a bucket already prepared here is not queued behind others.
   Future<void> _createRestrictedDirectory(Directory directory) {
     if (_preparedBuckets.contains(directory.path)) return Future<void>.value();
+    final inFlight = _bucketPreparations[directory.path];
+    if (inFlight != null) return inFlight;
     final creation = _directoryCreations.then((_) async {
       final marker = _bucketMarker(directory);
       if (await directory.exists()) {
         // A marked bucket was restricted when it was prepared, so it is not
         // walked again. An unmarked one may hold entries that a failed
         // restriction left at the default mode, so its tree is restricted.
-        if (!await marker.exists()) {
+        if (cachePermissionsApply && !await marker.exists()) {
           await restrictCacheTree(directory.path);
           await writeCacheFile(marker, '');
         }
@@ -155,11 +150,13 @@ class EnvelopeCache {
       }
       // A marker left by a bucket that was since removed must not vouch for
       // this one, so it is removed before the bucket is created again.
-      if (await marker.exists()) await marker.delete();
+      if (cachePermissionsApply && await marker.exists()) {
+        await marker.delete();
+      }
       await directory.create(recursive: true);
       try {
         await restrictCacheDirectory(directory.path);
-        await writeCacheFile(marker, '');
+        if (cachePermissionsApply) await writeCacheFile(marker, '');
       } catch (_) {
         // delete() only removes an empty directory, so this removes just the
         // bucket made here. If it cannot, the next write restricts it instead.
@@ -176,7 +173,56 @@ class EnvelopeCache {
       _preparedBuckets.add(directory.path);
     });
     _directoryCreations = creation.then<void>((_) {}, onError: (_) {});
+    _bucketPreparations[directory.path] = creation;
+    // Forget the preparation once it settles. Callbacks use block bodies: an
+    // expression body would return the failed future it removed, which then
+    // surfaces as an unhandled error.
+    unawaited(
+      creation.then<void>(
+        (_) {
+          _bucketPreparations.remove(directory.path);
+        },
+        onError: (Object _, StackTrace _) {
+          _bucketPreparations.remove(directory.path);
+        },
+      ),
+    );
     return creation;
+  }
+
+  /// Restricts what an earlier build wrote into [root] with default
+  /// permissions. Concurrent first reads share one sweep. The sweep marks the
+  /// buckets it secured, so a bucket is not walked again on its first write.
+  Future<void> _sweepRoot(Directory root) {
+    final existing = _rootSweeps[root.path];
+    if (existing != null) return existing;
+    final sweep = _walkRoot(root);
+    _rootSweeps[root.path] = sweep;
+    return sweep.then<void>(
+      (_) {
+        _rootSweeps.remove(root.path);
+        _restrictedRoots.add(root.path);
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _rootSweeps.remove(root.path);
+        Error.throwWithStackTrace(error, stackTrace);
+      },
+    );
+  }
+
+  Future<void> _walkRoot(Directory root) async {
+    // A marker records that the walk finished, so later launches skip it.
+    // Mobile has no owner-only permissions to sweep, so it writes no marker.
+    if (!cachePermissionsApply) return;
+    final marker = File('${root.path}/$_ownerOnlyMarker');
+    if (await marker.exists()) return;
+    await restrictCacheTree(root.path);
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is Directory && p.basename(entry.path).startsWith('account-')) {
+        await writeCacheFile(_bucketMarker(entry), '');
+      }
+    }
+    await writeCacheFile(marker, '');
   }
 
   File _bucketMarker(Directory bucket) => File(
@@ -699,11 +745,10 @@ class EnvelopeCache {
       if (e is CachePermissionException) {
         // Still a miss, but logged with its stack so an unwritable cache is
         // not mistaken for a corrupt entry.
-        developer.log(
+        logCacheFailure(
           'Envelope cache permissions failed',
-          name: 'cache',
-          error: redactDiagnostic(e),
-          stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
+          error: e,
+          stackTrace: stackTrace,
         );
       }
       lease.ensureOpen();

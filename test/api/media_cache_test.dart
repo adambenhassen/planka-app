@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:io' as io;
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:file/file.dart' as file;
@@ -10,6 +9,7 @@ import 'package:file/file.dart' as fs;
 import 'package:file/local.dart' as local;
 import 'package:file/memory.dart' as file_memory;
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
@@ -167,6 +167,17 @@ class _ImageKeyGate {
 
 class _PendingImageStreamCompleter extends ImageStreamCompleter {}
 
+/// A test root outside the shared temporary directory. Caches refuse a support
+/// directory under /tmp, so tests that mock the support directory must not
+/// create it there.
+Future<Directory> createCacheTestRoot(String prefix) async {
+  final base = Directory(
+    p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+  );
+  await base.create(recursive: true);
+  return base.createTemp(prefix);
+}
+
 /// An image cache whose metadata index and image namespace both live in a
 /// fresh support directory. [checks] records every permission check made on
 /// the index.
@@ -180,7 +191,7 @@ Future<
 >
 _indexReadinessFixture(String account) async {
   TestWidgetsFlutterBinding.ensureInitialized();
-  final root = await Directory.systemTemp.createTemp('media_readiness');
+  final root = await createCacheTestRoot('media_readiness');
   addTearDown(() => root.delete(recursive: true));
   final support = Directory(p.join(root.path, 'support'))..createSync();
   final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
@@ -267,7 +278,9 @@ class _TestFileServiceResponse implements FileServiceResponse {
   String get fileExtension => 'file';
 }
 
-/// Sends one chunk and then fails, like a download cut off mid-transfer.
+/// Sends a chunk and then fails, like a download cut off mid-transfer. The
+/// chunk is larger than the redaction window, which holds back its last
+/// 256 bytes, so some bytes reach the file before the failure.
 class _InterruptedFileService extends FileService {
   @override
   Future<FileServiceResponse> get(
@@ -279,7 +292,7 @@ class _InterruptedFileService extends FileService {
 class _InterruptedFileServiceResponse extends _TestFileServiceResponse {
   @override
   Stream<List<int>> get content async* {
-    yield [1, 2, 3];
+    yield List<int>.filled(1024, 0x61);
     throw SocketException('connection reset');
   }
 }
@@ -1397,7 +1410,7 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
-      final root = await Directory.systemTemp.createTemp('media_default_purge');
+      final root = await createCacheTestRoot('media_default_purge');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       final temporary = Directory(p.join(root.path, 'tmp'))..createSync();
@@ -1532,8 +1545,25 @@ void main() {
         };
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
 
       await expectLater(purgeLegacyLinuxImageCache(), completes);
+      // The failure is logged through debugPrint, which release builds keep.
+      expect(
+        messages,
+        contains(startsWith('legacy image cache purge incomplete')),
+      );
+      expect(locked.existsSync(), isTrue);
+
+      // The next launch retries the entry once it can be removed.
+      await Process.run('chmod', ['700', locked.path]);
+      await expectLater(purgeLegacyLinuxImageCache(), completes);
+      expect(legacy.existsSync(), isFalse);
     },
   );
 
@@ -1542,9 +1572,7 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
-      final root = await Directory.systemTemp.createTemp(
-        'media_metadata_modes',
-      );
+      final root = await createCacheTestRoot('media_metadata_modes');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       await Process.run('chmod', ['755', support.path]);
@@ -1585,7 +1613,7 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
-      final root = await Directory.systemTemp.createTemp('media_fresh_index');
+      final root = await createCacheTestRoot('media_fresh_index');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       await Process.run('chmod', ['755', support.path]);
@@ -1628,7 +1656,7 @@ void main() {
       // The host test run has no native sqflite plugin, so the metadata
       // database needs the FFI factory before CacheObjectProvider can open it.
       databaseFactory = databaseFactoryFfi;
-      final root = await Directory.systemTemp.createTemp('media_macos_index');
+      final root = await createCacheTestRoot('media_macos_index');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       await Process.run('chmod', ['755', support.path]);
@@ -1735,7 +1763,7 @@ void main() {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       databaseFactory = databaseFactoryFfi;
-      final root = await Directory.systemTemp.createTemp('media_index_chmod');
+      final root = await createCacheTestRoot('media_index_chmod');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -1762,7 +1790,9 @@ void main() {
       var denied = true;
       chmodProcess = (executable, arguments) async {
         final name = p.basename(arguments.last);
-        if (denied && (name.endsWith('.json') || name.endsWith('.db'))) {
+        // The index is published through a temporary sibling, so its chmod may
+        // name either the index or that temporary file.
+        if (denied && (name.contains('.json') || name.contains('.db'))) {
           return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
         }
         return realChmod(executable, arguments);
@@ -1788,7 +1818,7 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
-      final root = await Directory.systemTemp.createTemp('media_open_fail');
+      final root = await createCacheTestRoot('media_open_fail');
       addTearDown(() => root.delete(recursive: true));
       final support = Directory(p.join(root.path, 'support'))..createSync();
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -1986,6 +2016,156 @@ void main() {
   });
 
   test(
+    'a download after its namespace was removed owns a new owner-only namespace',
+    () async {
+      if (!Platform.isLinux) return;
+      const account = 'https://planka.example#recreated-namespace';
+      const first = 'https://planka.example/attachments/60/cover.png';
+      const second = 'https://planka.example/attachments/61/cover.png';
+      final fixture = await _indexReadinessFixture(account);
+      Future<File> fetch(String url) => fixture.cache
+          .forAccount(account)
+          .getSingleFile(url, key: plankaImageCacheKey(account, url));
+      await fetch(first);
+      fixture.namespace.deleteSync(recursive: true);
+
+      await fetch(second);
+
+      expect(FileStat.statSync(fixture.namespace.path).mode & 0x1FF, 0x1C0);
+      final cached = fixture.namespace.listSync().whereType<File>().where(
+        (entry) => !p.basename(entry.path).startsWith('.'),
+      );
+      expect(cached, hasLength(1));
+      expect(FileStat.statSync(cached.single.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'an image cache under the shared temporary directory is refused',
+    () async {
+      if (!Platform.isLinux) return;
+      const account = 'https://planka.example#shared-support';
+      const imageUrl = 'https://planka.example/attachments/70/cover.png';
+      final shared = Directory('/tmp/planka-shared-support-$pid');
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => shared.path,
+          'getTemporaryDirectory' => shared.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+
+      await expectLater(
+        cache
+            .forAccount(account)
+            .getSingleFile(
+              imageUrl,
+              key: plankaImageCacheKey(account, imageUrl),
+            ),
+        throwsA(isA<CacheOperationException>()),
+      );
+
+      // Nothing was opened, so there is nothing to dispose.
+      expect(shared.existsSync(), isFalse);
+    },
+  );
+
+  test('repeated denied downloads keep no descriptor or lease', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#denied-downloads';
+    final fixture = await _indexReadinessFixture(account);
+    final namespace = fixture.namespace;
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      final target = arguments.last;
+      final isCacheFile =
+          p.isWithin(namespace.path, target) &&
+          !p.basename(target).startsWith('.') &&
+          FileSystemEntity.typeSync(target) == FileSystemEntityType.file;
+      if (isCacheFile) {
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+    Future<void> attempt(int i) => expectLater(
+      fixture.cache
+          .forAccount(account)
+          .getSingleFile(
+            'https://planka.example/attachments/$i/cover.png',
+            key: plankaImageCacheKey(
+              account,
+              'https://planka.example/attachments/$i/cover.png',
+            ),
+          ),
+      throwsA(isA<CacheOperationException>()),
+    );
+    int openDescriptors() => Directory('/proc/self/fd').listSync().length;
+
+    await attempt(50);
+    final before = openDescriptors();
+    for (var i = 51; i <= 58; i++) {
+      await attempt(i);
+    }
+
+    expect(openDescriptors() - before, lessThan(3));
+    // A purge only completes once every admitted lease is released.
+    await fixture.cache
+        .purgeAccount(account)
+        .timeout(const Duration(seconds: 10));
+  });
+
+  test('a putFile whose chmod is denied leaves no populated file', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#put-denied';
+    const imageUrl = 'https://planka.example/attachments/42/cover.png';
+    final fixture = await _indexReadinessFixture(account);
+    final namespace = fixture.namespace;
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      final target = arguments.last;
+      final isCacheFile =
+          p.isWithin(namespace.path, target) &&
+          !p.basename(target).startsWith('.') &&
+          FileSystemEntity.typeSync(target) == FileSystemEntityType.file;
+      if (isCacheFile) {
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(
+      fixture.cache
+          .forAccount(account)
+          .putFile(
+            imageUrl,
+            Uint8List.fromList('media'.codeUnits),
+            key: plankaImageCacheKey(account, imageUrl),
+          ),
+      throwsA(isA<CacheOperationException>()),
+    );
+
+    final written = !namespace.existsSync()
+        ? <File>[]
+        : namespace
+              .listSync(recursive: true)
+              .whereType<File>()
+              .where((entry) => !p.basename(entry.path).startsWith('.'))
+              .toList();
+    expect(written.every((file) => file.lengthSync() == 0), isTrue);
+  });
+
+  test(
     'an interrupted download leaves its partial file owner-only',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
@@ -2020,6 +2200,7 @@ void main() {
           .where((entry) => !p.basename(entry.path).startsWith('.'))
           .toList();
       expect(partials, hasLength(1));
+      expect(partials.single.lengthSync(), greaterThan(0));
       expect(FileStat.statSync(partials.single.path).mode & 0x1FF, 0x180);
     },
   );

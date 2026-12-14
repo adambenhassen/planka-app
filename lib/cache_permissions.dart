@@ -1,6 +1,9 @@
 import 'dart:io';
 import 'dart:math';
 
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
 import 'security_redaction.dart';
 
 /// Owner-only permissions for the board and image caches.
@@ -12,6 +15,28 @@ import 'security_redaction.dart';
 /// Only Linux and macOS are restricted. Windows uses a different permission
 /// model, and iOS and Android keep their caches in app-private sandboxes.
 bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
+
+/// The application support directory that every cache lives under. On Linux
+/// path_provider honours XDG_DATA_HOME, which can point into the shared
+/// temporary directory. Every cache resolves its base here, so a shared
+/// location is refused for all of them rather than in one path only.
+Future<Directory> cacheSupportDirectory() async {
+  final support = await getApplicationSupportDirectory();
+  if (isSharedTemporaryPath(support.path)) {
+    throw CachePermissionException(
+      'Cache base ${redactDiagnostic(support.path)} is in a shared temporary '
+      'directory',
+    );
+  }
+  return support;
+}
+
+/// Whether [path] is the shared temporary directory or lies inside it. Other
+/// local users can write there, so no cache may live under it.
+bool isSharedTemporaryPath(String path) => const [
+  '/tmp',
+  '/var/tmp',
+].any((shared) => p.equals(shared, path) || p.isWithin(shared, path));
 
 /// A cache entry could not be made owner-only, or is not the kind of entry the
 /// cache expects. Readers treat it as a miss and log it with its stack.
@@ -31,16 +56,34 @@ Future<void> restrictCacheDirectory(String path) =>
 Future<void> restrictCacheFile(String path) =>
     _restrict(path, FileSystemEntityType.file, _ownerFileMode);
 
-/// Writes [contents] to [file], creating it owner-only when it does not exist
-/// and restricting it first when it already exists with another mode.
+/// Writes [contents] to [file] owner-only. The bytes go to a temporary sibling
+/// first, which is restricted and checked before it is renamed over [file].
+/// A failed chmod or write therefore never publishes a populated file at the
+/// default mode, and a file that disappears during the chmod is not recreated
+/// at the default mode by the write.
 Future<void> writeCacheFile(File file, String contents) async {
   if (!cachePermissionsApply) {
     await file.writeAsString(contents);
     return;
   }
-  if (!await file.exists()) await file.create();
-  await restrictCacheFile(file.path);
-  await file.writeAsString(contents);
+  final temporary = File(
+    '${file.path}.${DateTime.now().microsecondsSinceEpoch}'
+    '.${Random().nextInt(1 << 31)}.tmp',
+  );
+  try {
+    await temporary.writeAsString(contents);
+    await restrictCacheFile(temporary.path);
+    final mode = (await FileStat.stat(temporary.path)).mode & _permissionBits;
+    if (mode != _ownerFileMode) {
+      throw CachePermissionException(
+        'Cache file ${redactDiagnostic(file.path)} was not restricted',
+      );
+    }
+    await temporary.rename(file.path);
+  } catch (_) {
+    if (await temporary.exists()) await temporary.delete();
+    rethrow;
+  }
 }
 
 /// Restricts [root] and every directory and file beneath it. Symbolic links

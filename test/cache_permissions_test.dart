@@ -101,6 +101,42 @@ void main() {
     expect(File(index).existsSync(), isFalse);
   });
 
+  test('a denied chmod publishes no new marker', () async {
+    if (!posix) return;
+    final marker = File(p.join(root.path, '.owner-only'));
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    await expectLater(writeCacheFile(marker, ''), throwsA(isA<StateError>()));
+
+    expect(marker.existsSync(), isFalse);
+    expect(root.listSync().whereType<File>(), isEmpty);
+  });
+
+  test(
+    'a temporary file that disappears during chmod is not published',
+    () async {
+      if (!posix) return;
+      final target = File(p.join(root.path, 'vanishing-marker'));
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        File(arguments.last).deleteSync();
+        return ProcessResult(0, 1, '', 'chmod: No such file or directory');
+      };
+
+      await expectLater(
+        writeCacheFile(target, 'x'),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(target.existsSync(), isFalse);
+      expect(root.listSync().whereType<File>(), isEmpty);
+    },
+  );
+
   test(
     'a failed chmod names the path, the mode and the redacted stderr',
     () async {

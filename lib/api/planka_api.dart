@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:io' as io;
 
@@ -17,6 +16,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../cache_lifecycle.dart';
 import '../cache_permissions.dart';
+import '../cache_log.dart';
 import '../cache_purge.dart';
 import '../security_redaction.dart';
 import 'envelope.dart';
@@ -384,9 +384,8 @@ final _restrictedImageNamespaces = <String>{};
 /// Where the image cache lives. Linux used the shared temporary directory
 /// (`/tmp` unless TMPDIR is set), so it moves to application support there.
 /// macOS and mobile keep the per-user temporary directory they already use.
-Future<Directory> defaultImageCacheDirectory() => Platform.isLinux
-    ? getApplicationSupportDirectory()
-    : getTemporaryDirectory();
+Future<Directory> defaultImageCacheDirectory() =>
+    Platform.isLinux ? cacheSupportDirectory() : getTemporaryDirectory();
 
 /// Deletes image caches that earlier Linux builds wrote under [temporary].
 /// They are not migrated: the server is the source of truth, so images are
@@ -411,9 +410,10 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
         await entry.delete();
       }
     } catch (e, s) {
-      developer.log(
-        'legacy image cache entry not removed: ${redactDiagnostic(e)}',
-        name: 'cache',
+      logCacheFailure(
+        'legacy image cache entry not removed',
+        error: e,
+        stackTrace: s,
       );
       firstFailure ??= e;
       firstFailureStack ??= s;
@@ -436,14 +436,13 @@ Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
   try {
     await removeLegacyImageCache(await getTemporaryDirectory());
-  } catch (e) {
+  } catch (e, stackTrace) {
     // The exception's toString omits its cause, so log the redacted cause.
     final cause = e is CachePurgeException ? e : null;
-    developer.log(
-      'legacy image cache purge incomplete: '
-      '${cause?.cause ?? redactDiagnostic(e)}',
-      name: 'cache',
-      stackTrace: cause?.causeStackTrace,
+    logCacheFailure(
+      'legacy image cache purge incomplete',
+      error: cause?.cause ?? e,
+      stackTrace: cause?.causeStackTrace ?? stackTrace,
     );
   }
 }
@@ -1028,7 +1027,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   }
 
   Future<CacheInfoRepository> _createStore() async {
-    final support = await getApplicationSupportDirectory();
+    final support = await cacheSupportDirectory();
     await support.create(recursive: true);
     await restrictCacheDirectory(support.path);
     final index = p.join(
@@ -1068,11 +1067,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     } catch (_) {
       try {
         await store.close();
-      } catch (closeError) {
-        developer.log(
-          'cache index close failed after restriction: '
-          '${redactDiagnostic(closeError)}',
-          name: 'cache',
+      } catch (closeError, closeStack) {
+        logCacheFailure(
+          'cache index close failed after restriction',
+          error: closeError,
+          stackTrace: closeStack,
         );
       }
       rethrow;
@@ -1154,11 +1153,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     try {
       return await _openOnce(await _store);
     } catch (e, stackTrace) {
-      developer.log(
+      logCacheFailure(
         'cache index not opened',
-        name: 'cache',
-        error: redactDiagnostic(e),
-        stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
+        error: e,
+        stackTrace: stackTrace,
       );
       return false;
     }
@@ -1412,9 +1410,9 @@ CacheOperationException _cacheOperationFailure(
   StackTrace stackTrace,
 ) {
   final failure = CacheOperationException(operation, error, stackTrace);
-  developer.log(
-    'cache $operation failed: ${failure.cause}',
-    name: 'cache',
+  logCacheFailure(
+    'cache $operation failed',
+    error: failure.cause,
     stackTrace: failure.causeStackTrace,
   );
   return failure;
@@ -1988,7 +1986,6 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
   }) {
     final lease = _acquire();
     try {
-      final sink = delegate.openWrite(mode: mode, encoding: encoding);
       final path = delegate.path;
       // The file is owner-only before its first byte. A stream that fails
       // after one chunk never reaches close, so restricting only on close would
@@ -2000,17 +1997,17 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
           ready.then<void>(
             (_) {},
             onError: (Object error, StackTrace stackTrace) {
-              developer.log(
-                'cache file permissions not set: ${redactDiagnostic(error)}',
-                name: 'cache',
-                stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
+              logCacheFailure(
+                'cache file permissions not set',
+                error: error,
+                stackTrace: stackTrace,
               );
             },
           ),
         );
       }
       final consumer = _LifecycleSinkConsumer(
-        sink,
+        () => delegate.openWrite(mode: mode, encoding: encoding),
         lease,
         _lifecycle.removalTimeout,
         afterClose: () => restrictCacheFile(path),
@@ -2031,6 +2028,10 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     io.FileMode mode = io.FileMode.write,
     bool flush = false,
   }) => _withLease(() async {
+    // Owner-only before the first byte, as openWrite does. A chmod that fails
+    // after the bytes are written would leave a populated file at the default
+    // mode, and the namespace marker never sweeps it again.
+    if (cachePermissionsApply) await _prepareOwnerOnlyFile(delegate.path);
     final written = await delegate.writeAsBytes(
       bytes,
       mode: mode,
@@ -2057,16 +2058,17 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     io.FileMode mode = io.FileMode.write,
     Encoding encoding = utf8,
     bool flush = false,
-  }) => _withLease(
-    () async => wrap(
+  }) => _withLease(() async {
+    if (cachePermissionsApply) await _prepareOwnerOnlyFile(delegate.path);
+    return wrap(
       await delegate.writeAsString(
         contents,
         mode: mode,
         encoding: encoding,
         flush: flush,
       ),
-    ),
-  );
+    );
+  });
 
   @override
   void writeAsStringSync(
@@ -2088,14 +2090,17 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
 
 class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   _LifecycleSinkConsumer(
-    this._delegate,
+    this._openDelegate,
     this._lease,
     this._removalTimeout, {
     this.afterClose,
     this.ready,
   });
 
-  final io.IOSink _delegate;
+  // Opens the file only after setup has succeeded. A failed setup never opens
+  // the descriptor, so there is nothing to close and the lease is released.
+  final io.IOSink Function() _openDelegate;
+  Future<io.IOSink>? _opening;
   final AccountCacheLease _lease;
   final Duration _removalTimeout;
   // Runs after a successful close, for example to restrict the written file.
@@ -2116,12 +2121,25 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     _lease.onRemoval(_closeForRemoval);
   }
 
+  Future<io.IOSink> _sink() {
+    final existing = _opening;
+    if (existing != null) return existing;
+    final attempt = (ready ?? Future<void>.value()).then<io.IOSink>(
+      (_) => _openDelegate(),
+    );
+    _opening = attempt;
+    return attempt;
+  }
+
   Future<void> _releaseAfterDelegateDone() async {
-    try {
-      await _delegate.done;
-    } catch (_) {
-      // The delegate has still settled, even when it reports the same write
-      // failure as the owner sink.
+    final opening = _opening;
+    if (opening != null) {
+      try {
+        await (await opening).done;
+      } catch (_) {
+        // The delegate has still settled, even when it reports the same write
+        // failure as the owner sink.
+      }
     }
     _release();
   }
@@ -2142,8 +2160,16 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   }
 
   Future<void> _addStream(Stream<List<int>> stream) async {
-    await ready;
-    await _delegate.addStream(
+    final io.IOSink sink;
+    try {
+      sink = await _sink();
+    } catch (_) {
+      // Nothing was opened. The writer gets the error, and the pipe does not
+      // close this consumer after a failed add, so the lease is released here.
+      _release();
+      rethrow;
+    }
+    await sink.addStream(
       stream.map((chunk) {
         _lease.ensureOpen();
         return chunk;
@@ -2155,8 +2181,8 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   @override
   Future<void> close() async {
     try {
-      await ready;
-      await _delegate.close();
+      final sink = await _sink();
+      await sink.close();
       _lease.ensureOpen();
       await afterClose?.call();
     } finally {
@@ -2194,13 +2220,27 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   }
 
   Future<void> _closeDelegateForRemoval() async {
+    final opening = _opening;
+    if (opening == null) {
+      // Nothing was opened, so there is no descriptor to close.
+      _release();
+      return;
+    }
+    final io.IOSink delegate;
     try {
-      await _delegate.close();
+      delegate = await opening;
+    } catch (_) {
+      // Setup failed before the file was opened.
+      _release();
+      return;
+    }
+    try {
+      await delegate.close();
     } catch (_) {
       // A sink can report the close error through either close() or done. The
       // latter is the quiescence proof; do not release until it settles.
       try {
-        await _delegate.done.timeout(_removalTimeout);
+        await delegate.done.timeout(_removalTimeout);
       } on TimeoutException {
         _lease.reportRemovalFailure();
         return;
@@ -2261,8 +2301,17 @@ class _AccountDirectoryFileSystem implements FileSystem {
     // Permission setup happens in [directory], which requests await before the
     // cache library runs. Nothing here may throw a permission error: the
     // library does not catch failures from this call.
-    final directory = await this.directory;
-    if (canCreateDirectory) await directory.create(recursive: true);
+    var directory = await this.directory;
+    if (canCreateDirectory) {
+      if (!await directory.exists()) {
+        // The namespace was removed after it was prepared, for example by the
+        // OS clearing a temporary directory. Preparing it again restricts the
+        // new directory; creating it here would use the default mode.
+        _prepared = null;
+        directory = await this.directory;
+      }
+      await directory.create(recursive: true);
+    }
     return _LifecycleFile(
       directory.fileSystem,
       directory.childFile(safeName) as io.File,

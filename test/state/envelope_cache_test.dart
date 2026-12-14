@@ -315,6 +315,31 @@ void main() {
       expect(FileStat.statSync(intents.path).mode & 0x1FF, 0x1C0);
     },
   );
+  test('concurrent first reads walk a legacy root once', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    const account = 'https://planka.example#concurrentsweep';
+    final root = Directory('${dir.path}/envelope_cache');
+    final bucket = Directory(
+      '${root.path}/account-${sha256.convert(utf8.encode(account))}',
+    )..createSync(recursive: true);
+    File('${bucket.path}/legacy.json').writeAsStringSync('{}');
+    final checks = <String>[];
+    final realObserver = permissionCheckObserver;
+    addTearDown(() => permissionCheckObserver = realObserver);
+    permissionCheckObserver = checks.add;
+    final fresh = EnvelopeCache(
+      directory: dir,
+      lifecycle: AccountCacheLifecycle(),
+    );
+
+    await Future.wait([
+      for (var i = 0; i < 5; i++) fresh.get('$account-board-$i'),
+    ]);
+
+    expect(checks.where((path) => path == root.path), hasLength(1));
+    expect(checks.where((path) => path == bucket.path), isEmpty);
+  });
+
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
     final messages = <String>[];
