@@ -101,15 +101,20 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
 /// reachable, and in the owner-only file store otherwise.
 ///
 /// The keyring is authoritative for a key unless the file store holds a
-/// fallback marker for it. A fallback write or delete stores its file change,
-/// then records the marker, so the keyring copy is ignored until a launch with a
-/// reachable keyring reconciles the key. Markers hold key names only.
+/// fallback marker for it. A replace marker makes the file value replace the
+/// keyring copy. A merge marker makes the file value combine with the keyring
+/// copy. A fallback write or delete stores its file change, then its marker.
+/// Markers hold key names and their kind only.
+///
+/// A flag in the file store records that this profile's keyring has held
+/// account data. On a flagged profile, a key the launch has not read from the
+/// keyring never serves an unmarked file copy, and a fallback write to it is
+/// a merge marker.
 ///
 /// Each launch with a reachable keyring reconciles before reading. A marked
-/// file value moves into the keyring and is deleted only after it reads back
-/// equal. An unmarked file value is an upgrade when the keyring holds nothing
-/// for the key and stale otherwise. A failed step keeps the file and its marker,
-/// and the launch uses the file store.
+/// file value is applied first. An unmarked file value is an upgrade when the
+/// keyring holds nothing for the key and stale otherwise. A failed step keeps
+/// the file and its marker, and the launch uses the file store.
 class LinuxKeyringStore implements SecureKeyValueStore {
   /// Every key [AccountStore] writes.
   static const _storedKeys = [
@@ -121,15 +126,30 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Marker names share the file store with data keys, so no data key may use
   /// this prefix.
   static const _markerPrefix = 'fallback.';
+  static const _replaceKind = 'replace';
+  static const _mergeKind = 'merge';
+
+  /// Records that this profile's keyring has held account data.
+  static const _flagKey = 'keyringHeld';
 
   final SecureKeyValueStore _keyring;
   final SecureKeyValueStore _files;
   Future<void>? _migration;
   var _keyringActive = false;
 
+  /// Whether this profile is flagged. An unreadable flag counts as set.
+  var _flagged = false;
+
+  /// Whether the flag is known to be in the file store.
+  var _flagStored = false;
+
   /// Values this launch wrote or removed. Reads return them first, so a launch
   /// sees its own changes even when the keyring cannot confirm them.
   final _launchValues = <String, String?>{};
+
+  /// The keyring copy of each key this launch has read successfully. A read
+  /// that found no value is recorded as null.
+  final _keyringRead = <String, String?>{};
 
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
@@ -137,6 +157,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }) : assert(
          _storedKeys.every((key) => !key.startsWith(_markerPrefix)),
          'data keys must not use the marker prefix',
+       ),
+       assert(
+         !_storedKeys.contains(_flagKey) && !_flagKey.startsWith(_markerPrefix),
+         'the flag key must not collide with data or marker keys',
        ),
        _keyring = keyring,
        _files = files;
@@ -154,11 +178,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return _keyringActive;
   }
 
-  /// Probes the keyring before reconciling, so a keyring that is down does not
-  /// start the launch as keyring-active.
+  /// Reads the flag, then probes the keyring, so a keyring that is down does not
+  /// start the launch as keyring-active. The probe's value counts as a read.
   Future<void> _migrate() async {
+    _flagged = await _readFlag();
     try {
-      await _keyring.read(_storedKeys.first);
+      _keyringRead[_storedKeys.first] = await _keyring.read(_storedKeys.first);
     } on Exception catch (e) {
       _logFailure('probe', _storedKeys.first, e);
       _keyringActive = false;
@@ -167,15 +192,36 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     _keyringActive = await _reconcile();
   }
 
+  Future<bool> _readFlag() async {
+    try {
+      _flagStored = await _files.read(_flagKey) != null;
+      return _flagStored;
+    } on Exception catch (e) {
+      _logFailure('flag read', _flagKey, e);
+      return true;
+    }
+  }
+
+  /// Writes the flag before any value is held only in the keyring. Throws if
+  /// the file store cannot take it.
+  Future<void> _ensureFlag() async {
+    if (_flagStored) return;
+    await _files.write(_flagKey, 'true');
+    _flagStored = true;
+    _flagged = true;
+  }
+
   /// Returns false at the first failed step. The file and marker for that key
   /// stay, and the launch uses the file store.
   Future<bool> _reconcile() async {
     for (final key in _storedKeys) {
       try {
-        final marked = await _files.read(_markerKey(key)) != null;
+        final marker = await _files.read(_markerKey(key));
         final fileValue = await _files.read(key);
-        if (marked) {
-          if (!await _restoreMarked(key, fileValue)) return false;
+        if (marker == _mergeKind) {
+          if (!await _restoreMerged(key, fileValue)) return false;
+        } else if (marker != null) {
+          if (!await _restoreReplaced(key, fileValue)) return false;
         } else if (fileValue != null) {
           if (!await _adoptUnmarked(key, fileValue)) return false;
         }
@@ -187,27 +233,45 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return true;
   }
 
-  /// Moves a marked key's file value, or its absence, into the keyring. The
-  /// marker goes before the file, so a failure after the keyring check leaves
-  /// the file in place with its marker.
-  Future<bool> _restoreMarked(String key, String? fileValue) async {
+  /// Moves a replace-marked key's file value, or its absence, into the
+  /// keyring. The marker goes before the file, so a failure after the keyring
+  /// check leaves the file in place with its marker.
+  Future<bool> _restoreReplaced(String key, String? fileValue) async {
     if (fileValue == null) {
       await _keyring.delete(key);
       if (await _keyring.read(key) != null) return false;
     } else {
+      await _ensureFlag();
       await _keyring.write(key, fileValue);
       if (await _keyring.read(key) != fileValue) return false;
     }
+    _keyringRead[key] = fileValue;
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _files.delete(key);
-    _launchValues[key] = fileValue;
+    return true;
+  }
+
+  /// Combines a merge-marked file value with the keyring copy that this step
+  /// reads, then follows the replace path's order.
+  Future<bool> _restoreMerged(String key, String? fileValue) async {
+    final keyringValue = await _keyring.read(key);
+    _keyringRead[key] = keyringValue;
+    final combined = _combine(key, fileValue, keyringValue);
+    if (combined != null) {
+      await _ensureFlag();
+      await _keyring.write(key, combined);
+      if (await _keyring.read(key) != combined) return false;
+    }
+    _keyringRead[key] = combined;
+    await _files.delete(_markerKey(key));
+    if (fileValue != null) await _files.delete(key);
     return true;
   }
 
   /// An unmarked file value is stale when the keyring holds a value for the key,
   /// and an upgrade otherwise. A failed keyring read leaves the file unmarked:
   /// nothing was read or written, and a later launch can decide. A failed
-  /// upgrade write leaves a marker, so the file keeps its value.
+  /// upgrade write leaves a replace marker, so the file keeps its value.
   Future<bool> _adoptUnmarked(String key, String fileValue) async {
     final String? keyringValue;
     try {
@@ -216,25 +280,31 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _logFailure('reconcile read', key, e);
       return false;
     }
+    _keyringRead[key] = keyringValue;
     if (keyringValue != null) {
-      _launchValues[key] = keyringValue;
       await _deleteQuietly(_files, key);
       return true;
+    }
+    try {
+      await _ensureFlag();
+    } on Exception catch (e) {
+      _logFailure('flag write', key, e);
+      return false;
     }
     var keyringWritten = false;
     try {
       keyringWritten = true;
       await _keyring.write(key, fileValue);
       if (await _keyring.read(key) == fileValue) {
+        _keyringRead[key] = fileValue;
         await _deleteQuietly(_files, key);
-        _launchValues[key] = fileValue;
         return true;
       }
     } on Exception catch (e) {
       _logFailure('upgrade write', key, e);
     }
     try {
-      await _files.write(_markerKey(key), key);
+      await _files.write(_markerKey(key), _replaceKind);
     } on Exception catch (e) {
       _logFailure('upgrade marker', key, e);
       // Without a marker the keyring copy would win next launch. Remove only
@@ -244,24 +314,108 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return false;
   }
 
+  /// The value a merge marker leaves behind: the keyring copy and the file
+  /// value, combined per key. A missing side yields the other side.
+  static String? _combine(String key, String? fileValue, String? keyringValue) {
+    if (keyringValue == null) return fileValue;
+    if (fileValue == null) return keyringValue;
+    return switch (key) {
+      'accounts' => _mergeAccounts(keyringValue, fileValue),
+      'accountRemovalFailures' => _mergeRemovalFailures(
+        keyringValue,
+        fileValue,
+      ),
+      // currentAccountId: the file value wins.
+      _ => fileValue,
+    };
+  }
+
+  /// Every keyring account, then every file account not already listed. For
+  /// the same account id the file entry wins.
+  static String _mergeAccounts(String keyringJson, String fileJson) {
+    final keyring = _decodeAccounts(keyringJson);
+    final file = _decodeAccounts(fileJson);
+    final fileById = <String, Map<String, dynamic>>{
+      for (final account in file) _accountId(account): account,
+    };
+    final merged = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (final account in keyring) {
+      final id = _accountId(account);
+      if (seen.add(id)) merged.add(fileById[id] ?? account);
+    }
+    for (final account in file) {
+      final id = _accountId(account);
+      if (seen.add(id)) merged.add(fileById[id]!);
+    }
+    return jsonEncode(merged);
+  }
+
+  static List<Map<String, dynamic>> _decodeAccounts(String json) {
+    final decoded = jsonDecode(json);
+    if (decoded is! List || decoded.any((entry) => entry is! Map)) {
+      throw const FormatException('malformed account list');
+    }
+    return [
+      for (final entry in decoded) (entry as Map).cast<String, dynamic>(),
+    ];
+  }
+
+  static String _accountId(Map<String, dynamic> account) {
+    final serverUrl = account['serverUrl'];
+    final userId = account['userId'];
+    if (serverUrl is! String || userId is! String) {
+      throw const FormatException('malformed account entry');
+    }
+    return '$serverUrl#$userId';
+  }
+
+  static String _mergeRemovalFailures(String keyringJson, String fileJson) {
+    final ids = {
+      ..._decodeRemovalFailures(keyringJson),
+      ..._decodeRemovalFailures(fileJson),
+    }.toList()..sort();
+    return jsonEncode(ids);
+  }
+
+  static List<String> _decodeRemovalFailures(String json) {
+    final decoded = jsonDecode(json);
+    if (decoded is! List ||
+        decoded.any((entry) => entry is! String || entry.isEmpty)) {
+      throw const FormatException('malformed removal markers');
+    }
+    return decoded.cast<String>();
+  }
+
   @override
   Future<String?> read(String key) async {
     if (_launchValues.containsKey(key)) return _launchValues[key];
     if (await _keyringReady()) {
       try {
-        return await _keyring.read(key);
+        final value = await _keyring.read(key);
+        _keyringRead[key] = value;
+        return value;
       } on Exception catch (e) {
         _logFailure('read', key, e);
         _keyringActive = false;
       }
     }
+    return _readFromFiles(key);
+  }
+
+  /// A read while the keyring is not in use for this launch.
+  Future<String?> _readFromFiles(String key) async {
     final fileValue = await _files.read(key);
-    if (fileValue != null || await _files.read(_markerKey(key)) != null) {
-      return fileValue;
-    }
-    // Unmarked and absent from the file store, so the keyring still decides.
+    if (await _files.read(_markerKey(key)) != null) return fileValue;
+    if (_keyringRead.containsKey(key)) return _keyringRead[key];
+    // The keyring copy is unknown on a flagged profile, so an unmarked file
+    // copy is never served.
+    if (_flagged) return null;
+    if (fileValue != null) return fileValue;
     try {
-      return await _keyring.read(key);
+      final value = await _keyring.read(key);
+      _keyringRead[key] = value;
+      return value;
     } on Exception catch (e) {
       _logFailure('read', key, e);
       return null;
@@ -272,6 +426,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<void> write(String key, String value) async {
     if (await _keyringReady()) {
       try {
+        await _ensureFlag();
         await _keyring.write(key, value);
         _launchValues[key] = value;
         // The keyring holds the value, so a stale file copy that cannot be
@@ -307,14 +462,29 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     await _removeFromFiles(key, await _files.read(key));
   }
 
+  /// The marker kind for a fallback write or delete. An existing marker keeps
+  /// its kind until reconciliation clears it. On a flagged profile, a key the
+  /// launch has not read from the keyring is merged, and any other key replaces.
+  Future<String> _fallbackKind(String key) async {
+    final existing = await _files.read(_markerKey(key));
+    if (existing != null &&
+        (existing == _replaceKind || existing == _mergeKind)) {
+      return existing;
+    }
+    return _flagged && !_keyringRead.containsKey(key)
+        ? _mergeKind
+        : _replaceKind;
+  }
+
   /// A fallback write: the file change, then its marker. If the marker cannot
   /// be written, the previous file value is restored and the call fails, so
   /// reads in this launch still see the old value.
   Future<void> _writeToFiles(String key, String value) async {
+    final kind = await _fallbackKind(key);
     final previous = await _files.read(key);
     await _files.write(key, value);
     try {
-      await _files.write(_markerKey(key), key);
+      await _files.write(_markerKey(key), kind);
     } on Exception catch (e) {
       _logFailure('marker write', key, e);
       await _restoreFile(key, previous);
@@ -327,9 +497,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// stays until a launch with a reachable keyring reconciles it. If the marker
   /// cannot be written, the previous file value is restored and the call fails.
   Future<void> _removeFromFiles(String key, String? previous) async {
+    final kind = await _fallbackKind(key);
     await _files.delete(key);
     try {
-      await _files.write(_markerKey(key), key);
+      await _files.write(_markerKey(key), kind);
     } on Exception catch (e) {
       _logFailure('marker write', key, e);
       await _restoreFile(key, previous);
