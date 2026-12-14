@@ -1613,6 +1613,20 @@ void main() {
         ]);
       },
     );
+
+    test(
+      'a temporary file a crash left behind is removed before the next launch reads the profile',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        File('${dir.path}/accounts.tmp').writeAsStringSync(
+          jsonEncode([_userAccount('c', 'crash-token').toJson()]),
+        );
+
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(_fileExists(dir, 'accounts.tmp'), isFalse);
+      },
+    );
   });
 }
 

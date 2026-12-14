@@ -39,12 +39,26 @@ class FlutterSecureKeyValueStore implements SecureKeyValueStore {
 /// live without a keychain).
 class FileKeyValueStore implements SecureKeyValueStore {
   final Directory _dir;
+  Future<void>? _tidied;
   FileKeyValueStore(this._dir);
 
   File _fileFor(String key) => File('${_dir.path}/$key');
 
+  /// Removes the temporary files that an interrupted write left, once per
+  /// store, before its first operation. Such a file can hold a token, so it must
+  /// not outlive the write that created it.
+  Future<void> _tidy() => _tidied ??= _removeTemporaryFiles();
+
+  Future<void> _removeTemporaryFiles() async {
+    if (!await _dir.exists()) return;
+    await for (final entry in _dir.list()) {
+      if (entry is File && entry.path.endsWith('.tmp')) await entry.delete();
+    }
+  }
+
   @override
   Future<String?> read(String key) async {
+    await _tidy();
     final f = _fileFor(key);
     return f.existsSync() ? f.readAsString() : null;
   }
@@ -53,6 +67,7 @@ class FileKeyValueStore implements SecureKeyValueStore {
   /// part way leaves the previous value intact.
   @override
   Future<void> write(String key, String value) async {
+    await _tidy();
     await _dir.create(recursive: true);
     _restrict(_dir.path, '700');
     final f = _fileFor(key);
@@ -73,6 +88,7 @@ class FileKeyValueStore implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) async {
+    await _tidy();
     final f = _fileFor(key);
     if (f.existsSync()) await f.delete();
   }
