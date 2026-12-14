@@ -204,6 +204,8 @@ void main() {
       find.textContaining('Opening attachments stays unavailable'),
       findsOneWidget,
     );
+    // The owner sees the message, not the exception's own text and path.
+    expect(find.textContaining('FileSystemException'), findsNothing);
     expect(api.savePaths, isEmpty);
   });
 

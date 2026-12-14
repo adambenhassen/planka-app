@@ -9,6 +9,16 @@ import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/attachment_copies.dart';
 
+// The lock holders below are child processes that take a POSIX fcntl lock.
+// Without python3 they cannot run, so those tests skip rather than error.
+final bool _python3Available = () {
+  try {
+    return Process.runSync('python3', ['--version']).exitCode == 0;
+  } on ProcessException {
+    return false;
+  }
+}();
+
 void main() {
   late Directory support;
   late Directory temp;
@@ -1503,14 +1513,60 @@ void main() {
       await copies().purgeStale();
       expect(stale.existsSync(), isFalse);
     },
-    skip: Platform.isWindows ? 'the child uses a POSIX fcntl lock' : false,
+    skip: Platform.isWindows
+        ? 'the child uses a POSIX fcntl lock'
+        : !_python3Available
+        ? 'needs python3 for the child process'
+        : false,
   );
+
+  // A run another process has not finished publishing for a day is abandoned.
+  // The mtime is set with touch -t, which GNU and BSD both accept.
+  String touchStamp(Duration ago) {
+    final t = DateTime.now().subtract(ago);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${t.year}${two(t.month)}${two(t.day)}${two(t.hour)}${two(t.minute)}';
+  }
+
+  test(
+    'an unpublished run left by a stopped launch is removed once it is old',
+    () async {
+      final root = runRoot()..createSync(recursive: true);
+      final old = Directory(p.join(root.path, 'run-unpublished-old'))
+        ..createSync();
+      File(p.join(old.path, '.lock')).createSync();
+      Process.runSync('touch', [
+        '-t',
+        touchStamp(const Duration(days: 2)),
+        old.path,
+      ]);
+
+      await copies().purgeStale();
+
+      expect(old.existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test('an unpublished run that is still young is left alone', () async {
+    final root = runRoot()..createSync(recursive: true);
+    final young = Directory(p.join(root.path, 'run-unpublished-new'))
+      ..createSync();
+    File(p.join(young.path, '.lock')).createSync();
+
+    await copies().purgeStale();
+
+    expect(young.existsSync(), isTrue);
+  });
 
   test(
     'purge waits for a purge another process is running',
     () async {
       // A real file lock held by another process: the child takes an fcntl
       // lock, the same kind the app takes, and releases it when stdin closes.
+      // The run purge takes the lock inside the copies root, so the holder must
+      // hold that one, not the one in the support directory.
+      runRoot().createSync(recursive: true);
       final holder = await Process.start('python3', [
         '-c',
         'import fcntl, sys\n'
@@ -1518,7 +1574,7 @@ void main() {
             'fcntl.lockf(f, fcntl.LOCK_EX)\n'
             'print("locked", flush=True)\n'
             'sys.stdin.read()\n',
-        p.join(support.path, '.attachment_purge.lock'),
+        p.join(runRoot().path, '.attachment_purge.lock'),
       ]);
       addTearDown(holder.kill);
       final locked = await holder.stdout
@@ -1532,8 +1588,11 @@ void main() {
       var finished = false;
       final purge = copy.purgeStale().then((_) => finished = true);
 
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      // Long enough that a purge which ignored the lock would have finished.
+      await Future<void>.delayed(const Duration(seconds: 2));
       expect(finished, isFalse);
+      // The run is still there while another process holds the root's lock.
+      expect(stale.existsSync(), isTrue);
 
       await holder.stdin.close();
       expect(await holder.exitCode, 0);
@@ -1544,11 +1603,15 @@ void main() {
       expect(File(path).existsSync(), isTrue);
       await copy.close();
     },
-    skip: Platform.isWindows ? 'the child uses a POSIX fcntl lock' : false,
+    skip: Platform.isWindows
+        ? 'the child uses a POSIX fcntl lock'
+        : !_python3Available
+        ? 'needs python3 for the child process'
+        : false,
   );
 
   test(
-    'two launches purging the same stale run do not fail each other',
+    'two purges of the same stale run in one process do not fail each other',
     () async {
       final stale = staleRun('raced');
       late AttachmentCopies second;
@@ -1557,8 +1620,10 @@ void main() {
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         deleteEntry: (entry) async {
-          // The second launch purges while this one is between releasing the
-          // run's lock and deleting it, so it finds the same run unlocked.
+          // The second purge is started from inside the first, so it queues
+          // behind it in this process. Contention across processes, on the root
+          // lock, is covered by 'purge waits for a purge another process is
+          // running'.
           secondPurge = second.purgeStale();
           await Future<void>.delayed(const Duration(milliseconds: 200));
           await entry.delete(recursive: true);

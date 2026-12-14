@@ -92,6 +92,9 @@ class AttachmentCopies {
   /// directory is removed by the next purge that finds it.
   static const _removingPrefix = 'removing-';
 
+  /// How long an unpublished run must go unchanged before a purge removes it.
+  static const _unpublishedRunAge = Duration(days: 1);
+
   /// The native handler that sets the backup attribute on a directory. The
   /// envelope cache uses the same handler, which accepts any directory.
   static const _backupChannel = MethodChannel(
@@ -161,8 +164,9 @@ class AttachmentCopies {
   ///
   /// A fallback that cannot be computed (HOME is unset) is returned as
   /// [fallbackError], not dropped. It may hide copies an earlier launch left
-  /// there, so a purge reports it, and copy creation names it when there is no
-  /// other private directory.
+  /// there, so the purge fails with it, and [prepare] refuses until HOME is set,
+  /// even when the support directory is private. Copy creation also names it
+  /// when no private directory is left.
   Future<({List<Directory> bases, Object? fallbackError})>
   _candidateBases() async {
     final support = await _supportDirectory();
@@ -582,9 +586,17 @@ class AttachmentCopies {
       }
       // Checked before the live set: a run registers itself in that set before
       // it is published, so a published run is always in one of them. No marker
-      // means the run is still being created; leave it.
+      // means the run is being created now, or a launch stopped before it could
+      // publish it. Creating a run takes moments, so a run unchanged for a day
+      // is the second case: it is removed rather than left to pile up.
       final readyPath = p.join(entry.path, _readyName);
-      if (await _typeOf(readyPath) == FileSystemEntityType.notFound) continue;
+      if (await _typeOf(readyPath) == FileSystemEntityType.notFound) {
+        if (await _unchangedFor(entry.path, _unpublishedRunAge) &&
+            await _isOwnTree(entry)) {
+          await _removeRun(entry, root, expected);
+        }
+        continue;
+      }
       if (!await _isOwnRegularFile(readyPath)) {
         unremovable.add(entry.path);
         continue;
@@ -613,21 +625,7 @@ class AttachmentCopies {
       }
       await lock.close();
       if (!await entry.exists()) continue;
-      await _assertUnchanged(root, expected);
-      // The run is renamed before any file is removed. A recursive delete can
-      // stop part way and remove the marker first; the `removing-` name is kept
-      // by the next purge instead, so the rest of the run is never skipped.
-      final removing = Directory(
-        p.join(root.path, '$_removingPrefix${p.basename(entry.path)}'),
-      );
-      try {
-        await entry.rename(removing.path);
-      } on FileSystemException catch (e) {
-        // The default app still has a copy open. It is removed at a later launch.
-        if (_isSharingViolation(e)) continue;
-        rethrow;
-      }
-      await _deleteRun(removing);
+      await _removeRun(entry, root, expected);
     }
     if (unremovable.isNotEmpty) {
       throw FileSystemException(
@@ -636,6 +634,38 @@ class AttachmentCopies {
         root.path,
       );
     }
+  }
+
+  /// Removes the run at [entry], which is under [root] (resolved to [expected]).
+  /// It is renamed out of the way before any file is removed, so a recursive
+  /// delete that stops part way cannot leave the marker behind.
+  Future<void> _removeRun(
+    Directory entry,
+    Directory root,
+    String expected,
+  ) async {
+    await _assertUnchanged(root, expected);
+    // The run is renamed before any file is removed. A recursive delete can
+    // stop part way and remove the marker first; the `removing-` name is kept
+    // by the next purge instead, so the rest of the run is never skipped.
+    final removing = Directory(
+      p.join(root.path, '$_removingPrefix${p.basename(entry.path)}'),
+    );
+    try {
+      await entry.rename(removing.path);
+    } on FileSystemException catch (e) {
+      // The default app still has a copy open. It is removed at a later launch.
+      if (_isSharingViolation(e)) return;
+      rethrow;
+    }
+    await _deleteRun(removing);
+  }
+
+  /// Whether [path] has not changed for at least [age]. Creating or removing an
+  /// entry in a directory changes its modification time.
+  static Future<bool> _unchangedFor(String path, Duration age) async {
+    final modified = (await FileStat.stat(path)).modified;
+    return DateTime.now().difference(modified) >= age;
   }
 
   /// Deletes a run directory. Copies the default app still has open are left

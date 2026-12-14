@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
@@ -196,7 +198,15 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     PlankaApi api,
     PlankaAttachment a,
   ) async {
-    final path = await ref.read(attachmentCopiesProvider).prepare(a.id, a.name);
+    final String path;
+    try {
+      path = await ref.read(attachmentCopiesProvider).prepare(a.id, a.name);
+    } on FileSystemException catch (e) {
+      // The message is for the owner and names what to fix. The raw error, with
+      // its path, goes to the log only.
+      debugPrint('attachment copies refused: ${redactDiagnostic(e)}');
+      throw ApiException(null, e.message);
+    }
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,
