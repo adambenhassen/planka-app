@@ -1640,18 +1640,15 @@ void main() {
   test(
     'a legacy image cache that cannot be deleted is reported, not swallowed',
     () async {
-      if (!Platform.isLinux) return;
-      final id = await Process.run('id', ['-u']);
-      if (id.stdout.toString().trim() == '0') return;
       final tmp = await Directory.systemTemp.createTemp('media_legacy_locked');
       addTearDown(() => tmp.delete(recursive: true));
       final sha = sha256.convert(utf8.encode('https://planka.example#locked'));
-      final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
-        ..createSync();
-      final locked = Directory(p.join(legacy.path, 'locked'))..createSync();
-      File(p.join(locked.path, 'image.bin')).writeAsStringSync('cached');
-      await Process.run('chmod', ['500', locked.path]);
-      addTearDown(() => Process.run('chmod', ['700', locked.path]));
+      Directory(p.join(tmp.path, 'planka-images-$sha')).createSync();
+      final realDelete = legacyEntryDelete;
+      addTearDown(() => legacyEntryDelete = realDelete);
+      legacyEntryDelete = (entry) async {
+        throw FileSystemException('delete denied', entry.path);
+      };
 
       await expectLater(
         removeLegacyImageCache(tmp),
@@ -1664,18 +1661,16 @@ void main() {
     'the startup legacy purge completes without throwing when a delete fails',
     () async {
       if (!Platform.isLinux) return;
-      final id = await Process.run('id', ['-u']);
-      if (id.stdout.toString().trim() == '0') return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final tmp = await Directory.systemTemp.createTemp('media_legacy_startup');
       addTearDown(() => tmp.delete(recursive: true));
       final sha = sha256.convert(utf8.encode('https://planka.example#startup'));
-      final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
-        ..createSync();
-      final locked = Directory(p.join(legacy.path, 'locked'))..createSync();
-      File(p.join(locked.path, 'image.bin')).writeAsStringSync('cached');
-      await Process.run('chmod', ['500', locked.path]);
-      addTearDown(() => Process.run('chmod', ['700', locked.path]));
+      Directory(p.join(tmp.path, 'planka-images-$sha')).createSync();
+      final realDelete = legacyEntryDelete;
+      addTearDown(() => legacyEntryDelete = realDelete);
+      legacyEntryDelete = (entry) async {
+        throw FileSystemException('delete denied', entry.path);
+      };
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -2010,6 +2005,55 @@ void main() {
 
       expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
       expect(created, greaterThan(1));
+    },
+  );
+
+  test(
+    'a fetch right after the manager is built keeps connections balanced',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_overlap_open');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      final stores = <JsonCacheInfoRepository>[];
+      final realFactory = indexStoreFactory;
+      addTearDown(() => indexStoreFactory = realFactory);
+      indexStoreFactory = (index) {
+        final store = JsonCacheInfoRepository.withFile(File(index));
+        stores.add(store);
+        return store;
+      };
+      const account = 'https://planka.example#overlap-open';
+      const imageUrl = 'https://planka.example/media/overlap-open.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+
+      final first = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      // Requested straight away, so it can share the library's first open
+      // rather than follow it. Either order must leave the counts balanced.
+      final fetched = await first
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(await fetched.readAsString(), 'media');
+      await first.dispose();
+
+      // Every counted connection was closed, so the last close flushed the
+      // index and a relaunch finds the entry.
+      expect(stores, hasLength(1));
+      expect(stores.single.openConnections, 0);
+      final relaunched = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(relaunched.dispose);
+      expect(
+        await relaunched
+            .forAccount(account)
+            .getFileFromCache(key, ignoreMemCache: true),
+        isNotNull,
+      );
     },
   );
 

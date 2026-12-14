@@ -124,6 +124,12 @@ class EnvelopeCache {
     return directory;
   }
 
+  /// Forgets the preparation of every root's bucket named [accountBucket]. The
+  /// buckets share one name under each root, so no root has to be listed here.
+  void _forgetPreparedBuckets(String accountBucket) {
+    _preparedBuckets.removeWhere((path) => p.basename(path) == accountBucket);
+  }
+
   /// Creates an account bucket owner-only. A bucket that this call creates is
   /// removed again when its restriction fails, so the next write creates it
   /// and retries the chmod. Otherwise a bucket left at the default mode would
@@ -515,16 +521,11 @@ class EnvelopeCache {
       final failClosedNamespace = Directory(
         '${directory.parent.path}/envelope_cache_fail_closed/account-${sha256.convert(utf8.encode(accountId))}',
       );
-      // The buckets are about to be removed, so the next write of any of them
-      // must check and restrict them again.
-      for (final bucket in [
-        namespace,
-        invalidationNamespace,
-        deletionIntentNamespace,
-        failClosedNamespace,
-      ]) {
-        _preparedBuckets.remove(bucket.path);
-      }
+      // The buckets are about to be removed, so the next write of any root must
+      // check and restrict them again.
+      _forgetPreparedBuckets(
+        'account-${sha256.convert(utf8.encode(accountId))}',
+      );
       try {
         if (await namespace.exists()) await namespace.delete(recursive: true);
       } catch (e, s) {
@@ -696,18 +697,30 @@ class EnvelopeCache {
         final invalidation = await _invalidationFile(key);
         if (await invalidation.exists()) await invalidation.delete();
         invalidationCleared = true;
-      } catch (_) {
+      } catch (clearError, clearStack) {
         // Leaving an invalidation marker in place is fail-closed: a fresh
         // result may be cached for a later retry, but it will not make a
-        // previously invalidated fallback readable.
+        // previously invalidated fallback readable. Logged, so a marker that
+        // never clears is not mistaken for an ordinary miss.
+        logCacheFailure(
+          'Envelope cache invalidation marker not cleared',
+          error: clearError,
+          stackTrace: clearStack,
+        );
       }
       if (invalidationCleared) {
         try {
           final intent = await _deletionIntentFile(key);
           if (await intent.exists()) await intent.delete();
-        } catch (_) {
+        } catch (clearError, clearStack) {
           // A pending delete intent is also fail-closed until it can be
-          // removed by a later successful cache write or delete.
+          // removed by a later successful cache write or delete. Logged for the
+          // same reason as the invalidation marker.
+          logCacheFailure(
+            'Envelope cache delete intent not cleared',
+            error: clearError,
+            stackTrace: clearStack,
+          );
         }
       }
     } catch (e, stackTrace) {

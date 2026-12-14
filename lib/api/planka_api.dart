@@ -387,6 +387,21 @@ final _restrictedImageNamespaces = <String>{};
 Future<Directory> defaultImageCacheDirectory() =>
     Platform.isLinux ? cacheSupportDirectory() : getTemporaryDirectory();
 
+/// Removes one legacy entry. Tests replace it to make a removal fail, which
+/// root or non-root users cannot do reliably with permissions alone.
+Future<void> Function(FileSystemEntity entry) legacyEntryDelete =
+    _deleteLegacyEntry;
+
+Future<void> _deleteLegacyEntry(FileSystemEntity entry) async {
+  if (entry is Link) {
+    await entry.delete();
+  } else if (entry is Directory) {
+    await entry.delete(recursive: true);
+  } else if (entry is File) {
+    await entry.delete();
+  }
+}
+
 /// Deletes image caches that earlier Linux builds wrote under [temporary].
 /// They are not migrated: the server is the source of truth, so images are
 /// fetched again. Links are removed, never followed, because the temporary
@@ -402,13 +417,7 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
   await for (final entry in temporary.list(followLinks: false)) {
     if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
     try {
-      if (entry is Link) {
-        await entry.delete();
-      } else if (entry is Directory) {
-        await entry.delete(recursive: true);
-      } else if (entry is File) {
-        await entry.delete();
-      }
+      await legacyEntryDelete(entry);
     } catch (e, s) {
       logCacheFailure(
         'legacy image cache entry not removed',
@@ -1001,6 +1010,19 @@ CacheInfoRepository Function(String index) indexStoreFactory = (index) {
   return JsonCacheInfoRepository.withFile(File(index));
 };
 
+/// Where the owner-only index stands. A failed open is not a state of its own:
+/// it is discarded at once, so the next request starts again from [absent].
+enum _IndexPhase {
+  /// No store exists. The next request creates one.
+  absent,
+
+  /// A store exists and holds no connection.
+  idle,
+
+  /// A library connection is held, and the index is restricted for it.
+  open,
+}
+
 /// Metadata store for the default image cache on Linux and macOS.
 ///
 /// flutter_cache_manager keeps its index in the application support directory
@@ -1019,9 +1041,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   String? _index;
   CacheInfoRepository? _repository;
   Future<CacheInfoRepository>? _storeFuture;
-  // True while this repository holds a library connection it opened with the
-  // index restricted, so a request can use the store without reopening it.
-  var _connected = false;
+  // The only state that says whether a connection is held. Changed through
+  // [_moveTo], which also clears the fields that belong to the new phase.
+  var _phase = _IndexPhase.absent;
   // The open in progress, shared so that it runs once. Cleared when it settles.
   Future<bool>? _opening;
   // Completes once the index is restricted for the open connection. Requests
@@ -1060,6 +1082,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     }
     final store = indexStoreFactory(index);
     _repository = store;
+    _moveTo(_IndexPhase.idle);
     return store;
   }
 
@@ -1075,6 +1098,8 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// fails, [store] is discarded instead of reused: a store whose open threw
   /// can leave its own connection pending, so a later open would wait forever.
   Future<bool> _connect(CacheInfoRepository store) async {
+    // A connection already held stays held if this open's restriction fails.
+    final wasOpen = _connected;
     final bool opened;
     try {
       opened = await store.open();
@@ -1094,20 +1119,35 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
           stackTrace: closeStack,
         );
       }
+      if (!wasOpen) _moveTo(_IndexPhase.idle);
       rethrow;
     }
-    _connected = true;
+    _moveTo(_IndexPhase.open);
     return opened;
   }
+
+  /// The only place the phase changes. The readiness memo describes the
+  /// connection it was made for, so giving that connection up ends it. Going
+  /// back to [_IndexPhase.absent] also forgets the store. A store created while
+  /// a request is preparing does not end that request's memo.
+  void _moveTo(_IndexPhase phase) {
+    final leavingOpen =
+        _phase == _IndexPhase.open && phase != _IndexPhase.open;
+    _phase = phase;
+    if (phase == _IndexPhase.absent) {
+      _repository = null;
+      _storeFuture = null;
+    }
+    if (phase == _IndexPhase.absent || leavingOpen) _ready = null;
+  }
+
+  bool get _connected => _phase == _IndexPhase.open;
 
   /// Forgets [store] after its open failed. The next request creates a new
   /// store, so a failure that was fixed in the meantime does not stick.
   void _discard(CacheInfoRepository store) {
     if (!identical(_repository, store)) return;
-    _repository = null;
-    _storeFuture = null;
-    _connected = false;
-    _ready = null;
+    _moveTo(_IndexPhase.absent);
   }
 
   /// Throws unless the index can be used owner-only. Every request admitted to
@@ -1226,10 +1266,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> close() async {
     final closed = await (await _store).close();
     // The library reports true only when this was the last connection.
-    if (closed) {
-      _connected = false;
-      _ready = null;
-    }
+    if (closed) _moveTo(_IndexPhase.idle);
     await _restrictIndex();
     return closed;
   }
@@ -2147,7 +2184,16 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     unawaited(
       owner.done.then<void>(
         (_) => _releaseAfterDelegateDone(),
-        onError: (Object _, StackTrace _) => _releaseAfterDelegateDone(),
+        onError: (Object error, StackTrace stackTrace) {
+          // The writer normally receives this error too. Log it here as well,
+          // so a write that nobody awaits still leaves a record.
+          logCacheFailure(
+            'cache write did not settle',
+            error: error,
+            stackTrace: stackTrace,
+          );
+          return _releaseAfterDelegateDone();
+        },
       ),
     );
     _lease.onRemoval(_closeForRemoval);
@@ -2171,9 +2217,14 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     if (opening != null) {
       try {
         await (await opening).done;
-      } catch (_) {
-        // The delegate has still settled, even when it reports the same write
-        // failure as the owner sink.
+      } catch (error, stackTrace) {
+        // The delegate has still settled. The failure is logged here, because
+        // the owner sink may not have been awaited by anyone.
+        logCacheFailure(
+          'cache delegate reported a failed write',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
     }
     _release();
@@ -2236,9 +2287,14 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
         // until this admitted operation settles and the delegate is closed.
         unawaited(_finishAfterActive(active));
         return;
-      } catch (_) {
+      } catch (error, stackTrace) {
         // The underlying add/flush operation has settled with an error. Its
         // future is the quiescence proof, so close the sink before releasing.
+        logCacheFailure(
+          'cache write failed before removal',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
     }
     await _closeDelegateForRemoval();
@@ -2247,9 +2303,14 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   Future<void> _finishAfterActive(Future<void> active) async {
     try {
       await active;
-    } catch (_) {
+    } catch (error, stackTrace) {
       // A failed write is settled; the delegate still needs closing before
-      // this lease can be released.
+      // this lease can be released. Nothing else would record it.
+      logCacheFailure(
+        'cache write failed after removal timed out',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
     await _closeDelegateForRemoval();
   }
@@ -2278,16 +2339,26 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
     }
     try {
       await delegate.close();
-    } catch (_) {
+    } catch (error, stackTrace) {
       // A sink can report the close error through either close() or done. The
       // latter is the quiescence proof; do not release until it settles.
+      logCacheFailure(
+        'cache file close failed during removal',
+        error: error,
+        stackTrace: stackTrace,
+      );
       try {
         await delegate.done.timeout(_removalTimeout);
       } on TimeoutException {
         _lease.reportRemovalFailure();
         return;
-      } catch (_) {
+      } catch (doneError, doneStack) {
         // An errored done future still proves that the delegate is settled.
+        logCacheFailure(
+          'cache file reported a failed close',
+          error: doneError,
+          stackTrace: doneStack,
+        );
       }
     }
     _release();

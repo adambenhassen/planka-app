@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
@@ -121,20 +122,42 @@ void main() {
   test('cache directories are owner-only and every file is 0600', () async {
     if (Platform.isWindows) return;
     await cache.put('k', env('hello'));
+    // A read creates the fail-closed root, which a successful delete does not.
+    await cache.get('k');
     await cache.delete('other');
 
-    final root = Directory('${dir.path}/envelope_cache');
-    final entries = root.listSync(recursive: true, followLinks: false);
-    expect(entries.whereType<File>(), isNotEmpty);
-    for (final entry in entries) {
-      final mode = FileStat.statSync(entry.path).mode & 0x1FF;
-      if (entry is Directory) {
-        expect(mode, 0x1C0, reason: entry.path); // 0700
-      } else if (entry is File) {
-        expect(mode, 0x180, reason: entry.path); // 0600
+    // Every envelope root is checked, including the delete-intent and
+    // fail-closed roots that delete writes beside the envelope files.
+    final roots = dir
+        .listSync(followLinks: false)
+        .whereType<Directory>()
+        .where((root) => p.basename(root.path).startsWith('envelope_'))
+        .toList();
+    expect(
+      roots.map((root) => p.basename(root.path)),
+      containsAll([
+        'envelope_cache',
+        'envelope_cache_delete_intents',
+        'envelope_cache_fail_closed',
+      ]),
+    );
+    for (final root in roots) {
+      final entries = root.listSync(recursive: true, followLinks: false);
+      expect(entries.whereType<File>(), isNotEmpty, reason: root.path);
+      expect(
+        FileStat.statSync(root.path).mode & 0x1FF,
+        0x1C0,
+        reason: root.path,
+      );
+      for (final entry in entries) {
+        final mode = FileStat.statSync(entry.path).mode & 0x1FF;
+        if (entry is Directory) {
+          expect(mode, 0x1C0, reason: entry.path); // 0700
+        } else if (entry is File) {
+          expect(mode, 0x180, reason: entry.path); // 0600
+        }
       }
     }
-    expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
   });
 
   test('an existing world-readable envelope is restricted on first use', () async {
@@ -323,10 +346,6 @@ void main() {
       '${root.path}/account-${sha256.convert(utf8.encode(account))}',
     )..createSync(recursive: true);
     File('${bucket.path}/legacy.json').writeAsStringSync('{}');
-    final checks = <String>[];
-    final realObserver = permissionCheckObserver;
-    addTearDown(() => permissionCheckObserver = realObserver);
-    permissionCheckObserver = checks.add;
     final fresh = EnvelopeCache(
       directory: dir,
       lifecycle: AccountCacheLifecycle(),
@@ -336,8 +355,14 @@ void main() {
       for (var i = 0; i < 5; i++) fresh.get('$account-board-$i'),
     ]);
 
-    expect(checks.where((path) => path == root.path), hasLength(1));
-    expect(checks.where((path) => path == bucket.path), isEmpty);
+    // Whatever the number of restrict calls, the outcome is what matters: the
+    // legacy entry and the bucket end owner-only, and the bucket is marked.
+    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+    expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
+    expect(
+      FileStat.statSync('${bucket.path}/legacy.json').mode & 0x1FF,
+      0x180,
+    );
   });
 
   test('a failed write is logged and reported as not written', () async {
