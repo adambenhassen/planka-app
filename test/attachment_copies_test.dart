@@ -1591,14 +1591,57 @@ void main() {
     await expectLater(
       copy.prepare('a1', 'report.pdf'),
       throwsA(
-        isA<FileSystemException>().having(
-          (e) => e.message,
-          'message',
-          contains('lock failed'),
-        ),
+        isA<FileSystemException>()
+            .having((e) => e.message, 'message', contains('lock failed'))
+            // The error has no path, so the refusal names the cause, not a
+            // blank path.
+            .having(
+              (e) => e.message,
+              'message',
+              contains('the cause above is fixed'),
+            )
+            .having(
+              (e) => e.message,
+              'message',
+              isNot(contains('until  is fixed')),
+            )
+            .having((e) => e.path, 'path', isNull),
       ),
     );
     expect(stale.existsSync(), isTrue);
+  });
+
+  test('an identical cause from two cleanups is named once', () async {
+    staleRun('broken-twice');
+    File(p.join(temp.path, 'planka-1-report.pdf')).writeAsStringSync('pdf');
+    final copy = AttachmentCopies(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      // The run purge fails on its lock, and the legacy scan fails on a
+      // delete, both with the same message.
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Bad file descriptor', 9),
+      ),
+      deleteEntry: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Bad file descriptor', 9),
+      ),
+    );
+
+    await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => RegExp('lock failed').allMatches(e.message).length,
+          'times the cause is named',
+          1,
+        ),
+      ),
+    );
   });
 
   test('on iOS the copies root is excluded from backup', () async {
