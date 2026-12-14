@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -135,6 +136,9 @@ class EnvelopeCache {
     if (_preparedBuckets.contains(directory.path)) return Future<void>.value();
     final creation = _directoryCreations.then((_) async {
       if (await directory.exists()) {
+        // An existing bucket may have been left at the default mode by an
+        // earlier build or a failed restriction, so it is restricted here too.
+        await restrictCacheDirectory(directory.path);
         _preparedBuckets.add(directory.path);
         return;
       }
@@ -142,8 +146,16 @@ class EnvelopeCache {
       try {
         await restrictCacheDirectory(directory.path);
       } catch (_) {
-        // The bucket is empty, so this removes only the directory just made.
-        await directory.delete();
+        // delete() only removes an empty directory, so this removes just the
+        // bucket made here. If it cannot, the next write restricts it instead.
+        try {
+          await directory.delete();
+        } catch (deleteError) {
+          debugPrint(
+            'Envelope cache bucket cleanup failed: '
+            '${redactDiagnostic(deleteError)}',
+          );
+        }
         rethrow;
       }
       _preparedBuckets.add(directory.path);
@@ -651,9 +663,19 @@ class EnvelopeCache {
       );
       lease.ensureOpen();
       return env;
-    } catch (e) {
+    } catch (e, stackTrace) {
       if (e is AccountCacheClosedException) rethrow;
       debugPrint('Envelope cache read failed: ${redactDiagnostic(e)}');
+      if (e is CachePermissionException) {
+        // Still a miss, but logged with its stack so an unwritable cache is
+        // not mistaken for a corrupt entry.
+        developer.log(
+          'Envelope cache permissions failed',
+          name: 'cache',
+          error: redactDiagnostic(e),
+          stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
+        );
+      }
       lease.ensureOpen();
       return null; // Corrupt or unreadable cache entry — treat as a miss.
     }

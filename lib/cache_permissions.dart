@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:math';
 
+import 'security_redaction.dart';
+
 /// Owner-only permissions for the board and image caches.
 ///
 /// Dart's stdlib cannot create a file or directory with a mode, so the mode is
@@ -10,6 +12,12 @@ import 'dart:math';
 /// Only Linux and macOS are restricted. Windows uses a different permission
 /// model, and iOS and Android keep their caches in app-private sandboxes.
 bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
+
+/// A cache entry could not be made owner-only, or is not the kind of entry the
+/// cache expects. Readers treat it as a miss and log it with its stack.
+class CachePermissionException extends StateError {
+  CachePermissionException(super.message);
+}
 
 const _ownerDirectoryMode = 0x1C0; // 0700
 const _ownerFileMode = 0x180; // 0600
@@ -81,7 +89,7 @@ Future<void> _restrictAll(
     final type = await FileSystemEntity.type(path, followLinks: false);
     if (type == FileSystemEntityType.notFound) continue;
     if (type != expected) {
-      throw StateError('Cache entry is not the expected type');
+      throw _unexpectedType(path, expected);
     }
     if ((await FileStat.stat(path)).mode & _permissionBits != mode) {
       stale.add(path);
@@ -107,7 +115,7 @@ Future<void> _restrict(
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
   if (type != expected) {
-    throw StateError('Cache entry is not the expected type');
+    throw _unexpectedType(path, expected);
   }
   if ((await FileStat.stat(path)).mode & _permissionBits == mode) return;
   await _chmod([path], expected, mode);
@@ -133,10 +141,22 @@ Future<void> _chmod(
   if (result.exitCode == 0) return;
   for (final path in paths) {
     if (!await _isRestricted(path, expected, mode)) {
-      throw StateError('Cache permissions could not be restricted');
+      throw CachePermissionException(
+        'Cache permissions could not be restricted: '
+        '${redactDiagnostic(path)} to ${mode.toRadixString(8)}: '
+        '${redactDiagnostic(result.stderr)}',
+      );
     }
   }
 }
+
+CachePermissionException _unexpectedType(
+  String path,
+  FileSystemEntityType expected,
+) => CachePermissionException(
+  'Cache entry ${redactDiagnostic(path)} is not a '
+  '${expected == FileSystemEntityType.directory ? 'directory' : 'file'}',
+);
 
 Future<bool> _isRestricted(
   String path,

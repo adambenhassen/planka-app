@@ -1066,7 +1066,15 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     try {
       await _restrictIndex();
     } catch (_) {
-      await store.close();
+      try {
+        await store.close();
+      } catch (closeError) {
+        developer.log(
+          'cache index close failed after restriction: '
+          '${redactDiagnostic(closeError)}',
+          name: 'cache',
+        );
+      }
       rethrow;
     }
     _connected = true;
@@ -1145,10 +1153,12 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> open() async {
     try {
       return await _openOnce(await _store);
-    } catch (e) {
+    } catch (e, stackTrace) {
       developer.log(
-        'cache index not opened: ${redactDiagnostic(e)}',
+        'cache index not opened',
         name: 'cache',
+        error: redactDiagnostic(e),
+        stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
       );
       return false;
     }
@@ -1394,6 +1404,22 @@ class _TrackedCacheOperation {
 
 final Object _cacheOperationZoneKey = Object();
 
+/// Logs a backend failure with its redacted cause and stack, then returns the
+/// exception callers receive. The exception keeps the same redacted cause.
+CacheOperationException _cacheOperationFailure(
+  String operation,
+  Object error,
+  StackTrace stackTrace,
+) {
+  final failure = CacheOperationException(operation, error, stackTrace);
+  developer.log(
+    'cache $operation failed: ${failure.cause}',
+    name: 'cache',
+    stackTrace: failure.causeStackTrace,
+  );
+  return failure;
+}
+
 /// A per-account view over a cache backend. Every operation is admitted by the
 /// shared lifecycle, including operations started through a handle retained by
 /// a widget before account removal began.
@@ -1497,9 +1523,9 @@ class _AccountCacheHandle implements BaseCacheManager {
         await _settleBackend(backendOperation);
         lease.ensureOpen();
         return result;
-      } catch (e) {
+      } catch (e, stackTrace) {
         if (e is AccountCacheClosedException) rethrow;
-        throw CacheOperationException(operation);
+        throw _cacheOperationFailure(operation, e, stackTrace);
       }
     } finally {
       lease.release();
@@ -1580,7 +1606,7 @@ class _AccountCacheHandle implements BaseCacheManager {
             controller.addError(
               lease.wasClosed
                   ? AccountCacheClosedException()
-                  : CacheOperationException(operation),
+                  : _cacheOperationFailure(operation, error, stackTrace),
             );
           },
           onDone: () async {
@@ -1596,10 +1622,8 @@ class _AccountCacheHandle implements BaseCacheManager {
             } catch (error, stackTrace) {
               settlementError = error is CacheOperationException
                   ? error
-                  : CacheOperationException(operation);
-              settlementStack = error is CacheOperationException
-                  ? stackTrace
-                  : StackTrace.current;
+                  : _cacheOperationFailure(operation, error, stackTrace);
+              settlementStack = stackTrace;
             }
             if (settlementError != null && !sourceFailed) {
               bufferedFileInfos.clear();
@@ -1969,12 +1993,21 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
       // The file is owner-only before its first byte. A stream that fails
       // after one chunk never reaches close, so restricting only on close would
       // leave the partial download at the default mode.
-      final ready = cachePermissionsApply
-          ? _prepareOwnerOnlyFile(path)
-          : null;
+      final ready = cachePermissionsApply ? _prepareOwnerOnlyFile(path) : null;
       if (ready != null) {
         // Settled here too, so a failure that no write awaits is not unhandled.
-        unawaited(ready.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+        unawaited(
+          ready.then<void>(
+            (_) {},
+            onError: (Object error, StackTrace stackTrace) {
+              developer.log(
+                'cache file permissions not set: ${redactDiagnostic(error)}',
+                name: 'cache',
+                stackTrace: StackTrace.fromString(redactDiagnostic(stackTrace)),
+              );
+            },
+          ),
+        );
       }
       final consumer = _LifecycleSinkConsumer(
         sink,

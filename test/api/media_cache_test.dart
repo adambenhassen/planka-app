@@ -167,9 +167,17 @@ class _ImageKeyGate {
 
 class _PendingImageStreamCompleter extends ImageStreamCompleter {}
 
-/// An image cache whose metadata index lives in a fresh support directory.
-/// [checks] records every permission check made on that index.
-Future<({AccountImageCacheManager cache, String index, List<String> checks})>
+/// An image cache whose metadata index and image namespace both live in a
+/// fresh support directory. [checks] records every permission check made on
+/// the index.
+Future<
+  ({
+    AccountImageCacheManager cache,
+    String index,
+    List<String> checks,
+    Directory namespace,
+  })
+>
 _indexReadinessFixture(String account) async {
   TestWidgetsFlutterBinding.ensureInitialized();
   final root = await Directory.systemTemp.createTemp('media_readiness');
@@ -177,6 +185,7 @@ _indexReadinessFixture(String account) async {
   final support = Directory(p.join(root.path, 'support'))..createSync();
   final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
   final index = p.join(support.path, '$namespace.json');
+  final imageNamespace = Directory(p.join(support.path, namespace));
   const channel = MethodChannel('plugins.flutter.io/path_provider');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -199,7 +208,12 @@ _indexReadinessFixture(String account) async {
     fileService: _RecordingFileService(),
   );
   addTearDown(cache.dispose);
-  return (cache: cache, index: index, checks: checks);
+  return (
+    cache: cache,
+    index: index,
+    checks: checks,
+    namespace: imageNamespace,
+  );
 }
 
 /// Fails its first open the way sqflite does: the failed open leaves its own
@@ -1125,9 +1139,10 @@ void main() {
       addTearDown(cache.dispose);
       final key = plankaImageCacheKey(account, imageUrl);
       final handle = cache.forAccount(account);
+      final streamDone = Completer<void>();
       final subscription = handle
           .getFileStream(imageUrl, key: key)
-          .listen((_) {}, onError: (_) {});
+          .listen((_) {}, onError: (_) {}, onDone: () => streamDone.complete());
       addTearDown(subscription.cancel);
 
       await service.started.future;
@@ -1136,6 +1151,11 @@ void main() {
         throwsA(isA<CachePurgeException>()),
       );
       service.release.complete();
+      // The second purge retries under the same 20 ms removal timeout, so it
+      // must wait until the released transport has closed and released its
+      // lease. A slow machine can otherwise time out the retry.
+      await streamDone.future.timeout(const Duration(seconds: 10));
+      await Future<void>.delayed(Duration.zero);
       await lifecycle.generationRejected.future;
       await cache.purgeAccount(account);
 
@@ -1877,6 +1897,92 @@ void main() {
     await fetch('https://planka.example/attachments/31/cover.png');
 
     expect(fixture.checks.length, greaterThan(afterClose));
+  });
+
+  test(
+    'a purge fails while the index cannot be restricted, and a retry removes everything',
+    () async {
+      if (!Platform.isLinux) return;
+      const account = 'https://planka.example#purge-index';
+      const imageUrl = 'https://planka.example/attachments/40/cover.png';
+      final fixture = await _indexReadinessFixture(account);
+      final namespace = fixture.namespace;
+      List<File> cachedFiles() => !namespace.existsSync()
+          ? <File>[]
+          : namespace
+                .listSync(recursive: true)
+                .whereType<File>()
+                .where((entry) => !p.basename(entry.path).startsWith('.'))
+                .toList();
+      await fixture.cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+      final cached = cachedFiles();
+      expect(cached, hasLength(1));
+      // Widen the index so the purge has to restrict it, then refuse the chmod.
+      await Process.run('chmod', ['644', fixture.index]);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(fixture.index)) {
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      // A refused index must fail the purge, never pass as an empty index.
+      await expectLater(
+        fixture.cache.purgeAccount(account),
+        throwsA(
+          isA<CachePurgeException>().having(
+            (e) => e.cause,
+            'cause',
+            contains('index could not be opened'),
+          ),
+        ),
+      );
+
+      chmodProcess = realChmod;
+      await fixture.cache.purgeAccount(account);
+      expect(cachedFiles(), isEmpty);
+    },
+  );
+
+  test('a file whose owner-only setup fails never receives bytes', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#write-setup';
+    const imageUrl = 'https://planka.example/attachments/41/cover.png';
+    final fixture = await _indexReadinessFixture(account);
+    final namespace = fixture.namespace;
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      final target = arguments.last;
+      final isCacheFile =
+          p.isWithin(namespace.path, target) &&
+          !p.basename(target).startsWith('.') &&
+          FileSystemEntity.typeSync(target) == FileSystemEntityType.file;
+      if (isCacheFile) {
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(
+      fixture.cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl)),
+      throwsA(isA<CacheOperationException>()),
+    );
+
+    final written = !namespace.existsSync()
+        ? <File>[]
+        : namespace
+              .listSync(recursive: true)
+              .whereType<File>()
+              .where((entry) => !p.basename(entry.path).startsWith('.'))
+              .toList();
+    expect(written.every((file) => file.lengthSync() == 0), isTrue);
   });
 
   test(

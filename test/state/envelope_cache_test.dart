@@ -242,6 +242,37 @@ void main() {
     expect((await cache.get('$second-board'))!.item['name'], 'second');
   });
 
+  test(
+    'a bucket whose restriction and removal both fail is restricted by the next write',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#bucketretry';
+      final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
+      final bucket = Directory('${dir.path}/envelope_cache/$bucketName');
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      var failing = true;
+      chmodProcess = (executable, arguments) async {
+        if (failing && arguments.last.endsWith(bucketName)) {
+          // A file that appears during the failed restriction makes the bucket
+          // non-empty, so the cleanup delete fails as well.
+          File('${bucket.path}/late.json').writeAsStringSync('{}');
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      await cache.put('$account-board', env('first'));
+      expect(await cache.get('$account-board'), isNull);
+
+      failing = false;
+      await cache.put('$account-board', env('second'));
+
+      expect((await cache.get('$account-board'))!.item['name'], 'second');
+      expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+    },
+  );
+
   test('a purged bucket is restricted again when it is written', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     const account = 'https://planka.example#purged';

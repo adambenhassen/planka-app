@@ -29,27 +29,37 @@ class CachePurgeException implements Exception {
   };
 }
 
-/// A cache backend failed. The backend exception is intentionally not retained
-/// because it may contain a URL, header, or credential.
+/// A cache backend failed. The cause and its stack are kept only after
+/// redaction, because the backend exception may contain a URL, header, or
+/// credential. The redacted cause is logged where the failure is raised.
 class CacheOperationException implements Exception {
-  CacheOperationException(String operation)
-    : operation = switch (operation) {
-        'getSingleFile' ||
-        'getFile' ||
-        'getFileStream' ||
-        'downloadFile' ||
-        'getFileFromCache' ||
-        'getFileFromMemory' ||
-        'putFile' ||
-        'putFileStream' ||
-        'removeFile' ||
-        'emptyCache' ||
-        'dispose' ||
-        'fileService' => operation,
-        _ => 'cache',
-      };
+  CacheOperationException(
+    String operation, [
+    Object? cause,
+    StackTrace? causeStackTrace,
+  ]) : cause = cause == null ? null : redactDiagnostic(cause),
+       causeStackTrace = causeStackTrace == null
+           ? null
+           : StackTrace.fromString(redactDiagnostic(causeStackTrace)),
+       operation = switch (operation) {
+         'getSingleFile' ||
+         'getFile' ||
+         'getFileStream' ||
+         'downloadFile' ||
+         'getFileFromCache' ||
+         'getFileFromMemory' ||
+         'putFile' ||
+         'putFileStream' ||
+         'removeFile' ||
+         'emptyCache' ||
+         'dispose' ||
+         'fileService' => operation,
+         _ => 'cache',
+       };
 
   final String operation;
+  final String? cause;
+  final StackTrace? causeStackTrace;
 
   @override
   String toString() => 'CacheOperationException($operation)';

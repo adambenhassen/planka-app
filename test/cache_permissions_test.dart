@@ -101,6 +101,40 @@ void main() {
     expect(File(index).existsSync(), isFalse);
   });
 
+  test(
+    'a failed chmod names the path, the mode and the redacted stderr',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'named.json'))
+        ..writeAsStringSync('{}');
+      await Process.run('chmod', ['644', file.path]);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async => ProcessResult(
+        0,
+        1,
+        '',
+        'chmod: ${file.path}: Operation not permitted token=s3cretvalue',
+      );
+
+      await expectLater(
+        restrictCacheFile(file.path),
+        throwsA(
+          isA<CachePermissionException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains(file.path),
+              contains('600'),
+              contains('Operation not permitted'),
+              isNot(contains('s3cretvalue')),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
   test('a file removed before its chmod does not fail the restriction', () async {
     if (!posix) return;
     final file = File(p.join(root.path, 'vanishing.json'))
