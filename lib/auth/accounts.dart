@@ -217,22 +217,33 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// stay, and the launch uses the file store.
   Future<bool> _reconcile() async {
     for (final key in _storedKeys) {
-      try {
-        final marker = await _files.read(_markerKey(key));
-        final fileValue = await _files.read(key);
-        if (marker == _mergeKind) {
-          if (!await _restoreMerged(key, fileValue)) return false;
-        } else if (marker != null) {
-          if (!await _restoreReplaced(key, fileValue)) return false;
-        } else if (fileValue != null) {
-          if (!await _adoptUnmarked(key, fileValue)) return false;
-        }
-      } on Exception catch (e) {
-        _logFailure('reconcile', key, e);
-        return false;
-      }
+      if (await _reconcileKey(key)) continue;
+      // The file store answers this key for the rest of the launch, so a
+      // keyring read taken for it, including the probe's, is not relied on.
+      _keyringRead.remove(key);
+      return false;
     }
     return true;
+  }
+
+  Future<bool> _reconcileKey(String key) async {
+    try {
+      final marker = await _files.read(_markerKey(key));
+      final fileValue = await _files.read(key);
+      if (marker == _mergeKind) {
+        return await _restoreMerged(key, fileValue);
+      }
+      if (marker != null) {
+        return await _restoreReplaced(key, fileValue);
+      }
+      if (fileValue != null) {
+        return await _adoptUnmarked(key, fileValue);
+      }
+      return true;
+    } on Exception catch (e) {
+      _logFailure('reconcile', key, e);
+      return false;
+    }
   }
 
   /// Moves a replace-marked key's file value, or its absence, into the

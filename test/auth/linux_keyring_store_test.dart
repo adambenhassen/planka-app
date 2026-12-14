@@ -688,6 +688,29 @@ void main() {
     );
 
     test(
+      'a failed flag write keeps the existing file value when the keyring holds nothing',
+      () async {
+        await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
+        final keyring = _FakeKeyring();
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(FileKeyValueStore(dir), failWrite: {_flagFile}),
+          ),
+        );
+
+        expect(_tokens(await store.load()), ['file-token']);
+        expect(keyring.data.containsKey('accounts'), isFalse);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['file-token']);
+        expect(keyring.data['accounts'], contains('file-token'));
+        expect(_fileExists(dir, 'accounts'), isFalse);
+      },
+    );
+
+    test(
       'a platform keyring that throws an error at launch leaves the file store in use',
       () async {
         final store = AccountStore(
