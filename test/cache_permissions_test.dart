@@ -144,13 +144,15 @@ void main() {
   });
 
   test('the fallback is the data directory under HOME', () async {
+    // Not under the system temporary directory, which is shared on Linux.
+    final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');
     final realHome = homeDirectory;
     addTearDown(() => homeDirectory = realHome);
-    homeDirectory = () => root.path;
+    homeDirectory = () => home;
 
     final fallback = await cacheFallbackDirectory('planka');
 
-    expect(fallback.path, p.join(root.path, '.local', 'share', 'planka'));
+    expect(fallback.path, p.join(home, '.local', 'share', 'planka'));
   });
 
   test('the fallback fails without a home directory', () async {
