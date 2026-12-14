@@ -1029,12 +1029,7 @@ void main() {
       final copy = AttachmentCopies(
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
-        fallbackSupportDirectory: (_) async {
-          throw const FileSystemException(
-            'The HOME environment variable is not set, so there is no fallback '
-            'directory for attachment copies',
-          );
-        },
+        homeDirectory: () => null,
       );
 
       await expectLater(
@@ -1052,28 +1047,27 @@ void main() {
   );
 
   test(
-    'a shared support directory with no HOME names that cause in prepare',
+    'with HOME unset, prepare names HOME and not the support folder',
     () async {
       final shared = otherWritable('no-home');
+      final supportPath = p.join(shared.path, 'data');
       final copy = AttachmentCopies(
-        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        supportDirectory: () async => Directory(supportPath),
         temporaryDirectory: () async => temp,
-        fallbackSupportDirectory: (_) async {
-          throw const FileSystemException(
-            'The HOME environment variable is not set, so there is no fallback '
-            'directory for attachment copies',
-          );
-        },
+        homeDirectory: () => null,
       );
 
       await expectLater(
         copy.prepare('a1', 'report.pdf'),
         throwsA(
-          isA<FileSystemException>().having(
-            (e) => e.message,
-            'message',
-            contains('HOME environment variable is not set'),
-          ),
+          isA<FileSystemException>()
+              .having(
+                (e) => e.message,
+                'message',
+                contains('HOME environment variable is not set'),
+              )
+              .having((e) => e.message, 'message', isNot(contains(supportPath)))
+              .having((e) => e.path, 'path', isNull),
         ),
       );
     },
@@ -1114,6 +1108,21 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
+  // Runs [body] with debugPrint captured, and returns the lines it logged.
+  Future<List<String>> captureLogs(Future<void> Function() body) async {
+    final original = debugPrint;
+    final logs = <String>[];
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) logs.add(message);
+    };
+    try {
+      await body();
+    } finally {
+      debugPrint = original;
+    }
+    return logs;
+  }
+
   test(
     'a partial run whose removal also fails still raises the creation error',
     () async {
@@ -1140,13 +1149,69 @@ void main() {
         },
       );
 
-      await expectLater(
-        copy.prepare('a1', 'report.pdf'),
-        throwsA(
-          isA<FileSystemException>().having(
-            (e) => e.message,
-            'message',
-            contains('Operation not permitted'),
+      final logs = await captureLogs(() async {
+        await expectLater(
+          copy.prepare('a1', 'report.pdf'),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('Operation not permitted'),
+            ),
+          ),
+        );
+      });
+      // The failed removal is logged with the cleanup it belongs to.
+      expect(
+        logs,
+        anyElement(
+          allOf(
+            contains('attachment copies cleanup failed'),
+            contains('delete denied'),
+          ),
+        ),
+      );
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a partial run whose lock fails to close logs the close, and raises the creation error',
+    () async {
+      var lockDenied = false;
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        lockExclusive: (_) async {
+          lockDenied = true;
+          throw FileSystemException('lock denied', support.path);
+        },
+        // Only the close of the run's own lock fails, not the purge lock's.
+        closeLock: (lock) async {
+          await lock.close();
+          if (lockDenied) {
+            throw FileSystemException('close failed', support.path);
+          }
+        },
+      );
+
+      late Object raised;
+      final logs = await captureLogs(() async {
+        try {
+          await copy.prepare('a1', 'report.pdf');
+        } catch (e) {
+          raised = e;
+        }
+      });
+
+      expect(raised, isA<FileSystemException>());
+      expect((raised as FileSystemException).message, 'lock denied');
+      expect(
+        logs,
+        anyElement(
+          allOf(
+            contains('attachment copies cleanup failed'),
+            contains('close failed'),
           ),
         ),
       );
@@ -1203,13 +1268,24 @@ void main() {
         },
       );
 
-      await expectLater(
-        copy.purgeRuns(),
-        throwsA(
-          isA<FileSystemException>().having(
-            (e) => e.message,
-            'message',
-            'delete denied',
+      final logs = await captureLogs(() async {
+        await expectLater(
+          copy.purgeRuns(),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              'delete denied',
+            ),
+          ),
+        );
+      });
+      expect(
+        logs,
+        anyElement(
+          allOf(
+            contains('attachment copies cleanup failed'),
+            contains('close failed'),
           ),
         ),
       );

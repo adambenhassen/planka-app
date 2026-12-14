@@ -44,12 +44,17 @@ class AttachmentCopies {
     Future<void> Function(FileSystemEntity entry)? deleteEntry,
     Future<void> Function(Directory directory)? excludeFromBackup,
     Future<Directory> Function(Directory support)? fallbackSupportDirectory,
+    String? Function()? homeDirectory,
     Future<int> Function(String path)? ownerUid,
     Future<int> Function()? currentUid,
   }) : _supportDirectory = supportDirectory ?? _defaultBaseDirectory,
        _excludeFromBackup = excludeFromBackup ?? _excludeIosFromBackup,
        _fallbackSupportDirectory =
-           fallbackSupportDirectory ?? _homeCacheDirectory,
+           fallbackSupportDirectory ??
+           ((support) => _homeCacheDirectory(
+             support,
+             (homeDirectory ?? _environmentHome)(),
+           )),
        _usesPosixModes =
            usesPosixModes ?? (() => Platform.isLinux || Platform.isMacOS),
        _runProcess = runProcess ?? Process.run,
@@ -297,8 +302,10 @@ class AttachmentCopies {
   /// cache directory under home. It is a different directory from the XDG data
   /// directory the support directory usually is, so a support directory that
   /// is rejected is never retried.
-  static Future<Directory> _homeCacheDirectory(Directory support) async {
-    final home = Platform.environment['HOME'];
+  static Future<Directory> _homeCacheDirectory(
+    Directory support,
+    String? home,
+  ) async {
     if (home == null || home.isEmpty) {
       // Names the variable: the support folder is not the thing to fix here.
       throw const FileSystemException(
@@ -730,13 +737,16 @@ class AttachmentCopies {
 
   void _throwIfPurgeFailed() {
     if (_purgeErrors.isEmpty) return;
+    // Each cause is named once, however many times it was recorded.
     final causes = _purgeErrors
         .map((e) => e is FileSystemException ? e.message : '$e')
+        .toSet()
         .join('; ');
     final failures = _purgeErrors.whereType<FileSystemException>();
+    // FileSystemException defaults its path to '', which is no path at all.
     final paths = {
       for (final e in failures)
-        if (e.path != null) e.path!,
+        if (e.path != null && e.path!.isNotEmpty) e.path!,
     };
     // A cause that is still there is found again on every launch, so the
     // message names what to fix rather than promising a retry. Without a path,
@@ -747,7 +757,7 @@ class AttachmentCopies {
     throw FileSystemException(
       'Attachment copies could not be removed ($causes). Opening attachments '
       'stays unavailable until $fix and the app is restarted.',
-      failures.firstOrNull?.path,
+      paths.isEmpty ? null : paths.first,
       failures.firstOrNull?.osError,
     );
   }
@@ -794,7 +804,7 @@ class AttachmentCopies {
       // leave one behind. Removed here, before the error is raised.
       _liveRuns.remove(run.path);
       try {
-        await lock?.close();
+        if (lock != null) await _closeLock(lock);
       } catch (closeError) {
         _logCleanupFailure(closeError);
       }
@@ -862,6 +872,9 @@ class AttachmentCopies {
     }
     return uid;
   }
+
+  /// The HOME variable of this process, or null when it is not set.
+  static String? _environmentHome() => Platform.environment['HOME'];
 
   /// Logs a cleanup step that failed while another error is being raised. The
   /// raised error is the one that matters, so this never replaces it.
