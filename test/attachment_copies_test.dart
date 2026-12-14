@@ -19,6 +19,29 @@ final bool _python3Available = () {
   }
 }();
 
+// Simulates a concurrent launch. The first mkdir of [racedPath] is preceded by
+// another launch's mkdir of the same path, made with [mode], so this launch's
+// mkdir fails with EEXIST. Every other command runs for real.
+Future<ProcessResult> Function(String, List<String>) _racing(
+  String racedPath, {
+  required String mode,
+}) {
+  var raced = false;
+  return (executable, arguments) async {
+    if (executable == 'mkdir' && !raced && arguments.last == racedPath) {
+      raced = true;
+      await Process.run('mkdir', ['-m', mode, racedPath]);
+      return ProcessResult(
+        0,
+        1,
+        '',
+        'mkdir: cannot create directory: File exists',
+      );
+    }
+    return Process.run(executable, arguments);
+  };
+}
+
 void main() {
   late Directory support;
   late Directory temp;
@@ -1635,6 +1658,71 @@ void main() {
         ),
       );
       expect(stuck.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a support directory another launch creates first is accepted',
+    () async {
+      final raced = p.join(support.path, 'race');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(raced, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async =>
+            Directory(p.join(support.path, 'home', 'data')),
+        runProcess: _racing(raced, mode: '700'),
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(raced, path), isTrue);
+      expect(mode(raced), 0x1c0); // 0o700
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a fallback directory another launch creates first is accepted',
+    () async {
+      final home = Directory(p.join(support.path, 'home'))..createSync();
+      final raced = p.join(home.path, 'race');
+      final shared = otherWritable('shared-for-race', mode: '777');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => Directory(p.join(raced, 'data')),
+        runProcess: _racing(raced, mode: '700'),
+      );
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(raced, path), isTrue);
+      expect(mode(raced), 0x1c0); // 0o700
+      await copy.close();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a directory another launch creates readable by others is refused',
+    () async {
+      final raced = p.join(support.path, 'race');
+      final copy = AttachmentCopies(
+        supportDirectory: () async => Directory(p.join(raced, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async =>
+            Directory(p.join(support.path, 'home', 'data')),
+        // The racing launch's mode leaves group and other bits set.
+        runProcess: _racing(raced, mode: '755'),
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(isA<FileSystemException>()),
+      );
+      await copy.close();
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );

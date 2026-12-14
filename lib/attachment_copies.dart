@@ -554,13 +554,23 @@ class AttachmentCopies {
     }
     for (final created in missing) {
       final result = await _runProcess('mkdir', ['-m', '700', created.path]);
-      if (result.exitCode != 0) {
-        throw FileSystemException(
-          'mkdir 700 failed: ${result.stderr.toString().trim()}',
-          created.path,
-        );
-      }
+      if (result.exitCode == 0) continue;
+      // Another launch may have created this component after the check above,
+      // so mkdir reports it exists. That is fine only if what it made is still a
+      // real directory this user owns, owner-only. Anything else is refused.
+      if (await _isOwnPrivateDirectory(created.path)) continue;
+      throw FileSystemException(
+        'mkdir 700 failed: ${result.stderr.toString().trim()}',
+        created.path,
+      );
     }
+  }
+
+  /// Whether [path] is a directory, not a link, that this user owns and that no
+  /// other user can reach. A lookup that fails throws.
+  Future<bool> _isOwnPrivateDirectory(String path) async {
+    if (await _typeOf(path) != FileSystemEntityType.directory) return false;
+    return _isOwnerOnly(path);
   }
 
   /// Runs [purge] while holding the purge lock file in [dir]. A lock entry that
