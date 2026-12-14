@@ -1135,7 +1135,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       if (!wasOpen) _moveTo(_IndexPhase.idle);
       rethrow;
     }
-    _moveTo(_IndexPhase.open);
+    // An open that reported false holds no connection, so the next request
+    // opens again instead of finding the index marked open.
+    if (opened) _moveTo(_IndexPhase.open);
     return opened;
   }
 

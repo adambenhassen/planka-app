@@ -243,6 +243,15 @@ class _FirstOpenFailsRepository extends JsonCacheInfoRepository {
   }
 }
 
+/// Reports every open as failed without throwing, the way a store reports a
+/// failed open that it could not describe.
+class _OpenReturnsFalseRepository extends JsonCacheInfoRepository {
+  _OpenReturnsFalseRepository(String path) : super.withFile(File(path));
+
+  @override
+  Future<bool> open() async => false;
+}
+
 class _RecordingFileService extends FileService {
   String? url;
   Map<String, String>? headers;
@@ -2028,6 +2037,44 @@ void main() {
 
       expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
       expect(created, greaterThan(1));
+    },
+  );
+
+  test(
+    'an index whose open returns false fails every request until it opens',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_open_false');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      final realFactory = indexStoreFactory;
+      addTearDown(() => indexStoreFactory = realFactory);
+      indexStoreFactory = (index) => _OpenReturnsFalseRepository(index);
+      final fileService = _RecordingFileService();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: fileService,
+      );
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#open-false';
+      const imageUrl = 'https://planka.example/attachments/10/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+
+      // The second request is the one that used to pass: the first left the
+      // index marked open, so it skipped the check and reached the file service.
+      final failures = <Object?>[];
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final failure = await cache
+            .forAccount(account)
+            .getSingleFile(imageUrl, key: key)
+            .then<Object?>((_) => null, onError: (Object error) => error)
+            .timeout(const Duration(seconds: 10));
+        failures.add(failure);
+      }
+
+      expect(failures, everyElement(isA<CacheOperationException>()));
+      expect(fileService.requests, 0);
     },
   );
 
