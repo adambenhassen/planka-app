@@ -5,20 +5,21 @@ import '../auth/accounts.dart';
 import '../l10n/gen/app_localizations.dart';
 import '../security_redaction.dart';
 
+/// The user-facing text for [error].
+String apiErrorMessage(BuildContext context, Object error) => switch (error) {
+  ApiException(statusCode: 401) =>
+    AppLocalizations.of(context).errorInvalidCredentials,
+  ApiException(:final message) => message,
+  AccountStorageUnavailableException() =>
+    AppLocalizations.of(context).errorNoHomeDirectory,
+  AppAlreadyOpenException() => AppLocalizations.of(context).errorAppAlreadyOpen,
+  _ => redactDiagnostic(error),
+};
+
 /// Single place all API errors surface to the user.
 void showApiError(BuildContext context, Object error) {
-  final message = switch (error) {
-    ApiException(statusCode: 401) =>
-      AppLocalizations.of(context).errorInvalidCredentials,
-    ApiException(:final message) => message,
-    AccountStorageUnavailableException() =>
-      AppLocalizations.of(context).errorNoHomeDirectory,
-    AppAlreadyOpenException() =>
-      AppLocalizations.of(context).errorAppAlreadyOpen,
-    _ => redactDiagnostic(error),
-  };
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-    content: Text(message),
+    content: Text(apiErrorMessage(context, error)),
     backgroundColor: Theme.of(context).colorScheme.error,
   ));
 }

@@ -5,8 +5,8 @@ import 'error_handling.dart';
 import 'theme/app_theme.dart';
 
 /// The app's entry when startup cannot restore the session, such as a profile
-/// held by another instance. It opens no account and shows the error through
-/// the app's error path.
+/// held by another instance. It opens no account and shows the error in its
+/// body, where it stays on screen.
 class StartupErrorApp extends StatelessWidget {
   const StartupErrorApp({super.key, required this.error});
 
@@ -23,24 +23,24 @@ class StartupErrorApp extends StatelessWidget {
   }
 }
 
-class _StartupErrorHome extends StatefulWidget {
+class _StartupErrorHome extends StatelessWidget {
   const _StartupErrorHome({required this.error});
 
   final Object error;
 
   @override
-  State<_StartupErrorHome> createState() => _StartupErrorHomeState();
-}
-
-class _StartupErrorHomeState extends State<_StartupErrorHome> {
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) showApiError(context, widget.error);
-    });
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            apiErrorMessage(context, error),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        ),
+      ),
+    );
   }
-
-  @override
-  Widget build(BuildContext context) => const Scaffold();
 }

@@ -1704,11 +1704,109 @@ void main() {
       },
     );
 
+    test(
+      'a legacy file with an empty keyring stays readable when a stale temporary file cannot be removed',
+      () async {
+        dir.createSync(recursive: true);
+        File('${dir.path}/accounts').writeAsStringSync(
+          jsonEncode([_userAccount('a', 'a-token').toJson()]),
+        );
+
+        final keyring = _FakeKeyring();
+        final stuck = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _UncleanableTemporaryFiles(dir),
+          ),
+        );
+        expect(_tokens(await stuck.load()), ['a-token']);
+
+        await stuck.save([
+          _userAccount('a', 'a-token'),
+          _userAccount('b', 'b-token'),
+        ]);
+
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'b-token',
+        ]);
+      },
+    );
+
+    test(
+      'an undeletable temporary file is logged by its file name and errno',
+      () async {
+        final logged = _captureDebugPrint();
+        dir.createSync(recursive: true);
+        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
+        Process.runSync('chmod', ['500', dir.path]);
+        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+
+        await FileKeyValueStore(dir).read('fallback.accounts');
+
+        final output = logged.join('\n');
+        expect(output, contains('fallback.accounts.tmp'));
+        expect(output, contains('FileSystemException('));
+        expect(output, isNot(contains(dir.path)));
+      },
+    );
+
+    test(
+      'a temporary file left by a failed write is logged when it cannot be removed',
+      () async {
+        final logged = _captureDebugPrint();
+        dir.createSync(recursive: true);
+        // A directory where the temporary file goes makes the write fail, and
+        // a directory cannot be deleted as a file, so the cleanup fails too.
+        Directory('${dir.path}/accounts.tmp').createSync();
+
+        await expectLater(
+          FileKeyValueStore(dir).write('accounts', 'token'),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        expect(logged.join('\n'), contains('accounts.tmp'));
+      },
+    );
+
+    test(
+      'a temporary file that cannot be removed is reported with its path and OS error',
+      () async {
+        dir.createSync(recursive: true);
+        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
+        Process.runSync('chmod', ['500', dir.path]);
+        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+
+        await expectLater(
+          FileKeyValueStore(dir).removeTemporaryFiles(),
+          throwsA(
+            isA<FileSystemException>()
+                .having(
+                  (e) => e.path,
+                  'path',
+                  endsWith('fallback.accounts.tmp'),
+                )
+                .having((e) => e.osError, 'osError', isNotNull),
+          ),
+        );
+      },
+    );
+
+    test('a keyring file error is logged with its errno', () async {
+      final logged = _captureDebugPrint();
+
+      await AccountStore(
+        LinuxKeyringStore(
+          keyring: _ErrnoKeyring(),
+          files: FileKeyValueStore(dir),
+        ),
+      ).load();
+
+      expect(logged.join('\n'), contains('FileSystemException(13)'));
+    });
+
     test('a keyring PlatformException is logged by its code only', () async {
-      final logged = <String>[];
-      final previous = debugPrint;
-      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
-      addTearDown(() => debugPrint = previous);
+      final logged = _captureDebugPrint();
 
       await AccountStore(
         LinuxKeyringStore(
@@ -1722,6 +1820,42 @@ void main() {
       expect(output, isNot(contains('raw-secret-message')));
     });
   });
+}
+
+/// Captures what the code under test prints through [debugPrint] until the test
+/// ends.
+List<String> _captureDebugPrint() {
+  final logged = <String>[];
+  final previous = debugPrint;
+  debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+  addTearDown(() => debugPrint = previous);
+  return logged;
+}
+
+/// A keyring whose every call fails with a file error that carries EACCES, as a
+/// keyring backed by an unreadable file does.
+class _ErrnoKeyring implements SecureKeyValueStore {
+  @override
+  Future<String?> read(String key) async => throw FileSystemException(
+    'denied',
+    key,
+    const OSError('Permission denied', 13),
+  );
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw FileSystemException(
+        'denied',
+        key,
+        const OSError('Permission denied', 13),
+      );
+
+  @override
+  Future<void> delete(String key) async => throw FileSystemException(
+    'denied',
+    key,
+    const OSError('Permission denied', 13),
+  );
 }
 
 /// A keyring whose every call fails with a PlatformException, as the Secret

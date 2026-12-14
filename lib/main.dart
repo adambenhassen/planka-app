@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'auth/auth_providers.dart';
+import 'auth/profile_lock.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
 import 'ui/startup_error_app.dart';
@@ -12,19 +13,34 @@ Future<void> main() async {
   final container = ProviderContainer();
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.
-  try {
-    await container.read(currentAccountProvider.notifier).restore();
-  } on Object catch (error) {
-    // The session could not be restored, for example because another instance
-    // holds this profile. The error is shown through the app's error path, and
-    // no account opens.
-    runApp(StartupErrorApp(error: error));
+  final startupError = await restoreSession(
+    () => container.read(currentAccountProvider.notifier).restore(),
+  );
+  if (startupError != null) {
+    // No account opens. The error is shown through the app's error path.
+    runApp(StartupErrorApp(error: startupError));
     return;
   }
   runApp(UncontrolledProviderScope(
     container: container,
     child: const PlankaApp(),
   ));
+}
+
+/// Runs [restore] and returns the error that keeps the app on the startup error
+/// screen, or null when the session is restored. Only [AppAlreadyOpenException]
+/// is shown: another instance holds this profile. Any other failure is logged
+/// with its type and stack, then rethrown to the zone's error handler.
+Future<Object?> restoreSession(Future<void> Function() restore) async {
+  try {
+    await restore();
+    return null;
+  } on AppAlreadyOpenException catch (error) {
+    return error;
+  } on Object catch (error, stack) {
+    debugPrint('Session restore failed: ${error.runtimeType}\n$stack');
+    rethrow;
+  }
 }
 
 class PlankaApp extends ConsumerWidget {

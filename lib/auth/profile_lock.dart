@@ -30,15 +30,19 @@ class FileProfileLock implements ProfileLock {
   Future<bool> acquire() async {
     await _dir.create(recursive: true);
     final handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
+    var locked = false;
     try {
       await handle.lock(FileLock.exclusive);
+      locked = true;
+      _held.add(handle);
+      return true;
     } on FileSystemException catch (e) {
-      await handle.close();
       if (_heldByAnother(e)) return false;
       rethrow;
+    } finally {
+      // Any failure, typed or not, must not leak the handle.
+      if (!locked) await handle.close();
     }
-    _held.add(handle);
-    return true;
   }
 
   /// The kernel reports a lock another process holds as EAGAIN or EACCES.

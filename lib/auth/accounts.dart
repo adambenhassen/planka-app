@@ -18,6 +18,17 @@ abstract class SecureKeyValueStore {
   Future<void> delete(String key);
 }
 
+/// The kind of a failure for a log line: the Secret Service code for a
+/// PlatformException, the OS errno for a FileSystemException (EACCES and EBUSY
+/// tell different causes apart), and the type otherwise. Messages and paths are
+/// never logged, since a message can quote a value.
+String _failureKind(Object error) => switch (error) {
+  PlatformException(:final code) => 'PlatformException($code)',
+  FileSystemException(:final osError) when osError != null =>
+    'FileSystemException(${osError.errorCode})',
+  _ => '${error.runtimeType}',
+};
+
 class FlutterSecureKeyValueStore implements SecureKeyValueStore {
   final FlutterSecureStorage _storage;
   const FlutterSecureKeyValueStore([
@@ -58,26 +69,46 @@ class FileKeyValueStore implements SecureKeyValueStore {
   }
 
   /// Reads, writes and deletes clear the temporary files first, best effort: a
-  /// file that cannot be removed does not stop the operation.
-  Future<void> _tidy() => removeTemporaryFiles().catchError((Object _) {});
+  /// file that cannot be removed does not stop the operation, and is logged.
+  Future<void> _tidy() => removeTemporaryFiles().catchError(
+    (Object e) => _logFileFailure('temporary cleanup', e),
+  );
 
   /// Every temporary file is tried, so one that cannot be removed does not stop
   /// the others from being removed. A file that another instance removed first
-  /// is not a failure.
+  /// is not a failure. The error reports the first file that remains, with its
+  /// path and OS error.
   Future<void> _removeTemporaryFiles() async {
     if (!await _dir.exists()) return;
-    var remaining = false;
+    FileSystemException? failure;
     await for (final entry in _dir.list()) {
       if (entry is! File || !entry.path.endsWith('.tmp')) continue;
       try {
         await entry.delete();
-      } on FileSystemException {
-        if (await entry.exists()) remaining = true;
+      } on FileSystemException catch (e) {
+        if (!await entry.exists()) continue;
+        failure ??= FileSystemException(
+          'temporary file cannot be removed',
+          entry.path,
+          e.osError,
+        );
       }
     }
-    if (remaining) {
-      throw const FileSystemException('temporary file cannot be removed');
-    }
+    if (failure != null) throw failure;
+  }
+
+  /// Logs a failed file operation by its failure kind and file name. The full
+  /// path is left out, since it shows the home directory.
+  static void _logFileFailure(String operation, Object error) {
+    final path = error is FileSystemException ? error.path : null;
+    // A logger must not throw, so a missing or empty path names nothing.
+    final name = path == null || path.isEmpty
+        ? null
+        : Uri.file(path).pathSegments.last;
+    final target = name == null ? '' : ' for $name';
+    debugPrint(
+      'FileKeyValueStore $operation failed$target: ${_failureKind(error)}',
+    );
   }
 
   @override
@@ -103,8 +134,9 @@ class FileKeyValueStore implements SecureKeyValueStore {
     } on Object {
       try {
         await temp.delete();
-      } on Object {
+      } on Object catch (e) {
         // The partial file cannot be removed; the previous value still stands.
+        _logFileFailure('partial write cleanup', e);
       }
       rethrow;
     }
@@ -298,13 +330,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// Logs the operation, the key and the error kind only. An error's text can
   /// quote a value, such as a FormatException's source, so it is never logged.
-  /// A PlatformException's code names the Secret Service failure, such as no
-  /// bus or a locked keyring, so the code is logged for it.
+  /// See [_failureKind] for what the kind carries.
   static void _logFailure(String operation, String key, Object error) {
-    final kind = error is PlatformException
-        ? 'PlatformException(${error.code})'
-        : '${error.runtimeType}';
-    debugPrint('LinuxKeyringStore $operation failed for $key: $kind');
+    debugPrint(
+      'LinuxKeyringStore $operation failed for $key: ${_failureKind(error)}',
+    );
   }
 
   Future<bool> _keyringReady() async {
@@ -375,8 +405,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       return true;
     } on Object catch (e) {
       debugPrint(
-        'LinuxKeyringStore temporary cleanup failed: ${e.runtimeType}',
+        'LinuxKeyringStore temporary cleanup failed: ${_failureKind(e)}',
       );
+      // A cached null here would hide the unmarked file value, so drop it, as
+      // the other early returns do.
+      _keyringRead.removeWhere((_, value) => value == null);
       return false;
     }
   }
