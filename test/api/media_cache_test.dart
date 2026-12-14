@@ -2244,6 +2244,10 @@ void main() {
           .then<Object?>((_) => null, onError: (Object error) => error);
       await service.started.future;
       await cache.purgeAccount(account).then((_) {}, onError: (_) {});
+      // The admitted download held its lease, so purge could not finish, and
+      // the namespace it prepared is still here. Remove it as a completed purge
+      // would, then let the download finish.
+      if (namespace.existsSync()) namespace.deleteSync(recursive: true);
 
       // A failing chmod must not matter either: nothing should be restricted.
       final realChmod = chmodProcess;
