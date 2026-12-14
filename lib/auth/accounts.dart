@@ -181,6 +181,14 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   static String _markerKey(String key) => '$_markerPrefix$key';
 
+  /// The kind of a key's fallback marker, or null when none is set. A value
+  /// that is not a valid kind, such as one left truncated by an interrupted
+  /// write, is no marker.
+  Future<String?> _markerKind(String key) async {
+    final kind = await _files.read(_markerKey(key));
+    return kind == _replaceKind || kind == _mergeKind ? kind : null;
+  }
+
   /// The keyring entry that holds a key's value before a merge overwrites it.
   static String _preMergeKey(String key) => '$key.premerge';
 
@@ -265,7 +273,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<bool> _stageLegacyValues() async {
     for (final key in _storedKeys) {
       try {
-        if (await _files.read(_markerKey(key)) != null) continue;
+        if (await _markerKind(key) != null) continue;
         if (await _files.read(key) == null) continue;
         if (await _readKeyring(key) == null) {
           await _files.write(_markerKey(key), _replaceKind);
@@ -292,7 +300,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   Future<bool> _reconcileKey(String key) async {
     try {
-      final marker = await _files.read(_markerKey(key));
+      final marker = await _markerKind(key);
       final fileValue = await _files.read(key);
       if (marker == _mergeKind) {
         return await _restoreMerged(key, fileValue);
@@ -339,12 +347,14 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     for (final key in _storedKeys) {
       try {
         final staged = await _files.read(_stagedKey(key)) != null;
-        final merging = await _files.read(_markerKey(key)) == _mergeKind;
+        final merging = await _markerKind(key) == _mergeKind;
         if (staged && merging) continue;
         await _deleteQuietly(_keyring, _preMergeKey(key));
         if (staged) await _deleteQuietly(_files, _stagedKey(key));
       } on Object catch (e) {
         _logFailure('leftover', key, e);
+        // A cached null here would hide a legacy file value, so drop it.
+        _keyringRead.removeWhere((_, value) => value == null);
         return false;
       }
     }
@@ -510,11 +520,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// keyring: an unflagged profile has never held account data there, and a
   /// flagged profile cannot tell an unmarked file copy from a stale one.
   Future<String?> _readFromFiles(String key) async {
-    final fileValue = await _files.read(key);
-    if (await _files.read(_markerKey(key)) != null) return fileValue;
+    // The marker decides first, so a flagged profile never opens an unmarked
+    // copy it will not serve.
+    if (await _markerKind(key) != null) return _files.read(key);
     if (_keyringRead.containsKey(key)) return _keyringRead[key];
     if (_flagged) return null;
-    return fileValue;
+    return _files.read(key);
   }
 
   @override
@@ -523,6 +534,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       try {
         await _ensureFlag();
         await _keyring.write(key, value);
+        // A keyring that stores other text would lose the value on the next
+        // launch, so the value counts as stored only once it reads back equal.
+        if (await _keyring.read(key) != value) {
+          throw StateError('keyring read-back differs');
+        }
         _launchValues[key] = value;
         // The keyring holds the value, so a stale file copy that cannot be
         // removed here is removed by the next launch.
@@ -561,7 +577,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// its kind until reconciliation clears it. On a flagged profile, a key the
   /// launch has not read from the keyring is merged, and any other key replaces.
   Future<String> _fallbackKind(String key) async {
-    final existing = await _files.read(_markerKey(key));
+    final existing = await _markerKind(key);
     if (existing != null &&
         (existing == _replaceKind || existing == _mergeKind)) {
       return existing;
@@ -610,7 +626,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// staged record left by a finished merge is then stale, so it is removed
   /// before the marker, and a later launch does not reuse its pre-merge copy.
   Future<void> _forgetStaleStage(String key) async {
-    if (await _files.read(_markerKey(key)) == null) {
+    if (await _markerKind(key) == null) {
       await _files.delete(_stagedKey(key));
     }
   }
@@ -709,7 +725,7 @@ class AccountStore {
       // silent forced-relogin, indistinguishable from "no saved accounts"
       // without this line.
       debugPrint(
-        'AccountStore.load failed, treating as no accounts: ${redactDiagnostic(e)}',
+        'AccountStore.load failed, treating as no accounts: ${e.runtimeType}',
       );
       return [];
     }
@@ -737,9 +753,7 @@ class AccountStore {
       }
       return decoded.cast<String>().toSet();
     } catch (e) {
-      debugPrint(
-        'AccountStore.loadRemovalFailures failed: ${redactDiagnostic(e)}',
-      );
+      debugPrint('AccountStore.loadRemovalFailures failed: ${e.runtimeType}');
       throw StateError('Account removal state unavailable');
     }
   }

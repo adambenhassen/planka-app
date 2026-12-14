@@ -116,6 +116,31 @@ Account _userAccount(String userId, String token) => Account(
   displayName: userId,
 );
 
+/// File store whose marker write truncates the marker file and then fails, as
+/// an interrupted write does.
+class _TruncatingMarkerFiles implements SecureKeyValueStore {
+  _TruncatingMarkerFiles(this._inner, this._dir, this._marker);
+
+  final SecureKeyValueStore _inner;
+  final Directory _dir;
+  final String _marker;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == _marker) {
+      File('${_dir.path}/$key').writeAsStringSync('');
+      throw Exception('marker write interrupted');
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+}
+
 /// File store whose writes or deletes fail for the keys it names.
 class _FaultyFiles implements SecureKeyValueStore {
   _FaultyFiles(
@@ -1288,6 +1313,106 @@ void main() {
         ]);
       },
     );
+
+    test(
+      'a marker write that truncates and then fails is not read as a marker, so the keyring account survives',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        final cold = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _TruncatingMarkerFiles(
+              FileKeyValueStore(dir),
+              dir,
+              _markerKey('accounts'),
+            ),
+          ),
+        );
+        await expectLater(
+          cold.save([_userAccount('c', 'c-token')]),
+          throwsException,
+        );
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(keyring.data['accounts'], contains('a-token'));
+      },
+    );
+
+    test(
+      'a save the keyring does not hold is not reported as stored, and survives a restart',
+      () async {
+        final keyring = _FakeKeyring(corruptWrites: true);
+        final store = _launch(keyring, dir);
+        await store.save([_userAccount('a', 'a-token')]);
+        expect(_tokens(await store.load()), ['a-token']);
+
+        final restart = _launch(_FakeKeyring()..data.addAll(keyring.data), dir);
+        expect(_tokens(await restart.load()), ['a-token']);
+      },
+    );
+
+    test(
+      'an unflagged upgrade whose stage read fails keeps the legacy accounts visible',
+      () async {
+        await AccountStore(
+          FileKeyValueStore(dir),
+        ).save([_account('file-token')]);
+        final keyring = _FakeKeyring();
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failRead: {'staged.currentAccountId'},
+            ),
+          ),
+        );
+
+        expect(_tokens(await store.load()), ['file-token']);
+      },
+    );
+
+    test(
+      'a cold-outage launch ignores an unreadable unmarked current account file',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        await FileKeyValueStore(
+          dir,
+        ).write('currentAccountId', 'https://keyring.example#x');
+
+        keyring.reachable = false;
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failRead: {'currentAccountId'},
+            ),
+          ),
+        );
+        expect(await store.readCurrentId(), isNull);
+        expect(await store.load(), isEmpty);
+      },
+    );
+
+    test('an ordinary keyring load of truncated JSON logs no token', () async {
+      final logged = <String>[];
+      final previous = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previous);
+
+      final keyring = _FakeKeyring();
+      keyring.data['accounts'] =
+          '[{"serverUrl":"https://keyring.example","token":"raw-unregistered-token"}x';
+      expect(await _launch(keyring, dir).load(), isEmpty);
+
+      expect(logged.join('\n'), isNot(contains('raw-unregistered-token')));
+    });
   });
 }
 
