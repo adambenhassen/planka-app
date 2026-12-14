@@ -1030,7 +1030,10 @@ void main() {
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async {
-          throw FileSystemException('HOME is not set', support.path);
+          throw const FileSystemException(
+            'The HOME environment variable is not set, so there is no fallback '
+            'directory for attachment copies',
+          );
         },
       );
 
@@ -1040,7 +1043,7 @@ void main() {
           isA<FileSystemException>().having(
             (e) => e.message,
             'message',
-            'HOME is not set',
+            contains('HOME environment variable is not set'),
           ),
         ),
       );
@@ -1056,7 +1059,10 @@ void main() {
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
         fallbackSupportDirectory: (_) async {
-          throw FileSystemException('HOME is not set', support.path);
+          throw const FileSystemException(
+            'The HOME environment variable is not set, so there is no fallback '
+            'directory for attachment copies',
+          );
         },
       );
 
@@ -1066,7 +1072,7 @@ void main() {
           isA<FileSystemException>().having(
             (e) => e.message,
             'message',
-            contains('HOME is not set'),
+            contains('HOME environment variable is not set'),
           ),
         ),
       );
@@ -1104,6 +1110,46 @@ void main() {
             )
           : const <FileSystemEntity>[];
       expect(leftover, isEmpty);
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'a partial run whose removal also fails still raises the creation error',
+    () async {
+      final copy = AttachmentCopies(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        runProcess: (executable, arguments) async {
+          final failed =
+              executable == 'chmod' && arguments.last.contains('run-');
+          return ProcessResult(
+            0,
+            failed ? 1 : 0,
+            '',
+            'chmod: Operation not permitted',
+          );
+        },
+        // The partial run cannot be removed either.
+        deleteEntry: (entry) async {
+          throw FileSystemException(
+            'delete denied',
+            entry.path,
+            const OSError('Permission denied', 13),
+          );
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Operation not permitted'),
+          ),
+        ),
+      );
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );

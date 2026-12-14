@@ -8,6 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'security_redaction.dart';
+
 final attachmentCopiesProvider = Provider<AttachmentCopies>(
   (ref) => AttachmentCopies(),
 );
@@ -183,10 +185,17 @@ class AttachmentCopies {
     }
     if (bases.isEmpty) {
       final cause = candidates.fallbackError;
+      // With a fallback failure, the cause is the thing to fix, not the support
+      // folder: the message names it and carries no path to the support folder.
+      if (cause != null) {
+        final reason = cause is FileSystemException ? cause.message : '$cause';
+        throw FileSystemException(
+          'The support folder is not private, and no fallback is available: '
+          '$reason',
+        );
+      }
       throw FileSystemException(
-        cause == null
-            ? 'no private directory outside shared directories'
-            : 'no private directory outside shared directories: $cause',
+        'no private directory outside shared directories',
         (await _supportDirectory()).path,
       );
     }
@@ -291,9 +300,10 @@ class AttachmentCopies {
   static Future<Directory> _homeCacheDirectory(Directory support) async {
     final home = Platform.environment['HOME'];
     if (home == null || home.isEmpty) {
-      throw FileSystemException(
-        'HOME is not set, so there is no private directory for attachment copies',
-        support.path,
+      // Names the variable: the support folder is not the thing to fix here.
+      throw const FileSystemException(
+        'The HOME environment variable is not set, so there is no fallback '
+        'directory for attachment copies',
       );
     }
     return Directory(p.join(home, '.cache', p.basename(support.path)));
@@ -514,10 +524,12 @@ class AttachmentCopies {
       await purge();
     } catch (_) {
       // The purge's own error is the one to report, so a failure to close the
-      // lock here must not replace it.
+      // lock here is logged and must not replace it.
       try {
         await _closeLock(lock);
-      } catch (_) {}
+      } catch (closeError) {
+        _logCleanupFailure(closeError);
+      }
       rethrow;
     }
     // Closed on success, so a failure to close is the purge's failure.
@@ -726,14 +738,15 @@ class AttachmentCopies {
       for (final e in failures)
         if (e.path != null) e.path!,
     };
-    final where = paths.isEmpty
-        ? 'the attachment copies folder'
-        : paths.join(', ');
     // A cause that is still there is found again on every launch, so the
-    // message names what to fix rather than promising a retry.
+    // message names what to fix rather than promising a retry. Without a path,
+    // the cause in the message is the thing to fix.
+    final fix = paths.isEmpty
+        ? 'the cause above is fixed'
+        : '${paths.join(', ')} is fixed';
     throw FileSystemException(
       'Attachment copies could not be removed ($causes). Opening attachments '
-      'stays unavailable until $where is fixed and the app is restarted.',
+      'stays unavailable until $fix and the app is restarted.',
       failures.firstOrNull?.path,
       failures.firstOrNull?.osError,
     );
@@ -782,10 +795,16 @@ class AttachmentCopies {
       _liveRuns.remove(run.path);
       try {
         await lock?.close();
-      } catch (_) {}
+      } catch (closeError) {
+        _logCleanupFailure(closeError);
+      }
       try {
-        await run.delete(recursive: true);
-      } catch (_) {}
+        await _deleteEntry(run);
+      } catch (deleteError) {
+        // The original error is the one to raise. A run left here is named in
+        // the log, since nothing would purge it.
+        _logCleanupFailure(deleteError);
+      }
       rethrow;
     }
     return run;
@@ -842,6 +861,12 @@ class AttachmentCopies {
       );
     }
     return uid;
+  }
+
+  /// Logs a cleanup step that failed while another error is being raised. The
+  /// raised error is the one that matters, so this never replaces it.
+  static void _logCleanupFailure(Object error) {
+    debugPrint('attachment copies cleanup failed: ${redactDiagnostic(error)}');
   }
 
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in
