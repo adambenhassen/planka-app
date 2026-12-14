@@ -143,6 +143,25 @@ void main() {
     expect(messages, contains(contains(fallback.path)));
   });
 
+  test('a platform without owner-only caches writes without chmod', () async {
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'ios';
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    var chmods = 0;
+    chmodProcess = (executable, arguments) async {
+      chmods++;
+      return ProcessResult(0, 1, '', 'unexpected chmod');
+    };
+    final file = File(p.join(root.path, 'entry.json'));
+
+    await writeCacheFile(file, '{"ok":true}');
+
+    expect(file.readAsStringSync(), '{"ok":true}');
+    expect(chmods, 0);
+  });
+
   test('the fallback is the data directory under HOME', () async {
     // Not under the system temporary directory, which is shared on Linux.
     final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');

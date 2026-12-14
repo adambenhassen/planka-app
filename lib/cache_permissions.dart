@@ -16,7 +16,15 @@ import 'security_redaction.dart';
 ///
 /// Only Linux and macOS are restricted. Windows uses a different permission
 /// model, and iOS and Android keep their caches in app-private sandboxes.
-bool get cachePermissionsApply => Platform.isLinux || Platform.isMacOS;
+bool get cachePermissionsApply {
+  final os = cachePlatformName();
+  return os == 'linux' || os == 'macos';
+}
+
+/// The operating system name that decides whether caches are restricted and
+/// where the default image cache lives. Tests replace it, because the test
+/// host is always Linux or macOS.
+String Function() cachePlatformName = () => Platform.operatingSystem;
 
 /// The application support directory that every cache lives under. On Linux
 /// path_provider honours XDG_DATA_HOME, which can point into the shared

@@ -1443,6 +1443,29 @@ void main() {
     },
   );
 
+  test('a platform without owner-only caches uses the temporary directory', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'android';
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => '/app-support',
+        'getTemporaryDirectory' => '/shared-temp',
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final base = await defaultImageCacheDirectory();
+
+    expect(base.path, '/shared-temp');
+    expect(cachePermissionsApply, isFalse);
+  });
+
   test('legacy image caches in the temporary directory are deleted', () async {
     final tmp = await Directory.systemTemp.createTemp('media_legacy_tmp');
     addTearDown(() => tmp.delete(recursive: true));

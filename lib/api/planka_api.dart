@@ -385,7 +385,9 @@ final _restrictedImageNamespaces = <String>{};
 /// (`/tmp` unless TMPDIR is set), so it moves to application support there.
 /// macOS and mobile keep the per-user temporary directory they already use.
 Future<Directory> defaultImageCacheDirectory() =>
-    Platform.isLinux ? cacheSupportDirectory() : getTemporaryDirectory();
+    cachePlatformName() == 'linux'
+        ? cacheSupportDirectory()
+        : getTemporaryDirectory();
 
 /// Removes one legacy entry. Tests replace it to make a removal fail, which
 /// root or non-root users cannot do reliably with permissions alone.
@@ -1185,8 +1187,8 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     final store = await _store;
     if (_connected) {
       await _restrictIndex();
-    } else {
-      await _openOnce(store);
+    } else if (!await _openOnce(store)) {
+      throw CacheOperationException('emptyCache');
     }
   }
 

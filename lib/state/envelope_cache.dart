@@ -758,16 +758,12 @@ class EnvelopeCache {
       return env;
     } catch (e, stackTrace) {
       if (e is AccountCacheClosedException) rethrow;
-      debugPrint('Envelope cache read failed: ${redactDiagnostic(e)}');
-      if (e is CachePermissionException) {
-        // Still a miss, but logged with its stack so an unwritable cache is
-        // not mistaken for a corrupt entry.
-        logCacheFailure(
-          'Envelope cache permissions failed',
-          error: e,
-          stackTrace: stackTrace,
-        );
-      }
+      // Still a miss. The stack tells an unwritable cache from a corrupt entry.
+      logCacheFailure(
+        'Envelope cache read failed',
+        error: e,
+        stackTrace: stackTrace,
+      );
       lease.ensureOpen();
       return null; // Corrupt or unreadable cache entry — treat as a miss.
     }
