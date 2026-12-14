@@ -292,6 +292,29 @@ void main() {
     expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
   });
 
+  test(
+    'a purge also clears the auxiliary buckets before a marker write',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#purgedmarkers';
+      const key = '$account-board';
+      await cache.put(key, env('before'));
+      // A read prepares the auxiliary buckets for this account.
+      await cache.get(key);
+      await cache.purgeAccount(account);
+      lifecycle.completeRemoval(account);
+      lifecycle.reopen(account);
+
+      await cache.delete(key);
+
+      final sha = sha256.convert(utf8.encode(account));
+      final intents = Directory(
+        '${dir.path}/envelope_cache_delete_intents/account-$sha',
+      );
+      expect(intents.existsSync(), isTrue);
+      expect(FileStat.statSync(intents.path).mode & 0x1FF, 0x1C0);
+    },
+  );
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
     final messages = <String>[];

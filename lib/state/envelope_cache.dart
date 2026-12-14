@@ -460,8 +460,6 @@ class EnvelopeCache {
       final namespace = Directory(
         '${directory.path}/account-${sha256.convert(utf8.encode(accountId))}',
       );
-      // The bucket is about to be removed, so the next write must check it.
-      _preparedBuckets.remove(namespace.path);
       final invalidationNamespace = Directory(
         '${directory.parent.path}/envelope_cache_invalidations/account-${sha256.convert(utf8.encode(accountId))}',
       );
@@ -471,6 +469,16 @@ class EnvelopeCache {
       final failClosedNamespace = Directory(
         '${directory.parent.path}/envelope_cache_fail_closed/account-${sha256.convert(utf8.encode(accountId))}',
       );
+      // The buckets are about to be removed, so the next write of any of them
+      // must check and restrict them again.
+      for (final bucket in [
+        namespace,
+        invalidationNamespace,
+        deletionIntentNamespace,
+        failClosedNamespace,
+      ]) {
+        _preparedBuckets.remove(bucket.path);
+      }
       try {
         if (await namespace.exists()) await namespace.delete(recursive: true);
       } catch (e, s) {
