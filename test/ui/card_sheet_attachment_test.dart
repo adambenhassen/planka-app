@@ -86,6 +86,20 @@ class _DownloadRecorder extends PlankaApi {
   }
 }
 
+Future<List<String>> _captureDebugPrintLogs(Future<void> Function() body) async {
+  final previousDebugPrint = debugPrint;
+  final logs = <String>[];
+  debugPrint = (String? message, {int? wrapWidth}) {
+    if (message != null) logs.add(message);
+  };
+  try {
+    await body();
+  } finally {
+    debugPrint = previousDebugPrint;
+  }
+  return logs;
+}
+
 void main() {
   final cardIdFixture = () {
     final fixture =
@@ -327,14 +341,17 @@ void main() {
     await tester.tap(find.text('show card'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('report.pdf'));
-    await tester.tap(find.text('report.pdf'));
-    await tester.pumpAndSettle();
+    final homeLogs = await _captureDebugPrintLogs(() async {
+      await tester.tap(find.text('report.pdf'));
+      await tester.pumpAndSettle();
+    });
 
     expect(
       find.textContaining('HOME environment variable is not set'),
       findsOneWidget,
     );
     expect(find.textContaining('Check storage permissions'), findsNothing);
+    expect(homeLogs, contains('attachment copies refused: homeUnavailable'));
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
 
@@ -345,8 +362,10 @@ void main() {
       reason: AttachmentCopiesRefusalReason.backupExclusion,
     );
     await tester.ensureVisible(find.text('report.pdf'));
-    await tester.tap(find.text('report.pdf'));
-    await tester.pumpAndSettle();
+    final backupLogs = await _captureDebugPrintLogs(() async {
+      await tester.tap(find.text('report.pdf'));
+      await tester.pumpAndSettle();
+    });
 
     expect(
       find.textContaining('could not be excluded from backup'),
@@ -354,6 +373,8 @@ void main() {
     );
     expect(find.textContaining(backupPath), findsOneWidget);
     expect(find.textContaining('Check storage permissions'), findsNothing);
+    expect(backupLogs, contains('attachment copies refused: backupExclusion'));
+    expect(backupLogs.join('\n'), isNot(contains(backupPath)));
   });
 
   testWidgets('a copy the default app cannot open shows the open error', (

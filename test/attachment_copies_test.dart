@@ -1851,6 +1851,31 @@ void main() {
     expect(legacy.existsSync(), isFalse);
   });
 
+  test(
+    'prepare ignores a legacy copy removed before delete completes',
+    () async {
+      final legacy = File(p.join(temp.path, 'planka-42-report.pdf'))
+        ..writeAsStringSync('pdf');
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        deleteEntry: (entry) async {
+          await entry.delete();
+          throw PathNotFoundException(
+            entry.path,
+            OSError('No such file or directory', 2),
+            'already removed',
+          );
+        },
+      );
+
+      final preparedPath = await copy.prepare('a1', 'new-report.pdf');
+
+      expect(p.isWithin(support.path, preparedPath), isTrue);
+      expect(legacy.existsSync(), isFalse);
+    },
+  );
+
   test('purge never follows a legacy link out of the temp directory', () async {
     final target = File(p.join(support.path, 'target.txt'))
       ..writeAsStringSync('keep');

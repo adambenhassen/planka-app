@@ -1022,6 +1022,9 @@ class AttachmentCopies {
       try {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
+        if (await _typeOf(entry.path) == FileSystemEntityType.notFound) {
+          continue;
+        }
         if (_isSharingViolation(e)) {
           _logSkipped(
             'legacy copy is still open',

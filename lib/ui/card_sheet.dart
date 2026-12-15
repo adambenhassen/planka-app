@@ -208,7 +208,10 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       path = await copies.prepare(a.id, a.name);
     } on FileSystemException catch (e) {
       // The owner needs the location and the step that makes opening available.
-      debugPrint('attachment copies refused');
+      final cause = e is AttachmentCopiesRefusal
+          ? e.reason.name
+          : e.runtimeType;
+      debugPrint('attachment copies refused: $cause');
       final refusedPath = e.path;
       final refusalMessage = switch (e) {
         AttachmentCopiesRefusal(
