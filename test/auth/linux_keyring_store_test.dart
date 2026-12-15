@@ -2,9 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
+import 'package:planka_app/auth/auth_providers.dart';
+import 'package:planka_app/cache_lifecycle.dart';
 
 /// In-memory stand-in for the Secret Service. [reachable] false makes every
 /// call fail, as it does with no keyring running. [corruptWrites] (or a key in
@@ -25,6 +28,12 @@ class _FakeKeyring implements SecureKeyValueStore {
 
   /// Keys whose deletes always fail, while their writes still work.
   final Set<String> undeletableKeys = {};
+
+  /// Keys whose delete succeeds without changing the stored value.
+  final Set<String> noOpDeletes = {};
+
+  /// Keys whose delete removes the value, then reports an error.
+  final Set<String> deleteThenFailKeys = {};
 
   /// Keys whose reads always fail.
   final Set<String> unreadableKeys = {};
@@ -75,7 +84,10 @@ class _FakeKeyring implements SecureKeyValueStore {
     if (deletesFail || undeletableKeys.contains(key)) {
       throw Exception('keyring delete failed');
     }
-    data.remove(key);
+    if (!noOpDeletes.contains(key)) data.remove(key);
+    if (deleteThenFailKeys.contains(key)) {
+      throw Exception('keyring delete failed after commit');
+    }
   }
 }
 
@@ -144,6 +156,31 @@ List<String> _tokens(List<Account> accounts) =>
 
 bool _fileExists(Directory dir, String key) =>
     File('${dir.path}/$key').existsSync();
+
+void _makeFileUndeletableOrSkip(Directory dir, File file) {
+  if (!Platform.isLinux && !Platform.isMacOS) {
+    markTestSkipped('POSIX directory permissions are unavailable');
+  }
+  final chmod = Process.runSync('chmod', ['500', dir.path]);
+  if (chmod.exitCode != 0) {
+    markTestSkipped('Could not set directory permissions for this test');
+  }
+  addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+
+  try {
+    file.deleteSync();
+    markTestSkipped('The current user can delete files from this directory');
+  } on FileSystemException {
+    // The test can exercise the denied-deletion path on this runner.
+  }
+}
+
+void _makeDirectoryWritable(Directory dir) {
+  final chmod = Process.runSync('chmod', ['700', dir.path]);
+  if (chmod.exitCode != 0) {
+    markTestSkipped('Could not restore directory permissions for this test');
+  }
+}
 
 /// Name of the file-store marker that records a fallback write for [key].
 String _markerKey(String key) => 'fallback.$key';
@@ -221,6 +258,35 @@ class _FaultyFiles implements SecureKeyValueStore {
   }
 }
 
+/// Leaves an unmarked stale current ID during startup, then fails publishing
+/// the fallback marker after sign-out removes that stale file.
+class _StaleCurrentIdRollbackFiles implements SecureKeyValueStore {
+  _StaleCurrentIdRollbackFiles(this._inner);
+
+  final SecureKeyValueStore _inner;
+  var _failFirstCurrentDelete = true;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) {
+    if (key == _markerKey('currentAccountId')) {
+      throw Exception('fallback marker write failed');
+    }
+    return _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    if (key == 'currentAccountId' && _failFirstCurrentDelete) {
+      _failFirstCurrentDelete = false;
+      throw Exception('stale file cleanup failed');
+    }
+    await _inner.delete(key);
+  }
+}
+
 /// File store whose stale temporary file cannot be removed. Reads, writes and
 /// deletes work as they do on [FileKeyValueStore].
 class _UncleanableTemporaryFiles extends FileKeyValueStore {
@@ -268,6 +334,21 @@ void main() {
         expect(await store.loadRemovalFailures(), isEmpty);
       },
     );
+
+    test('a clean keyring launch performs no keyring mutations', () async {
+      final keyring = _FakeKeyring();
+      await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+      keyring.touched.clear();
+      expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+
+      expect(
+        keyring.touched.where(
+          (call) => call.startsWith('write ') || call.startsWith('delete '),
+        ),
+        isEmpty,
+      );
+    });
 
     test('uses the file store when no Secret Service is reachable', () async {
       final keyring = _FakeKeyring(reachable: false);
@@ -669,6 +750,56 @@ void main() {
     );
 
     test(
+      'a no-op keyring delete falls back to a marker that keeps the value deleted after restart',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#u1');
+        keyring.noOpDeletes.add('currentAccountId');
+
+        final first = _launch(keyring, dir);
+        await first.writeCurrentId(null);
+        expect(await first.readCurrentId(), isNull);
+        expect(keyring.data['currentAccountId'], 'https://keyring.example#u1');
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isTrue);
+
+        keyring.noOpDeletes.clear();
+        expect(await _launch(keyring, dir).readCurrentId(), isNull);
+        expect(keyring.data.containsKey('currentAccountId'), isFalse);
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isFalse);
+      },
+    );
+
+    test(
+      'failed sign-out marker publication does not restore an unmarked stale current ID',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(
+          keyring,
+          dir,
+        ).writeCurrentId('https://keyring.example#current');
+        await FileKeyValueStore(
+          dir,
+        ).write('currentAccountId', 'https://stale.example#stale');
+        keyring.deleteThenFailKeys.add('currentAccountId');
+        final files = _StaleCurrentIdRollbackFiles(FileKeyValueStore(dir));
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+
+        expect(await store.readCurrentId(), 'https://keyring.example#current');
+        await expectLater(store.writeCurrentId(null), throwsException);
+
+        expect(keyring.data.containsKey('currentAccountId'), isFalse);
+        expect(await FileKeyValueStore(dir).read('currentAccountId'), isNull);
+        expect(_fileExists(dir, _markerKey('currentAccountId')), isFalse);
+        expect(await _launch(keyring, dir).readCurrentId(), isNull);
+      },
+    );
+
+    test(
       'a cold-outage sign-in keeps the keyring accounts, and the new account is current',
       () async {
         final keyring = _FakeKeyring();
@@ -810,6 +941,63 @@ void main() {
     );
 
     test(
+      'restore leaves a cold-outage merge staged when keyring removal state is unreadable',
+      () async {
+        final keyring = _FakeKeyring();
+        final removed = _userAccount('a', 'a-token');
+        final added = _userAccount('c', 'c-token');
+        final first = _launch(keyring, dir);
+        await first.save([removed]);
+        await first.markRemovalFailed(removed.id);
+        await first.writeCurrentId(removed.id);
+        final originalAccounts = keyring.data['accounts'];
+
+        keyring.reachable = false;
+        final outage = _launch(keyring, dir);
+        expect(await outage.load(), isEmpty);
+        await outage.save([added]);
+        await outage.writeCurrentId(added.id);
+
+        keyring.reachable = true;
+        keyring.unreadableKeys.add('accountRemovalFailures');
+        final lifecycle = AccountCacheLifecycle();
+        final failing = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(failing.dispose);
+
+        await failing.read(currentAccountProvider.notifier).restore();
+
+        expect(failing.read(currentAccountProvider)?.id, added.id);
+        expect(keyring.data['accounts'], originalAccounts);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+
+        keyring.unreadableKeys.clear();
+        final recoveredLifecycle = AccountCacheLifecycle();
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(recoveredLifecycle),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+
+        expect(_tokens(await recovered.read(accountsProvider.future)), [
+          'a-token',
+          'c-token',
+        ]);
+        expect(recoveredLifecycle.isUsable(removed.id), isFalse);
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
       'a launch whose flag cannot be written uses the file store for its saves',
       () async {
         final keyring = _FakeKeyring();
@@ -929,6 +1117,34 @@ void main() {
 
         keyring.readsLeft = 1;
         expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+      },
+    );
+
+    test(
+      'an empty account probe followed by unreadable removal state allows sign-in',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([]);
+        keyring.unreadableKeys.add('accountRemovalFailures');
+
+        final lifecycle = AccountCacheLifecycle();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(await container.read(accountsProvider.future), isEmpty);
+        final account = _userAccount('c', 'c-token');
+        await container.read(accountsProvider.notifier).upsert(account);
+        await container.read(currentAccountProvider.notifier).select(account);
+
+        expect(container.read(currentAccountProvider)?.id, account.id);
+
+        keyring.unreadableKeys.clear();
+        expect(_tokens(await _launch(keyring, dir).load()), ['c-token']);
       },
     );
 
@@ -1644,9 +1860,9 @@ void main() {
       () async {
         final files = FileKeyValueStore(dir);
         await files.write('fallback.accounts', 'merge');
-        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
-        Process.runSync('chmod', ['500', dir.path]);
-        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+        final temporary = File('${dir.path}/fallback.accounts.tmp')
+          ..writeAsStringSync('stale');
+        _makeFileUndeletableOrSkip(dir, temporary);
 
         expect(await FileKeyValueStore(dir).read('fallback.accounts'), 'merge');
       },
@@ -1656,18 +1872,18 @@ void main() {
       'removing temporary files fails while one cannot be removed, and succeeds once it can',
       () async {
         dir.createSync(recursive: true);
-        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
-        Process.runSync('chmod', ['500', dir.path]);
-        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+        final temporary = File('${dir.path}/fallback.accounts.tmp')
+          ..writeAsStringSync('stale');
+        _makeFileUndeletableOrSkip(dir, temporary);
 
         final files = FileKeyValueStore(dir);
         await expectLater(
           files.removeTemporaryFiles(),
           throwsA(isA<FileSystemException>()),
         );
-        expect(_fileExists(dir, 'fallback.accounts.tmp'), isTrue);
+        expect(temporary.existsSync(), isTrue);
 
-        Process.runSync('chmod', ['700', dir.path]);
+        _makeDirectoryWritable(dir);
         await files.removeTemporaryFiles();
         expect(_fileExists(dir, 'fallback.accounts.tmp'), isFalse);
       },
@@ -1738,9 +1954,9 @@ void main() {
       () async {
         final logged = _captureDebugPrint();
         dir.createSync(recursive: true);
-        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
-        Process.runSync('chmod', ['500', dir.path]);
-        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+        final temporary = File('${dir.path}/fallback.accounts.tmp')
+          ..writeAsStringSync('stale');
+        _makeFileUndeletableOrSkip(dir, temporary);
 
         await FileKeyValueStore(dir).read('fallback.accounts');
 
@@ -1773,9 +1989,9 @@ void main() {
       'a temporary file that cannot be removed is reported with its path and OS error',
       () async {
         dir.createSync(recursive: true);
-        File('${dir.path}/fallback.accounts.tmp').writeAsStringSync('stale');
-        Process.runSync('chmod', ['500', dir.path]);
-        addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
+        final temporary = File('${dir.path}/fallback.accounts.tmp')
+          ..writeAsStringSync('stale');
+        _makeFileUndeletableOrSkip(dir, temporary);
 
         await expectLater(
           FileKeyValueStore(dir).removeTemporaryFiles(),

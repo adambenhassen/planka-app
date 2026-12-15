@@ -289,6 +289,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// that found no value is recorded as null.
   final _keyringRead = <String, String?>{};
 
+  /// Whether this launch has returned a non-empty account list from the
+  /// keyring. The startup probe alone does not count as serving accounts.
+  var _servedKeyringAccounts = false;
+
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
     required SecureKeyValueStore files,
@@ -490,14 +494,19 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// Removes merge state that no merge in progress owns. A staged key whose
   /// merge marker is gone is finished. A pre-merge copy that no staged merge
-  /// uses is never read, so it is deleted.
+  /// uses is never read, so it is deleted when present. If it cannot be
+  /// removed, staging overwrites it or refuses to merge when the main value is
+  /// absent.
   Future<bool> _clearLeftovers() async {
     for (final key in _storedKeys) {
       try {
         final staged = await _files.read(_stagedKey(key)) != null;
         final merging = await _markerKind(key) == _mergeKind;
         if (staged && merging) continue;
-        await _deleteQuietly(_keyring, _preMergeKey(key));
+        final preMergeKey = _preMergeKey(key);
+        if (await _keyring.read(preMergeKey) != null) {
+          await _deleteQuietly(_keyring, preMergeKey);
+        }
         if (staged) await _deleteQuietly(_files, _stagedKey(key));
       } on Object catch (e) {
         _logFailure('leftover', key, e);
@@ -516,9 +525,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final main = await _readKeyring(key);
     final preMerge = _preMergeKey(key);
     if (main == null) {
-      await _keyring.delete(preMerge);
-      if (await _keyring.read(preMerge) != null)
-        return _unverified('stage merge', key);
+      if (await _keyring.read(preMerge) != null) {
+        await _keyring.delete(preMerge);
+        if (await _keyring.read(preMerge) != null) {
+          return _unverified('stage merge', key);
+        }
+      }
     } else {
       await _ensureFlag();
       await _keyring.write(preMerge, main);
@@ -538,6 +550,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (!staged && !await _stageMerge(key)) return false;
     final keyringSide = await _keyring.read(_preMergeKey(key));
     final combined = _combine(key, fileValue, keyringSide);
+    if (key == 'accounts' &&
+        keyringSide != null &&
+        _decodeAccounts(keyringSide).isNotEmpty) {
+      await _verifyRemovalStateBeforeAccountMerge();
+    }
     if (combined != null) {
       await _ensureFlag();
       await _keyring.write(key, combined);
@@ -557,6 +574,26 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     await _deleteQuietly(_keyring, _preMergeKey(key));
     await _deleteQuietly(_files, _stagedKey(key));
     return true;
+  }
+
+  /// Confirms the full removal state before a merge can add keyring accounts
+  /// to the account list that startup will serve.
+  Future<void> _verifyRemovalStateBeforeAccountMerge() async {
+    final marker = await _markerKind(_removalKey);
+    final fileValue = await _files.read(_removalKey);
+    if (marker == _replaceKind) {
+      if (fileValue != null) _decodeRemovalFailures(fileValue);
+      return;
+    }
+
+    final staged = await _files.read(_stagedKey(_removalKey)) != null;
+    final keyringValue = staged
+        ? await _keyring.read(_preMergeKey(_removalKey))
+        : await _readKeyring(_removalKey);
+    final removalValue = marker == _mergeKind
+        ? _combine(_removalKey, fileValue, keyringValue)
+        : keyringValue;
+    if (removalValue != null) _decodeRemovalFailures(removalValue);
   }
 
   /// An unmarked file value is stale when the keyring holds a value for the key.
@@ -655,6 +692,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       try {
         final value = await _keyring.read(key);
         _keyringRead[key] = value;
+        if (key == 'accounts') _rememberKeyringAccounts(value);
         return value;
       } on Object catch (e) {
         _logFailure('read', key, e);
@@ -675,13 +713,17 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     // A launch that serves keyring accounts must know the removal state in
     // full. Without a keyring read or a replace-marked value, it fails closed.
     if (key == _removalKey &&
-        _keyringRead['accounts'] != null &&
+        _servedKeyringAccounts &&
         !readThisLaunch &&
         kind != _replaceKind) {
       throw StateError('Account removal state unavailable');
     }
     if (kind != null) return _files.read(key);
-    if (readThisLaunch) return _keyringRead[key];
+    if (readThisLaunch) {
+      final value = _keyringRead[key];
+      if (key == 'accounts') _rememberKeyringAccounts(value);
+      return value;
+    }
     if (_flagged) return null;
     return _files.read(key);
   }
@@ -698,6 +740,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
           throw StateError('keyring read-back differs');
         }
         _launchValues[key] = value;
+        if (key == 'accounts') _rememberKeyringAccounts(value);
         // The keyring holds the value, so a stale file copy that cannot be
         // removed here is removed by the next launch.
         await _deleteQuietly(_files, key);
@@ -715,17 +758,26 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       // The file copy goes first. If it cannot be removed, the keyring copy is
       // left as it was and no unmarked file is left without one.
+      final previousMarker = await _markerKind(key);
       final previous = await _files.read(key);
       await _files.delete(key);
       try {
         await _keyring.delete(key);
+        if (await _keyring.read(key) != null) {
+          throw StateError('keyring delete read-back differs');
+        }
         _launchValues[key] = null;
+        if (key == 'accounts') _servedKeyringAccounts = false;
         return;
       } on Object catch (e) {
         _logFailure('delete', key, e);
         _keyringActive = false;
       }
-      await _removeFromFiles(key, previous);
+      await _removeFromFiles(
+        key,
+        previous,
+        restorePreviousOnFailure: previousMarker != null,
+      );
       return;
     }
     await _removeFromFiles(key, await _files.read(key));
@@ -766,7 +818,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// A fallback delete: the file change, then its marker. The keyring copy
   /// stays until a launch with a reachable keyring reconciles it. If the marker
   /// cannot be written, the previous file value is restored and the call fails.
-  Future<void> _removeFromFiles(String key, String? previous) async {
+  Future<void> _removeFromFiles(
+    String key,
+    String? previous, {
+    bool restorePreviousOnFailure = true,
+  }) async {
     final kind = await _fallbackKind(key);
     await _forgetStaleStage(key);
     await _files.delete(key);
@@ -774,10 +830,27 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       await _files.write(_markerKey(key), kind);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
-      await _restoreFile(key, previous);
+      if (restorePreviousOnFailure) await _restoreFile(key, previous);
       rethrow;
     }
     _launchValues[key] = null;
+  }
+
+  void _rememberKeyringAccounts(String? value) {
+    if (value == null) {
+      _servedKeyringAccounts = false;
+      return;
+    }
+    try {
+      final entries = jsonDecode(value) as List;
+      for (final entry in entries) {
+        Account.fromJson((entry as Map).cast<String, dynamic>());
+      }
+      _servedKeyringAccounts = entries.isNotEmpty;
+    } on Object catch (error) {
+      _logFailure('account list read', 'accounts', error);
+      _servedKeyringAccounts = false;
+    }
   }
 
   /// A marker created where none existed means no merge is in progress. A
