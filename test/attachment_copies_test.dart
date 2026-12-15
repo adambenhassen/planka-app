@@ -1777,10 +1777,33 @@ void main() {
     },
   );
 
+  test('legacy purge continues after a deletion failure', () async {
+    final first = File(p.join(temp.path, 'planka-8175-first.pdf'))
+      ..writeAsStringSync('first');
+    final second = File(p.join(temp.path, 'planka-8176-second.pdf'))
+      ..writeAsStringSync('second');
+    final failure = FileSystemException('delete denied', first.path);
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async {
+        if (entry.path == first.path) throw failure;
+        await entry.delete();
+      },
+    );
+
+    await expectLater(copy.purgeLegacy(), throwsA(same(failure)));
+
+    expect(first.existsSync(), isTrue);
+    expect(second.existsSync(), isFalse);
+  });
+
   test(
     'copies are refused when neither support nor fallback directory is private',
     () async {
       final shared = otherWritable('world-writable');
+      final legacy = File(p.join(temp.path, 'planka-8174-report.pdf'))
+        ..writeAsStringSync('pdf');
       final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => Directory(p.join(shared.path, 'data')),
         temporaryDirectory: () async => temp,
@@ -1798,6 +1821,7 @@ void main() {
           ),
         ),
       );
+      expect(legacy.existsSync(), isFalse);
       expect(shared.listSync(), isEmpty);
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,

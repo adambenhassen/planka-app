@@ -673,10 +673,18 @@ class AttachmentCopies {
 
   /// Removes the legacy copies in the temp directory. The scan runs once per
   /// instance; [prepare] waits for it, and starts it if no caller has, so no
-  /// copy is created before it finishes. A failed scan blocks new copies, as a
-  /// failed [purgeRuns] does.
+  /// copy is created before it finishes. If no private destination can be
+  /// selected, the ownership-checked scan still runs before that failure is
+  /// reported. A failed scan blocks new copies, as a failed [purgeRuns] does.
   Future<void> purgeLegacy() => _legacyScan ??= _queuePurge(() async {
-    final base = await _baseDirectory();
+    final Directory base;
+    try {
+      base = await _baseDirectory();
+    } catch (error, stackTrace) {
+      _recordPurgeFailure(error, stackTrace);
+      await _purgeLegacy();
+      Error.throwWithStackTrace(error, stackTrace);
+    }
     await _underLock(base, _purgeLegacy);
   });
 
@@ -1005,6 +1013,8 @@ class AttachmentCopies {
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
+    Object? failure;
+    StackTrace? failureStackTrace;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
@@ -1025,20 +1035,30 @@ class AttachmentCopies {
       }
       try {
         await _deleteEntry(entry);
-      } on FileSystemException catch (e) {
-        if (await _typeOf(entry.path) == FileSystemEntityType.notFound) {
-          continue;
+      } catch (error, stackTrace) {
+        if (error is FileSystemException) {
+          if (await _typeOf(entry.path) == FileSystemEntityType.notFound) {
+            continue;
+          }
+          if (_isSharingViolation(error)) {
+            _logSkipped(
+              'legacy copy is still open',
+              entry.path,
+              includePath: false,
+            );
+            continue;
+          }
         }
-        if (_isSharingViolation(e)) {
-          _logSkipped(
-            'legacy copy is still open',
-            entry.path,
-            includePath: false,
-          );
-          continue;
+        if (failure == null) {
+          failure = error;
+          failureStackTrace = stackTrace;
+        } else {
+          _recordPurgeFailure(error, stackTrace);
         }
-        rethrow;
       }
+    }
+    if (failure != null) {
+      Error.throwWithStackTrace(failure, failureStackTrace!);
     }
   }
 
