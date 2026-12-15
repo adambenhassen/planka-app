@@ -49,6 +49,7 @@ class _FakeKeyring implements SecureKeyValueStore {
   /// Reads that succeed before every later read fails. Negative means no limit.
   int readsLeft = -1;
   final Map<String, String> data = {};
+  void Function(String key)? afterRead;
 
   void _check() {
     if (!reachable) throw PlatformException(code: 'keyring-unavailable');
@@ -65,7 +66,9 @@ class _FakeKeyring implements SecureKeyValueStore {
       throw PlatformException(code: 'keyring-unavailable');
     }
     if (readsLeft > 0) readsLeft--;
-    return data[key];
+    final value = data[key];
+    afterRead?.call(key);
+    return value;
   }
 
   @override
@@ -2546,6 +2549,225 @@ void main() {
         final output = logged.join('\n');
         expect(output, contains('one.tmp'));
         expect(output, contains('two.tmp'));
+      },
+    );
+
+    test(
+      'restore keeps a staged account closed when removal snapshot staging fails',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.markRemovalFailed(account.id);
+        await seed.writeCurrentId(account.id);
+
+        final files = FileKeyValueStore(dir);
+        keyring.data['accounts'] = '{corrupt main account list';
+        keyring.data['accounts.premerge'] = jsonEncode([account.toJson()]);
+        await files.write('accounts', jsonEncode([]));
+        await files.write(_markerKey('accounts'), 'merge');
+        await files.write('staged.accounts', 'accounts');
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        keyring.unwritableKeys.add('accountRemovalFailures.premerge');
+
+        final lifecycle = AccountCacheLifecycle();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, account.id);
+        expect(lifecycle.isUsable(account.id), isFalse);
+      },
+    );
+
+    test(
+      'a malformed merge account preserves the keyring value and marker',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        await _launch(keyring, dir).save([account]);
+        final original = keyring.data['accounts'];
+        final files = FileKeyValueStore(dir);
+        await files.write(
+          'accounts',
+          jsonEncode([
+            {
+              'serverUrl': account.serverUrl,
+              'userId': account.userId,
+              'displayName': account.displayName,
+            },
+          ]),
+        );
+        await files.write(_markerKey('accounts'), 'merge');
+        await files.write('staged.accounts', 'accounts');
+        await keyring.write('accounts.premerge', original!);
+
+        expect(await _launch(keyring, dir).load(), isEmpty);
+        expect(keyring.data['accounts'], original);
+        expect(await files.read(_markerKey('accounts')), 'merge');
+      },
+    );
+
+    test(
+      'an expired cold-outage account is absent after the keyring returns',
+      () async {
+        final keyring = _FakeKeyring();
+        final original = _userAccount('a', 'a-token');
+        final expired = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([original]);
+        await seed.writeCurrentId(original.id);
+
+        keyring.reachable = false;
+        final lifecycle = AccountCacheLifecycle();
+        final outage = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(outage.dispose);
+
+        expect(await outage.read(accountsProvider.future), isEmpty);
+        await outage.read(accountsProvider.notifier).upsert(expired);
+        await outage.read(currentAccountProvider.notifier).select(expired);
+        await outage
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(expired);
+
+        keyring.reachable = true;
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [original.id],
+        );
+        expect(recovered.read(currentAccountProvider)?.id, original.id);
+      },
+    );
+
+    test(
+      'restore retains verified removal state when its merge snapshot write fails',
+      () async {
+        final keyring = _FakeKeyring();
+        final removed = _userAccount('a', 'a-token');
+        final current = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([removed]);
+        await seed.markRemovalFailed(removed.id);
+
+        keyring.reachable = false;
+        final outage = _launch(keyring, dir);
+        expect(await outage.load(), isEmpty);
+        await outage.save([current]);
+        await outage.writeCurrentId(current.id);
+        final files = FileKeyValueStore(dir);
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+
+        keyring.reachable = true;
+        keyring.unwritableKeys.add('accountRemovalFailures.premerge');
+        final lifecycle = AccountCacheLifecycle();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, current.id);
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [removed.id, current.id],
+        );
+        expect(lifecycle.isUsable(removed.id), isFalse);
+        expect(lifecycle.isUsable(current.id), isTrue);
+      },
+    );
+
+    test(
+      'a legacy account missing a required field still allows sign-in',
+      () async {
+        final files = FileKeyValueStore(dir);
+        const accountId = 'https://keyring.example#legacy';
+        await files.write(
+          'accounts',
+          jsonEncode([
+            {
+              'serverUrl': 'https://keyring.example',
+              'token': 'legacy-token',
+              'userId': 'legacy',
+            },
+          ]),
+        );
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write('currentAccountId', accountId);
+        await files.write(_markerKey('currentAccountId'), 'replace');
+
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              _launch(_FakeKeyring(), dir),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+        expect(container.read(currentAccountProvider), isNull);
+
+        final signedIn = _userAccount('c', 'c-token');
+        await container.read(accountsProvider.notifier).upsert(signedIn);
+        expect(_tokens(await container.read(accountsProvider.future)), [
+          'c-token',
+        ]);
+      },
+    );
+
+    test(
+      'an outage after account migration leaves current ID marked and restorable',
+      () async {
+        final files = FileKeyValueStore(dir);
+        final account = _userAccount('a', 'a-token');
+        await AccountStore(files).save([account]);
+        await files.write('currentAccountId', account.id);
+
+        final keyring = _FakeKeyring();
+        keyring.afterRead = (key) {
+          if (key == 'accounts' && keyring.touched.contains('write accounts')) {
+            keyring.reachable = false;
+          }
+        };
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(_fileExists(dir, 'currentAccountId'), isTrue);
+        expect(await files.read(_markerKey('currentAccountId')), 'replace');
+        expect(container.read(currentAccountProvider)?.id, account.id);
       },
     );
 
