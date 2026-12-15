@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 import 'auth/auth_providers.dart';
 import 'auth/profile_lock.dart';
@@ -43,7 +46,12 @@ Future<Object?> restoreSession(Future<void> Function() restore) async {
   } on AppAlreadyOpenException catch (error) {
     return error;
   } on Object catch (error, stack) {
-    final message = redactDiagnostic(error);
+    final path = error is FileSystemException ? error.path : null;
+    final file = path == null || path.isEmpty ? 'unknown' : p.basename(path);
+    final message = error is FileSystemException
+        ? 'FileSystemException(errno: ${error.osError?.errorCode ?? 'unknown'}, '
+              'file: $file)'
+        : redactDiagnostic(error);
     debugPrint(
       'Session restore failed (${error.runtimeType}): $message\n'
       '${redactDiagnostic(stack)}',

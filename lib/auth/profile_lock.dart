@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
 /// Thrown when another instance of the app holds this Linux profile.
 class AppAlreadyOpenException implements Exception {
   const AppAlreadyOpenException();
@@ -19,9 +21,10 @@ abstract class ProfileLock {
 /// it until the process exits, so a crashed instance never leaves the profile
 /// locked.
 class FileProfileLock implements ProfileLock {
-  FileProfileLock(this._dir);
+  FileProfileLock(this._dir, {this.log});
 
   final Directory _dir;
+  final void Function(String message)? log;
 
   /// The handles stay open, since closing one releases its lock.
   static final _held = <RandomAccessFile>[];
@@ -37,15 +40,31 @@ class FileProfileLock implements ProfileLock {
     RandomAccessFile? handle;
     var locked = false;
     try {
-      await _dir.create(recursive: true);
-      handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
-      await handle.lock(FileLock.exclusive);
+      try {
+        await _dir.create(recursive: true);
+      } on FileSystemException catch (e) {
+        _logFailure('create directory', _dir.path, e);
+        rethrow;
+      }
+
+      final lockFile = File('${_dir.path}/.lock');
+      try {
+        handle = await lockFile.open(mode: FileMode.write);
+      } on FileSystemException catch (e) {
+        _logFailure('open lock file', lockFile.path, e);
+        rethrow;
+      }
+
+      try {
+        await handle.lock(FileLock.exclusive);
+      } on FileSystemException catch (e) {
+        if (_heldByAnother(e)) return false;
+        _logFailure('lock profile', lockFile.path, e);
+        rethrow;
+      }
       locked = true;
       _held.add(handle);
       return true;
-    } on FileSystemException catch (e) {
-      if (_heldByAnother(e)) return false;
-      rethrow;
     } finally {
       // Any failure, typed or not, must not leak the handle.
       if (!locked) {
@@ -59,5 +78,12 @@ class FileProfileLock implements ProfileLock {
   static bool _heldByAnother(FileSystemException e) {
     final code = e.osError?.errorCode;
     return code == 11 || code == 13;
+  }
+
+  void _logFailure(String operation, String path, FileSystemException error) {
+    log?.call(
+      'FileProfileLock $operation failed for ${p.basename(path)}: '
+      'FileSystemException(${error.osError?.errorCode ?? 'unknown'})',
+    );
   }
 }

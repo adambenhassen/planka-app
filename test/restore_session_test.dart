@@ -37,18 +37,28 @@ void main() {
     expect(output, isNot(contains('raw-token-text')));
   });
 
-  test('filesystem paths stay in logs, not the UI', () async {
-    const path = '/home/sam/.planka_app/accounts';
-    final logged = <String>[];
-    final previous = debugPrint;
-    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
-    addTearDown(() => debugPrint = previous);
+  test(
+    'filesystem errors log the errno and filename without the full path',
+    () async {
+      const path = '/home/sam/.planka_app/.lock';
+      final logged = <String>[];
+      final previous = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previous);
 
-    final error = await restoreSession(
-      () async => throw const FileSystemException('denied', path),
-    );
+      final error = await restoreSession(
+        () async => throw const FileSystemException(
+          'denied',
+          path,
+          OSError('denied', 13),
+        ),
+      );
 
-    expect(error, isA<StartupRestoreFailure>());
-    expect(logged.join('\n'), contains(path));
-  });
+      expect(error, isA<StartupRestoreFailure>());
+      final output = logged.join('\n');
+      expect(output, contains('13'));
+      expect(output, contains('.lock'));
+      expect(output, isNot(contains(path)));
+    },
+  );
 }

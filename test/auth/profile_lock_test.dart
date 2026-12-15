@@ -14,6 +14,25 @@ Future<String> _try(String profile) async {
   return result.stdout.toString().trim();
 }
 
+bool _permissionsAreEnforced() {
+  final root = Directory.systemTemp.createTempSync('planka_permission_check');
+  final file = File('${root.path}/unreadable')..writeAsStringSync('test');
+  try {
+    if (Process.runSync('chmod', ['000', file.path]).exitCode != 0) {
+      return false;
+    }
+    try {
+      file.openSync().closeSync();
+      return false;
+    } on FileSystemException {
+      return true;
+    }
+  } finally {
+    Process.runSync('chmod', ['600', file.path]);
+    root.deleteSync(recursive: true);
+  }
+}
+
 void main() {
   test(
     'a second process cannot take a profile lock while the first holds it, and can once the first exits',
@@ -57,5 +76,29 @@ void main() {
       expect(await FileProfileLock(profile).acquire(), isFalse);
     },
     skip: !Platform.isLinux,
+  );
+
+  test(
+    'an unopenable lock file reports a filesystem error',
+    () async {
+      final root = await Directory.systemTemp.createTemp('planka_profile_lock');
+      final profile = Directory('${root.path}/.planka_app')..createSync();
+      final lockFile = File('${profile.path}/.lock')..createSync();
+      final chmod = Process.runSync('chmod', ['000', lockFile.path]);
+      expect(chmod.exitCode, 0);
+      addTearDown(() {
+        Process.runSync('chmod', ['600', lockFile.path]);
+        root.deleteSync(recursive: true);
+      });
+      final logged = <String>[];
+
+      await expectLater(
+        FileProfileLock(profile, log: logged.add).acquire(),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(logged.join('\n'), contains('FileSystemException(13)'));
+      expect(logged.join('\n'), isNot(contains(root.path)));
+    },
+    skip: !Platform.isLinux || !_permissionsAreEnforced(),
   );
 }

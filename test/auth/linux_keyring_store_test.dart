@@ -153,8 +153,16 @@ Account _account(String token) => Account(
 );
 
 /// One app launch: a fresh store over the shared keyring and profile directory.
-AccountStore _launch(_FakeKeyring keyring, Directory dir) => AccountStore(
-  LinuxKeyringStore(keyring: keyring, files: FileKeyValueStore(dir)),
+AccountStore _launch(
+  _FakeKeyring keyring,
+  Directory dir, {
+  KeyringFallbackCallback? onFallback,
+}) => AccountStore(
+  LinuxKeyringStore(
+    keyring: keyring,
+    files: FileKeyValueStore(dir),
+    onFallback: onFallback,
+  ),
 );
 
 List<String> _tokens(List<Account> accounts) =>
@@ -780,12 +788,20 @@ void main() {
 
     test('a failed keyring read-back logs why restore was unverified', () async {
       final logged = _captureDebugPrint();
+      final notices = <KeyringFallbackNotice>[];
       await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
 
       expect(
-        _tokens(await _launch(_FakeKeyring(corruptWrites: true), dir).load()),
+        _tokens(
+          await _launch(
+            _FakeKeyring(corruptWrites: true),
+            dir,
+            onFallback: notices.add,
+          ).load(),
+        ),
         ['file-token'],
       );
+      expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
 
       expect(
         logged.join('\n'),
@@ -1066,6 +1082,27 @@ void main() {
         final next = _launch(keyring, dir);
         expect(_tokens(await next.load()), ['a-token', 'c-token']);
         expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
+      'a malformed staged account merge reports file storage fallback',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        keyring.data['accounts.premerge'] = 'malformed';
+        await FileKeyValueStore(dir).write(
+          'accounts',
+          jsonEncode([_userAccount('c', 'c-token').toJson()]),
+        );
+        await FileKeyValueStore(dir).write(_markerKey('accounts'), 'merge');
+        await FileKeyValueStore(dir).write('staged.accounts', 'accounts');
+        final notices = <KeyringFallbackNotice>[];
+        final recovering = _launch(keyring, dir, onFallback: notices.add);
+
+        expect(_tokens(await recovering.load()), ['c-token']);
+        expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
       },
     );
 

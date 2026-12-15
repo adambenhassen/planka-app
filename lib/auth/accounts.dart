@@ -246,7 +246,7 @@ SecureKeyValueStore linuxKeyValueStore({
       files: FileKeyValueStore(dir),
       onFallback: onFallback,
     ),
-    lock ?? FileProfileLock(dir),
+    lock ?? FileProfileLock(dir, log: debugPrint),
   );
 }
 
@@ -427,6 +427,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     }
     final reconciled = await _reconcile();
     _keyringActive = reconciled && !_keyringUnavailable;
+    if (!_keyringActive && !_keyringUnavailable) {
+      onFallback?.call(KeyringFallbackNotice.usingFileStorage);
+    }
   }
 
   Future<bool> _readFlag() async {
