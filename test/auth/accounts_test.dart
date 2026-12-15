@@ -1215,7 +1215,7 @@ void main() {
       expect(error, isA<CachePurgeException>());
       expect('$error', isNot(contains(account.token)));
       expect(
-        (error as CachePurgeException).cause,
+        (error as CachePurgeException).cause.message,
         isNot(contains(account.token)),
       );
       expect(envelopes.purgedAccountIds, [account.id]);

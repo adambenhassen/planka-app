@@ -547,16 +547,9 @@ void main() {
       final fallback = Directory(p.join(privateRoot.path, 'private'));
       cacheFallbackDirectory = (appName) async => fallback;
 
-      final lookup = await cacheSupportDirectory();
-      expect(lookup.path, fallback.path);
-      expect(bucket.existsSync(), isTrue);
-      expect(
-        File(p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'))
-            .existsSync(),
-        isFalse,
-      );
-
-      final support = await prepareCacheSupportDirectory();
+      // The path is returned only after one-time migration has prepared it.
+      final support = await cacheSupportDirectory();
+      expect(support.path, fallback.path);
 
       final moved = File(
         p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),

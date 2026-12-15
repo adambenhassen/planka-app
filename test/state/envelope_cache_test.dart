@@ -391,6 +391,37 @@ void main() {
     );
   });
 
+  test(
+    'a failed deletion intent is logged before the fallback is written',
+    () async {
+      if (Platform.isWindows) return;
+      const key = 'intent-write-failure';
+      await cache.put(key, env('stale'));
+      final intentPath = p.join(
+        dir.path,
+        'envelope_cache_delete_intents',
+        'unscoped',
+        '${sha256.convert(utf8.encode(key))}.pending',
+      );
+      await Directory(intentPath).create(recursive: true);
+
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
+
+      await cache.delete(key);
+
+      expect(
+        messages,
+        contains(startsWith('Envelope cache deletion intent write failed: ')),
+      );
+      expect(await cache.get(key), isNull);
+    },
+  );
+
   test('a failed read is logged and still reads as a miss', () async {
     if (Platform.isWindows) return;
     await cache.put('k', env('hello'));

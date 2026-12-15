@@ -2190,6 +2190,12 @@ void main() {
         fileService: fileService,
       );
       addTearDown(cache.dispose);
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
       const account = 'https://planka.example#open-false';
       const imageUrl = 'https://planka.example/attachments/10/cover.png';
       final key = plankaImageCacheKey(account, imageUrl);
@@ -2211,15 +2217,25 @@ void main() {
         failures.cast<CacheOperationException>(),
         everyElement(
           isA<CacheOperationException>()
-              .having((error) => error.operation, 'operation', 'openCacheInfo')
               .having(
-                (error) => error.cause?.errorType,
+                (error) => error.operation,
+                'operation',
+                CacheOperation.openCacheInfo,
+              )
+              .having(
+                (error) => error.cause.errorType,
                 'cause type',
                 'StateError',
               ),
         ),
       );
       expect(fileService.requests, 0);
+      expect(
+        messages.where(
+          (message) => message.startsWith('cache index not opened'),
+        ),
+        hasLength(1),
+      );
     },
   );
 
@@ -2375,7 +2391,7 @@ void main() {
         fixture.cache.purgeAccount(account),
         throwsA(
           isA<CachePurgeException>().having(
-            (e) => e.cause,
+            (e) => e.cause.message,
             'cause',
             contains('could not be restricted'),
           ),
@@ -2385,6 +2401,57 @@ void main() {
       chmodProcess = realChmod;
       await fixture.cache.purgeAccount(account);
       expect(cachedFiles(), isEmpty);
+    },
+  );
+
+  test(
+    'concurrent first writes to one cache key preserve the first writer bytes',
+    () async {
+      if (!Platform.isLinux) return;
+      const account = 'https://planka.example#concurrent-first-write';
+      const imageUrl = 'https://planka.example/attachments/concurrent.png';
+      final fixture = await _indexReadinessFixture(account);
+      final handle = fixture.cache.forAccount(account);
+      final key = plankaImageCacheKey(account, imageUrl);
+      await handle.putFile(
+        imageUrl,
+        Uint8List.fromList('seed'.codeUnits),
+        key: key,
+      );
+      final file = (await handle.getFileFromCache(
+        key,
+        ignoreMemCache: true,
+      ))!.file;
+      await file.delete();
+      final chmodStarted = Completer<void>();
+      final releaseChmod = Completer<void>();
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      var heldFirstChmod = false;
+      chmodProcess = (executable, arguments) async {
+        final target = arguments.last;
+        final isCacheFile =
+            p.isWithin(fixture.namespace.path, target) &&
+            !p.basename(target).startsWith('.') &&
+            FileSystemEntity.typeSync(target) == FileSystemEntityType.file;
+        if (isCacheFile && !heldFirstChmod) {
+          heldFirstChmod = true;
+          chmodStarted.complete();
+          await releaseChmod.future;
+        }
+        return realChmod(executable, arguments);
+      };
+
+      final firstWriter = file.openWrite(mode: FileMode.append);
+      await chmodStarted.future.timeout(const Duration(seconds: 5));
+      final populatedWriter = file.openWrite(mode: FileMode.append);
+      populatedWriter.write('first');
+      await populatedWriter.flush().timeout(const Duration(seconds: 5));
+      await populatedWriter.close().timeout(const Duration(seconds: 5));
+      releaseChmod.complete();
+      await firstWriter.close().timeout(const Duration(seconds: 5));
+
+      expect(await File(file.path).readAsString(), 'first');
     },
   );
 
@@ -2621,7 +2688,7 @@ void main() {
             .timeout(const Duration(seconds: 2)),
         throwsA(
           isA<CacheOperationException>().having(
-            (error) => error.cause?.errorType,
+            (error) => error.cause.errorType,
             'cause type',
             'StateError',
           ),
@@ -3159,6 +3226,60 @@ void main() {
       expect(firstErrors, hasLength(1));
       expect(firstErrors.single, isA<CacheOperationException>());
       expect(firstValues.whereType<FileInfo>(), isEmpty);
+    },
+  );
+
+  test(
+    'an unowned metadata failure is logged once and does not poison later purge',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_unowned_metadata');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+
+      final failure = _RepositoryFailure();
+      final delegate = _FailingCacheInfoRepository(
+        JsonCacheInfoRepository.withFile(
+          File(p.join(support.path, 'index.json')),
+        ),
+        failure,
+      );
+      final tracked = trackCacheInfoRepositoryForTesting(delegate);
+      BaseCacheManager createManager(String _) =>
+          CacheManager(Config('unowned_metadata', repo: tracked));
+      final cache = AccountImageCacheManager(createManager: createManager);
+      addTearDown(cache.dispose);
+      const account = 'https://planka.example#unowned-metadata';
+
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
+
+      failure.failNextUpdate = true;
+      await tracked.updateOrInsert(
+        CacheObject(
+          'https://planka.example/media/unowned.png',
+          key: 'unowned-key',
+          relativePath: 'unowned-key.file',
+          validTill: DateTime.now().add(const Duration(days: 1)),
+        ),
+      );
+
+      expect(
+        messages.where(
+          (message) => message.startsWith('cache metadata write failed'),
+        ),
+        hasLength(1),
+      );
+      await expectLater(
+        cache.purgeAccount(account),
+        throwsA(isA<CachePurgeException>()),
+      );
+      await cache.purgeAccount(account);
     },
   );
 

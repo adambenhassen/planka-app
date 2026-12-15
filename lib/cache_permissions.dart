@@ -28,30 +28,35 @@ bool get cachePermissionsApply {
 String Function() cachePlatformName = () => Platform.operatingSystem;
 
 /// A resolved cache directory and any one-time preparation it requires.
-/// Looking up [directory] is side-effect free; callers run [prepare] before
-/// creating cache data.
+/// Callers can access its path only after [prepare] completes.
 class CacheSupportLocation {
-  CacheSupportLocation(this.directory) : _prepare = null;
+  CacheSupportLocation(Directory directory)
+    : _directory = directory,
+      _prepare = null;
 
-  CacheSupportLocation._withPreparation(this.directory, this._prepare);
+  CacheSupportLocation._withPreparation(Directory directory, this._prepare)
+    : _directory = directory;
 
-  final Directory directory;
+  final Directory _directory;
   final Future<void> Function()? _prepare;
-  Future<void>? _prepared;
+  Future<Directory>? _prepared;
 
-  Future<void> prepare() async {
-    final prepare = _prepare;
-    if (prepare == null) return;
+  Future<Directory> prepare() async {
     final existing = _prepared;
     if (existing != null) return existing;
-    final attempt = prepare();
+    final attempt = _prepareLocation();
     _prepared = attempt;
     try {
-      await attempt;
+      return await attempt;
     } catch (_) {
       if (identical(_prepared, attempt)) _prepared = null;
       rethrow;
     }
+  }
+
+  Future<Directory> _prepareLocation() async {
+    await _prepare?.call();
+    return _directory;
   }
 }
 
@@ -84,16 +89,14 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   );
 }
 
-/// The application support directory every cache lives under. This is a path
-/// lookup only; use [prepareCacheSupportDirectory] before creating cache data.
+/// The prepared application support directory every cache lives under.
 Future<Directory> cacheSupportDirectory() async =>
-    (await resolveCacheSupportLocation()).directory;
+    (await resolveCacheSupportLocation()).prepare();
 
 /// Resolves the support location and completes its one-time cache migration.
 Future<Directory> prepareCacheSupportDirectory() async {
   final location = await resolveCacheSupportLocation();
-  await location.prepare();
-  return location.directory;
+  return location.prepare();
 }
 
 /// Resolves the private fallback for [appName]. Replaced in tests so they do

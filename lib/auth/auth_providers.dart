@@ -137,7 +137,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       // after the barrier and before this write must not reopen the account.
       await store.markRemovalFailed(accountId);
     } catch (e, s) {
-      throw CachePurgeException('account', e, s);
+      throw CachePurgeException.withCause('account', e, s);
     }
     // The barrier covers every cache family and every caller that retained a
     // handle before removal began.
@@ -180,7 +180,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
         markerFailure = e;
         markerFailureStack = s;
       }
-      throw CachePurgeException(
+      throw CachePurgeException.withCause(
         'account',
         markerFailure ?? firstFailure,
         markerFailureStack ?? firstFailureStack ?? StackTrace.current,
@@ -210,7 +210,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
           persistenceFailureStack = restoreStack;
         }
       }
-      throw CachePurgeException(
+      throw CachePurgeException.withCause(
         'account',
         persistenceFailure,
         persistenceFailureStack,
@@ -309,7 +309,7 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     );
     _selectionTail = operation.then<void>(
       (_) {},
-      onError: (Object _, StackTrace __) {},
+      onError: (Object _, StackTrace _) {},
     );
     return operation;
   }

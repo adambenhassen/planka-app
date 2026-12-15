@@ -425,8 +425,13 @@ class EnvelopeCache {
       if (!await intent.exists()) {
         throw StateError('Envelope deletion intent was not persisted');
       }
-    } catch (e) {
+    } catch (e, s) {
       if (e is AccountCacheClosedException) rethrow;
+      logCacheFailure(
+        'Envelope cache deletion intent write failed',
+        error: e,
+        stackTrace: s,
+      );
       // A malformed or unwritable .pending path cannot be the fail-closed
       // record. Keep a separate durable marker before touching either
       // envelope representation, and verify that marker independently.
@@ -440,7 +445,7 @@ class EnvelopeCache {
         if (fallbackError is AccountCacheClosedException) rethrow;
         recordFailure(fallbackError, fallbackStack);
         lease.ensureOpen();
-        throw CachePurgeException(
+        throw CachePurgeException.withCause(
           'envelopes',
           firstFailure!,
           firstFailureStack ?? StackTrace.current,
@@ -513,7 +518,7 @@ class EnvelopeCache {
     }
     lease.ensureOpen();
     if (firstFailure != null) {
-      throw CachePurgeException(
+      throw CachePurgeException.withCause(
         'envelopes',
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
@@ -528,7 +533,7 @@ class EnvelopeCache {
     try {
       await _lifecycle.beginRemoval(accountId);
     } catch (e, s) {
-      throw CachePurgeException('envelopes', e, s);
+      throw CachePurgeException.withCause('envelopes', e, s);
     }
     Object? firstFailure;
     StackTrace? firstFailureStack;
@@ -653,7 +658,7 @@ class EnvelopeCache {
     }
 
     if (firstFailure != null) {
-      throw CachePurgeException(
+      throw CachePurgeException.withCause(
         'envelopes',
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
