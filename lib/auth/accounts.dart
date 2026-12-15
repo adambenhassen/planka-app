@@ -30,6 +30,7 @@ enum KeyringFallbackNotice {
   profileStorageUnavailable,
   savedAccountsUnavailable,
   corruptProfileData,
+  signInBlocked,
   expiredAccountPruningFailed,
 }
 
@@ -380,8 +381,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// keyring subset of a merge-marked file list.
   var _servedPartialAccountList = false;
 
-  bool get isUsingPartialAccountList =>
-      _keyringUnavailable && _servedPartialAccountList;
+  bool get isUsingPartialAccountList => _servedPartialAccountList;
 
   /// Account ids from the launch probe or pre-merge snapshot let file-backed
   /// account lists tell whether they still include accounts from the keyring.

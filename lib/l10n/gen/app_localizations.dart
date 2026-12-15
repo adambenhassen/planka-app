@@ -292,11 +292,17 @@ abstract class AppLocalizations {
   /// **'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.'**
   String get noticeSavedAccountsUnavailable;
 
-  /// Persistent banner and error message explaining that unverified profile data blocks sign-in for this launch and how to recover
+  /// Persistent banner explaining that saved account data could not be restored and sign-in can recover access
   ///
   /// In en, this message translates to:
-  /// **'Saved profile data could not be verified. Sign-in is blocked for this launch. Check the system keyring and profile file permissions, then restart Planka.'**
+  /// **'Some saved profile data could not be verified. Sign in again to restore access.'**
   String get noticeCorruptProfileData;
+
+  /// Banner and error message explaining that unverified removal or current-account state blocks sign-in for this launch and how to recover
+  ///
+  /// In en, this message translates to:
+  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.'**
+  String get noticeSignInBlocked;
 
   /// Persistent banner explaining that an expired account could not be removed from partial Linux profile storage
   ///

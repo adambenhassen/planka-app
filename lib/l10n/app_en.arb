@@ -136,9 +136,13 @@
   "@noticeSavedAccountsUnavailable": {
     "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts"
   },
-  "noticeCorruptProfileData": "Saved profile data could not be verified. Sign-in is blocked for this launch. Check the system keyring and profile file permissions, then restart Planka.",
+  "noticeCorruptProfileData": "Some saved profile data could not be verified. Sign in again to restore access.",
   "@noticeCorruptProfileData": {
-    "description": "Persistent banner and error message explaining that unverified profile data blocks sign-in for this launch and how to recover"
+    "description": "Persistent banner explaining that saved account data could not be restored and sign-in can recover access"
+  },
+  "noticeSignInBlocked": "Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.",
+  "@noticeSignInBlocked": {
+    "description": "Banner and error message explaining that unverified removal or current-account state blocks sign-in for this launch and how to recover"
   },
   "noticeExpiredAccountPruningFailed": "Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.",
   "@noticeExpiredAccountPruningFailed": {

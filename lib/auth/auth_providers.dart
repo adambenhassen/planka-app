@@ -58,6 +58,11 @@ class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
   KeyringFallbackNotice? build() => null;
 
   void report(KeyringFallbackNotice notice) {
+    if (state == KeyringFallbackNotice.signInBlocked) return;
+    if (notice == KeyringFallbackNotice.signInBlocked) {
+      state = notice;
+      return;
+    }
     if (state == KeyringFallbackNotice.corruptProfileData) return;
     if (notice == KeyringFallbackNotice.corruptProfileData) {
       state = notice;
@@ -114,6 +119,17 @@ final accountsProvider = AsyncNotifierProvider<AccountsNotifier, List<Account>>(
   AccountsNotifier.new,
 );
 
+final signInBlockedProvider = NotifierProvider<SignInBlockedNotifier, bool>(
+  SignInBlockedNotifier.new,
+);
+
+class SignInBlockedNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void block() => state = true;
+}
+
 /// Changes whenever a completed account removal invalidates account-backed
 /// state. State providers watch this epoch so their in-memory values cannot
 /// outlive the cache purge that removed their account.
@@ -153,9 +169,7 @@ final cacheLifecycleProvider = Provider<AccountCacheLifecycle>(
 
 class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> _mutationTail = Future<void>.value();
-  // An empty list caused by unverified profile state must not authorize
-  // replacing the saved account list during sign-in.
-  var _profileStateUnavailable = false;
+  final _pendingRemovals = <String>{};
 
   Future<T> _serializeMutation<T>(Future<T> Function() mutation) {
     final previous = _mutationTail;
@@ -172,7 +186,6 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   @override
   Future<List<Account>> build() async {
-    _profileStateUnavailable = false;
     final store = ref.read(accountStoreProvider);
     final List<Account> accounts;
     try {
@@ -181,19 +194,19 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
           .report(KeyringFallbackNotice.corruptProfileData);
-      _profileStateUnavailable = true;
       return [];
     }
     final Set<String> removalIntents;
     try {
       removalIntents = await store.loadRemovalFailures();
     } on CorruptProfileStateException {
+      ref.read(signInBlockedProvider.notifier).block();
       ref
           .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.corruptProfileData);
-      _profileStateUnavailable = true;
+          .report(KeyringFallbackNotice.signInBlocked);
       return [];
     }
+    _pendingRemovals.addAll(removalIntents);
     final lifecycle = ref.read(cacheLifecycleProvider);
     for (final accountId in removalIntents) {
       lifecycle.restoreRemovalFailure(accountId);
@@ -207,7 +220,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> upsert(Account account) => _serializeMutation(() async {
     // Await the loaded list so a call during loading can't drop stored accounts.
     final current = await future;
-    if (_profileStateUnavailable) {
+    if (ref.read(signInBlockedProvider)) {
       throw const CorruptProfileStateException();
     }
     final list = <Account>[...current]
@@ -221,6 +234,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   });
 
   Future<void> removeExpired(Account expected) => _serializeMutation(() async {
+    if (_pendingRemovals.contains(expected.id)) return;
     final store = ref.read(accountStoreProvider);
     if (!store.shouldPruneExpiredAccounts) return;
     final current = await future;
@@ -241,6 +255,8 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       final store = ref.read(accountStoreProvider);
       Object? firstFailure;
       StackTrace? firstFailureStack;
+      final alreadyPending = _pendingRemovals.contains(accountId);
+      _pendingRemovals.add(accountId);
       // Persist the removal intent before closing the shared cache barrier. This
       // makes a crash between barrier establishment and purge fail closed on
       // restart.
@@ -249,6 +265,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
         // after the barrier and before this write must not reopen the account.
         await store.markRemovalFailed(accountId);
       } catch (e, s) {
+        if (!alreadyPending) _pendingRemovals.remove(accountId);
         throw CachePurgeException('account', e, s);
       }
       // The barrier covers every cache family and every caller that retained a
@@ -330,6 +347,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       }
       state = AsyncData(list);
       lifecycle.completeRemoval(accountId);
+      _pendingRemovals.remove(accountId);
       final current = ref.read(currentAccountProvider);
       return current != null && current.id == accountId ? current : null;
     });
@@ -380,11 +398,13 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     try {
       id = await store.readCurrentId();
     } on CorruptProfileStateException {
+      ref.read(signInBlockedProvider.notifier).block();
       ref
           .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.corruptProfileData);
+          .report(KeyringFallbackNotice.signInBlocked);
       return;
     }
+    if (ref.read(signInBlockedProvider)) return;
     if (id == null) return;
     final accounts = await ref.read(accountsProvider.future);
     final restored = accounts.where((a) => a.id == id).firstOrNull;
@@ -469,6 +489,9 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     bool persistCurrentId = true,
     void Function()? beforePublish,
   }) async {
+    if (account != null && ref.read(signInBlockedProvider)) {
+      throw const CorruptProfileStateException();
+    }
     final previous = state;
     final credentialsChanged = previous == null
         ? account != null
@@ -497,6 +520,9 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   /// assembles and stores the account, then selects it. Keeps the repository
   /// and model layers out of the login UI.
   Future<void> signIn(PlankaApi api, String serverUrl) async {
+    if (ref.read(signInBlockedProvider)) {
+      throw const CorruptProfileStateException();
+    }
     final me = PlankaUser.fromJson((await PlankaRepo(api).me()).item);
     final account = Account(
       serverUrl: serverUrl,

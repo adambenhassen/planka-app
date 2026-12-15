@@ -6,9 +6,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
 import 'package:planka_app/cache_lifecycle.dart';
+import 'package:planka_app/cache_purge.dart';
+import 'package:planka_app/state/envelope_cache.dart';
 
 /// In-memory stand-in for the Secret Service. [reachable] false makes every
 /// call fail, as it does with no keyring running. [corruptWrites] (or a key in
@@ -403,6 +406,61 @@ class _FailFirstFileDelete
       (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
+class _GatedRemovalIntentFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
+  _GatedRemovalIntentFiles(this._inner);
+
+  final SecureKeyValueStore _inner;
+  final removalIntentWriteStarted = Completer<void>();
+  final releaseRemovalIntentWrite = Completer<void>();
+  var _gateFirstWrite = true;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == 'accountRemovalFailures' && _gateFirstWrite) {
+      _gateFirstWrite = false;
+      removalIntentWriteStarted.complete();
+      await releaseRemovalIntentWrite.future;
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
+class _FailOnceEnvelopeCache extends EnvelopeCache {
+  var failNextPurge = true;
+
+  @override
+  Future<void> purgeAccount(String accountId) async {
+    if (failNextPurge) {
+      failNextPurge = false;
+      throw StateError('purge failed');
+    }
+  }
+}
+
+class _NoopEnvelopeCache extends EnvelopeCache {
+  @override
+  Future<void> purgeAccount(String accountId) async {}
+}
+
+class _NoopImageCache extends AccountImageCacheManager {
+  @override
+  Future<void> purgeAccount(String accountId) async {}
+
+  @override
+  Future<void> evictDecodedAccount(String accountId) async {}
+}
+
 /// Leaves an unmarked stale current ID during startup, then fails publishing
 /// the fallback marker after sign-out removes that stale file.
 class _StaleCurrentIdRollbackFiles
@@ -634,6 +692,8 @@ void main() {
         _markerKey('currentAccountId'),
         'corrupt',
       );
+      keyring.reachable = false;
+      final savedKeyringAccounts = keyring.data['accounts'];
 
       late ProviderContainer container;
       final store = AccountStore(
@@ -655,9 +715,95 @@ void main() {
       expect(container.read(currentAccountProvider), isNull);
       expect(
         container.read(keyringFallbackNoticeProvider),
-        KeyringFallbackNotice.corruptProfileData,
+        KeyringFallbackNotice.signInBlocked,
       );
+      final signedIn = _userAccount('b', 'new-token');
+      await expectLater(
+        container.read(accountsProvider.notifier).upsert(signedIn),
+        throwsA(isA<CorruptProfileStateException>()),
+      );
+      await expectLater(
+        container.read(currentAccountProvider.notifier).select(signedIn),
+        throwsA(isA<CorruptProfileStateException>()),
+      );
+      expect(keyring.data['accounts'], savedKeyringAccounts);
+      expect(await FileKeyValueStore(dir).read('accounts'), isNull);
+      expect(container.read(currentAccountProvider), isNull);
     });
+
+    test(
+      'a 401 during failed removal keeps the account retryable after restart',
+      () async {
+        final account = _userAccount('c', 'c-token');
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('accounts', jsonEncode([account.toJson()]));
+        await innerFiles.write(_markerKey('accounts'), 'merge');
+        final files = _GatedRemovalIntentFiles(innerFiles);
+        final keyring = _FakeKeyring(reachable: false);
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_FailOnceEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(() {
+          if (!files.releaseRemovalIntentWrite.isCompleted) {
+            files.releaseRemovalIntentWrite.complete();
+          }
+        });
+
+        expect(_tokens(await container.read(accountsProvider.future)), [
+          'c-token',
+        ]);
+        await container.read(currentAccountProvider.notifier).select(account);
+        final removal = container
+            .read(accountsProvider.notifier)
+            .remove(account.id);
+        await files.removalIntentWriteStarted.future;
+        final expiry = container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(account);
+        await pumpEventQueue();
+
+        files.releaseRemovalIntentWrite.complete();
+        await expectLater(removal, throwsA(isA<CachePurgeException>()));
+        await expiry;
+
+        expect(_tokens(await store.load()), ['c-token']);
+        expect(await store.loadRemovalFailures(), contains(account.id));
+        expect(lifecycle.isUsable(account.id), isFalse);
+
+        final restartedLifecycle = AccountCacheLifecycle();
+        final restartedStore = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final restarted = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(restartedStore),
+            cacheLifecycleProvider.overrideWithValue(restartedLifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(restarted.dispose);
+
+        expect(_tokens(await restarted.read(accountsProvider.future)), [
+          'c-token',
+        ]);
+        expect(restartedLifecycle.isUsable(account.id), isFalse);
+        await restarted.read(accountsProvider.notifier).remove(account.id);
+        expect(await restartedStore.load(), isEmpty);
+        expect(await restartedStore.loadRemovalFailures(), isEmpty);
+      },
+    );
 
     test('uses the file store when no Secret Service is reachable', () async {
       final keyring = _FakeKeyring(reachable: false);
@@ -2122,6 +2268,50 @@ void main() {
     );
 
     test(
+      'expiry prunes a partial list after the merge marker delete fails',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()]);
+        final rawFiles = FileKeyValueStore(dir);
+        await rawFiles.write(_flagFile, 'true');
+        await rawFiles.write('accounts', jsonEncode([accountC.toJson()]));
+        await rawFiles.write(_markerKey('accounts'), 'merge');
+        await rawFiles.write('currentAccountId', accountC.id);
+        await rawFiles.write(_markerKey('currentAccountId'), 'replace');
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailFirstFileDelete(rawFiles, _markerKey('accounts')),
+          ),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+        expect(container.read(currentAccountProvider)?.id, accountC.id);
+        expect(store.shouldPruneExpiredAccounts, isTrue);
+
+        await container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(accountC);
+        expect(await container.read(accountsProvider.future), isEmpty);
+
+        expect(
+          (await _launch(keyring, dir).load()).map((account) => account.id),
+          [accountA.id],
+        );
+      },
+    );
+
+    test(
       'a leftover pre-merge copy with no merge in progress is deleted and never listed',
       () async {
         final keyring = _FakeKeyring();
@@ -3144,12 +3334,18 @@ void main() {
         await files.write('currentAccountId', accountId);
         await files.write(_markerKey('currentAccountId'), 'replace');
 
-        final container = ProviderContainer(
-          overrides: [
-            accountStoreProvider.overrideWithValue(
-              _launch(_FakeKeyring(), dir),
-            ),
-          ],
+        late ProviderContainer container;
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(),
+            files: FileKeyValueStore(dir),
+            onFallback: (notice) => container
+                .read(keyringFallbackNoticeProvider.notifier)
+                .report(notice),
+          ),
+        );
+        container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
         );
         addTearDown(container.dispose);
 
@@ -3161,6 +3357,10 @@ void main() {
         expect(_tokens(await container.read(accountsProvider.future)), [
           'c-token',
         ]);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.corruptProfileData,
+        );
       },
     );
 

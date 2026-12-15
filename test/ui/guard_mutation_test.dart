@@ -50,11 +50,11 @@ void main() {
     expect(find.byType(SnackBar), findsNothing);
   });
 
-  testWidgets('corrupt profile failures show a localized recovery message', (
+  testWidgets('blocked sign-in failures show a localized recovery message', (
     tester,
   ) async {
     final ctx = await _pumpHost(tester);
-    final message = AppLocalizations.of(ctx).noticeCorruptProfileData;
+    final message = AppLocalizations.of(ctx).noticeSignInBlocked;
 
     guardMutation(
       ctx,

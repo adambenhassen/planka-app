@@ -1037,7 +1037,7 @@ void main() {
       ]);
       expect(
         first.read(keyringFallbackNoticeProvider),
-        KeyringFallbackNotice.corruptProfileData,
+        KeyringFallbackNotice.signInBlocked,
       );
 
       final restartedStore = newStore();
@@ -1054,7 +1054,7 @@ void main() {
     },
   );
 
-  test('corrupt account-list reads also block sign-in for this launch', () async {
+  test('corrupt account-list reads allow sign-in recovery', () async {
     final storage = _CorruptAccountListStorage();
     final store = AccountStore(storage);
     final container = ProviderContainer(
@@ -1069,11 +1069,12 @@ void main() {
     );
 
     expect(await container.read(accountsProvider.future), isEmpty);
-    await expectLater(
-      container.read(accountsProvider.notifier).upsert(signedIn),
-      throwsA(isA<CorruptProfileStateException>()),
+    await container.read(accountsProvider.notifier).upsert(signedIn);
+    expect(storage.data['accounts'], contains('new-token'));
+    expect(
+      container.read(keyringFallbackNoticeProvider),
+      KeyringFallbackNotice.corruptProfileData,
     );
-    expect(storage.data.containsKey('accounts'), isFalse);
   });
 
   test('failed removal-intent persistence leaves the account open', () async {

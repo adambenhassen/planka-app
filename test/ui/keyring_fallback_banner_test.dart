@@ -104,7 +104,7 @@ void main() {
   );
 
   testWidgets(
-    'corrupt profile state explains that sign-in is blocked for this launch',
+    'recoverable corrupt profile data prompts sign-in recovery',
     (tester) async {
       final container = ProviderContainer();
       addTearDown(container.dispose);
@@ -125,12 +125,34 @@ void main() {
 
       final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
       expect(find.text(l10n.noticeCorruptProfileData), findsOneWidget);
-      expect(
-        find.textContaining('Sign-in is blocked for this launch'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('Sign-in is blocked'), findsNothing);
     },
   );
+
+  testWidgets('blocked sign-in explains the restart recovery step', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    container
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.signInBlocked);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: KeyringFallbackBanner(child: const Scaffold()),
+        ),
+      ),
+    );
+
+    final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+    expect(find.text(l10n.noticeSignInBlocked), findsOneWidget);
+    expect(find.textContaining('restart Planka'), findsOneWidget);
+  });
 
   testWidgets('profile and saved account failures explain how to recover', (
     tester,
