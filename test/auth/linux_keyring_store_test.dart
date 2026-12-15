@@ -1620,6 +1620,42 @@ void main() {
     );
 
     test(
+      'a replace restore refreshes known account ids before removal state fails',
+      () async {
+        final keyring = _FakeKeyring();
+        final probed = _userAccount('a', 'a-token');
+        final replacement = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([probed]);
+        await seed.writeCurrentId(probed.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accounts', jsonEncode([replacement.toJson()]));
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write('currentAccountId', replacement.id);
+        await files.write(_markerKey('currentAccountId'), 'replace');
+        keyring.unreadableKeys.add('accountRemovalFailures');
+
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(await container.read(accountsProvider.future), isEmpty);
+        expect(container.read(currentAccountProvider), isNull);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
+        expect(keyring.data['accounts'], contains('c-token'));
+      },
+    );
+
+    test(
       'restore leaves replacement accounts unchanged when keyring removal state is unreadable',
       () async {
         final keyring = _FakeKeyring();
@@ -2569,7 +2605,10 @@ void main() {
       final keyring = _FakeKeyring();
       keyring.data['accounts'] =
           '[{"serverUrl":"https://keyring.example","token":"raw-unregistered-token"}x';
-      expect(await _launch(keyring, dir).load(), isEmpty);
+      await expectLater(
+        _launch(keyring, dir).load(),
+        throwsA(isA<CorruptProfileStateException>()),
+      );
 
       expect(logged.join('\n'), isNot(contains('raw-unregistered-token')));
     });
@@ -2640,7 +2679,7 @@ void main() {
     );
 
     test(
-      'restore keeps a legacy file session open when keyring removal state is unreadable',
+      'restore blocks a legacy file account after migration when removal state is unreadable',
       () async {
         final files = FileKeyValueStore(dir);
         final account = _userAccount('legacy', 'legacy-token');
@@ -2658,7 +2697,12 @@ void main() {
 
         await container.read(currentAccountProvider.notifier).restore();
 
-        expect(container.read(currentAccountProvider)?.id, account.id);
+        expect(container.read(currentAccountProvider), isNull);
+        expect(await container.read(accountsProvider.future), isEmpty);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
       },
     );
 
@@ -3177,7 +3221,10 @@ void main() {
         await files.write('staged.accounts', 'accounts');
         await keyring.write('accounts.premerge', original!);
 
-        expect(await _launch(keyring, dir).load(), isEmpty);
+        await expectLater(
+          _launch(keyring, dir).load(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
         expect(keyring.data['accounts'], original);
         expect(await files.read(_markerKey('accounts')), 'merge');
       },
@@ -3365,7 +3412,7 @@ void main() {
     );
 
     test(
-      'an outage after account migration leaves current ID marked and restorable',
+      'an outage during account migration keeps current ID marked until recovery',
       () async {
         final files = FileKeyValueStore(dir);
         final account = _userAccount('a', 'a-token');
@@ -3390,7 +3437,22 @@ void main() {
         expect(_fileExists(dir, 'accounts'), isFalse);
         expect(_fileExists(dir, 'currentAccountId'), isTrue);
         expect(await files.read(_markerKey('currentAccountId')), 'replace');
-        expect(container.read(currentAccountProvider)?.id, account.id);
+        expect(container.read(currentAccountProvider), isNull);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
+
+        keyring.reachable = true;
+        keyring.afterRead = null;
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(recovered.dispose);
+        await recovered.read(currentAccountProvider.notifier).restore();
+        expect(recovered.read(currentAccountProvider)?.id, account.id);
       },
     );
 

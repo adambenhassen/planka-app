@@ -79,13 +79,13 @@ void main() {
   });
 
   testWidgets(
-    'failed expired-account pruning is surfaced above outage notice',
+    'later outage notices replace the expired-account pruning warning',
     (tester) async {
       final container = ProviderContainer();
       addTearDown(container.dispose);
       final notice = container.read(keyringFallbackNoticeProvider.notifier);
-      notice.report(KeyringFallbackNotice.savedAccountsUnavailable);
       notice.report(KeyringFallbackNotice.expiredAccountPruningFailed);
+      notice.report(KeyringFallbackNotice.profileStorageUnavailable);
 
       await tester.pumpWidget(
         UncontrolledProviderScope(
@@ -99,7 +99,11 @@ void main() {
       );
 
       final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
-      expect(find.text(l10n.noticeExpiredAccountPruningFailed), findsOneWidget);
+      expect(find.text(l10n.noticeProfileStorageUnavailable), findsOneWidget);
+
+      notice.report(KeyringFallbackNotice.savedAccountsUnavailable);
+      await tester.pump();
+      expect(find.text(l10n.noticeSavedAccountsUnavailable), findsOneWidget);
     },
   );
 

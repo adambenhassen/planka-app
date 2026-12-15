@@ -673,6 +673,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       }
     }
     _rememberKeyringRead(key, fileValue);
+    if (key == _AccountStorageKey.accounts.storageKey) {
+      _rememberKeyringAccountIds(fileValue);
+    }
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
     return true;
@@ -1362,17 +1365,18 @@ class AccountStore {
       return (jsonDecode(raw) as List)
           .map((e) => Account.fromJson((e as Map).cast<String, dynamic>()))
           .toList();
-    } catch (e) {
-      // Corrupt or schema-evolved storage must not crash app start (this runs
-      // during boot via session restore): treat it as no saved accounts and
-      // let the user re-authenticate. Log it — a decrypt failure here is a
-      // silent forced-relogin, indistinguishable from "no saved accounts"
-      // without this line.
+    } on FormatException catch (e) {
       debugPrint(
-        'AccountStore.load failed, treating as no accounts: '
+        'AccountStore.load found corrupt account data: '
         '${_formatAccountStorageError(e)}',
       );
-      return [];
+      throw const CorruptProfileStateException();
+    } on TypeError catch (e) {
+      debugPrint(
+        'AccountStore.load found corrupt account data: '
+        '${_formatAccountStorageError(e)}',
+      );
+      throw const CorruptProfileStateException();
     }
   }
 

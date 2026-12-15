@@ -58,28 +58,20 @@ class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
   KeyringFallbackNotice? build() => null;
 
   void report(KeyringFallbackNotice notice) {
-    if (state == KeyringFallbackNotice.signInBlocked) return;
-    if (notice == KeyringFallbackNotice.signInBlocked) {
+    final current = state;
+    if (current == null || _priority(notice) > _priority(current)) {
       state = notice;
-      return;
     }
-    if (state == KeyringFallbackNotice.corruptProfileData) return;
-    if (notice == KeyringFallbackNotice.corruptProfileData) {
-      state = notice;
-      return;
-    }
-    if (notice == KeyringFallbackNotice.expiredAccountPruningFailed) {
-      state = notice;
-      return;
-    }
-    if (state == KeyringFallbackNotice.expiredAccountPruningFailed) return;
-    if (state == KeyringFallbackNotice.savedAccountsUnavailable) return;
-    if (state == KeyringFallbackNotice.profileStorageUnavailable &&
-        notice == KeyringFallbackNotice.usingFileStorage) {
-      return;
-    }
-    state = notice;
   }
+
+  int _priority(KeyringFallbackNotice notice) => switch (notice) {
+    KeyringFallbackNotice.usingFileStorage => 0,
+    KeyringFallbackNotice.expiredAccountPruningFailed => 1,
+    KeyringFallbackNotice.profileStorageUnavailable => 2,
+    KeyringFallbackNotice.savedAccountsUnavailable => 3,
+    KeyringFallbackNotice.corruptProfileData => 4,
+    KeyringFallbackNotice.signInBlocked => 5,
+  };
 
   void dismiss() => state = null;
 }
@@ -187,14 +179,14 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   @override
   Future<List<Account>> build() async {
     final store = ref.read(accountStoreProvider);
-    final List<Account> accounts;
+    List<Account> accounts;
     try {
       accounts = await store.load();
     } on CorruptProfileStateException {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
           .report(KeyringFallbackNotice.corruptProfileData);
-      return [];
+      accounts = [];
     }
     final Set<String> removalIntents;
     try {
