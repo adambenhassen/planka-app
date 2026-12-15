@@ -194,6 +194,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
   /// Downloads an attachment to an owner-only copy (cookie-authenticated,
   /// root-level download route) and opens it with the platform default app.
   Future<void> _openAttachment(
+    BuildContext context,
     AppLocalizations l10n,
     PlankaApi api,
     PlankaAttachment a,
@@ -207,7 +208,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       path = await copies.prepare(a.id, a.name);
     } on FileSystemException catch (e) {
       // The owner needs the location and the step that makes opening available.
-      debugPrint('attachment copies refused: ${redactDiagnostic(e)}');
+      debugPrint('attachment copies refused');
       final refusedPath = e.path;
       final location = refusedPath == null || refusedPath.isEmpty
           ? ''
@@ -216,7 +217,24 @@ class _CardSheetState extends ConsumerState<CardSheet> {
           ? 'Fix the cause above, then restart the app.'
           : 'Check the named path and permissions, make the attachment copies '
                 'folder owner-only, then restart the app.';
-      throw ApiException(null, '${e.message}$location\n$nextStep');
+      if (!context.mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          content: SingleChildScrollView(
+            child: SelectableText('${e.message}$location\n$nextStep'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text(
+                MaterialLocalizations.of(dialogContext).okButtonLabel,
+              ),
+            ),
+          ],
+        ),
+      );
+      return;
     }
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
@@ -539,7 +557,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
                 guardMutation(context, notifier.setCover(cardId, id)),
             onOpen: (a) => guardMutation(
               context,
-              _openAttachment(l10n, ref.read(apiProvider), a),
+              _openAttachment(context, l10n, ref.read(apiProvider), a),
             ),
             onUpload: (path, name) => guardMutation(
               context,

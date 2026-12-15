@@ -10,6 +10,28 @@ import 'package:path_provider/path_provider.dart';
 
 import 'security_redaction.dart';
 
+class _UnownedLegacyCopyFailure extends FileSystemException {
+  _UnownedLegacyCopyFailure(String path)
+    : super('legacy attachment copy is owned by another user', path);
+}
+
+class _AttachmentCopiesRefusal extends FileSystemException {
+  _AttachmentCopiesRefusal(
+    String message,
+    String? path,
+    this.diagnostic, {
+    OSError? osError,
+  }) : super(message, path, osError);
+
+  final String diagnostic;
+}
+
+String _cleanupDiagnostic(Object error) => switch (error) {
+  _UnownedLegacyCopyFailure failure => failure.message,
+  _AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
+  _ => redactDiagnostic(error),
+};
+
 final attachmentCopiesProvider = Provider<AttachmentCopies>(
   (ref) => AttachmentCopies(),
 );
@@ -22,7 +44,7 @@ Future<void> purgeStaleCopiesAtLaunch(ProviderContainer container) {
   return container.read(attachmentCopiesProvider).purgeStale().catchError((
     Object e,
   ) {
-    debugPrint('attachment copies purge failed: ${redactDiagnostic(e)}');
+    debugPrint('attachment copies purge failed: ${_cleanupDiagnostic(e)}');
   });
 }
 
@@ -110,8 +132,8 @@ class AttachmentCopies {
 
   /// The names runs get: `run-<token>`, and `removing-run-<token>` once a purge
   /// has renamed one. Nothing else under the copies root is touched by a purge.
-  static final _runName = RegExp(r'^run-[a-z0-9-]+$');
-  static final _removingRunName = RegExp(r'^removing-run-[a-z0-9-]+$');
+  static final _runName = RegExp(r'^run-[0-9a-f]{32}$');
+  static final _removingRunName = RegExp(r'^removing-run-[0-9a-f]{32}$');
 
   /// How long an unpublished run must go unchanged before a purge removes it.
   static const _unpublishedRunAge = Duration(days: 1);
@@ -306,6 +328,34 @@ class AttachmentCopies {
     if (stat.type == FileSystemEntityType.notFound) return false;
     if ((stat.mode & _groupOrOtherBits) != 0) return false;
     return _isOwnedByUser(path);
+  }
+
+  Future<void> _verifyPosixMode(
+    String path,
+    String expectedMode,
+    FileSystemEntityType expectedType,
+    String description, {
+    bool requireOwner = false,
+  }) async {
+    if (!_usesPosixModes()) return;
+    if (await _typeOf(path) != expectedType) {
+      throw FileSystemException(
+        '$description is not the expected file type',
+        path,
+      );
+    }
+    final actualMode = (await FileStat.stat(path)).mode & 0x1ff;
+    final expected = int.parse(expectedMode, radix: 8);
+    if (actualMode != expected) {
+      throw FileSystemException(
+        '$description mode is ${actualMode.toRadixString(8)}, '
+        'expected $expectedMode',
+        path,
+      );
+    }
+    if (requireOwner && !await _isOwnedByUser(path)) {
+      throw FileSystemException('$description is not owned by this user', path);
+    }
   }
 
   /// Whether [path] is owned by this user. A failed lookup throws, so it is never
@@ -504,16 +554,30 @@ class AttachmentCopies {
     return !_usesPosixModes() || await _isOwnedByUser(path);
   }
 
-  /// Makes [path], a directory this user owns, owner-only again when its group
-  /// or others can write to it. A directory another user owns is refused.
+  /// Makes [path], a directory this user owns, exactly owner-only. A directory
+  /// another user owns is refused.
   Future<void> _restrictOwnedDirectory(String path) async {
     if (!await _isOwnedByUser(path)) {
       throw FileSystemException('directory is not owned by this user', path);
     }
+    final resolved = await Directory(path).resolveSymbolicLinks();
     final mode = (await FileStat.stat(path)).mode;
-    if ((mode & (_groupWrite | _otherWrite)) != 0) {
+    if ((mode & _groupOrOtherBits) != 0) {
       await _chmod(path, '700');
+      if (await Directory(path).resolveSymbolicLinks() != resolved) {
+        throw FileSystemException(
+          'copies directory changed during its chmod',
+          path,
+        );
+      }
     }
+    await _verifyPosixMode(
+      path,
+      '700',
+      FileSystemEntityType.directory,
+      'copies directory',
+      requireOwner: true,
+    );
   }
 
   /// Whether everything under [dir] is a file or directory, with no link. Links
@@ -582,7 +646,7 @@ class AttachmentCopies {
     } catch (e, stackTrace) {
       _recordPurgeFailure(e, stackTrace);
       debugPrint(
-        'attachment copies purge failed: ${redactDiagnostic(e)}\n'
+        'attachment copies purge failed: ${_cleanupDiagnostic(e)}\n'
         '${redactDiagnostic(stackTrace)}',
       );
       rethrow;
@@ -630,7 +694,16 @@ class AttachmentCopies {
           created.path,
         );
       }
-      if (result.exitCode == 0) continue;
+      if (result.exitCode == 0) {
+        await _verifyPosixMode(
+          created.path,
+          '700',
+          FileSystemEntityType.directory,
+          'copies directory',
+          requireOwner: true,
+        );
+        continue;
+      }
       // Another launch may have created this component after the check above,
       // so mkdir reports it exists. That is fine only if what it made is still a
       // real directory this user owns, owner-only. Anything else is refused.
@@ -646,7 +719,8 @@ class AttachmentCopies {
   /// other user can reach. A lookup that fails throws.
   Future<bool> _isOwnPrivateDirectory(String path) async {
     if (await _typeOf(path) != FileSystemEntityType.directory) return false;
-    return _isOwnerOnly(path);
+    if (((await FileStat.stat(path)).mode & 0x1ff) != 0x1c0) return false;
+    return _isOwnedByUser(path);
   }
 
   /// Runs [purge] while holding the purge lock file in [dir]. A lock entry that
@@ -859,12 +933,13 @@ class AttachmentCopies {
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
   /// touched, never an update APK, and links are never followed. A file another
-  /// user owns is not this app's to remove, so it is skipped. A copy another
-  /// app still has open is skipped too. Any other failure stops the purge, as
-  /// for run copies, so stale data is not left unnoticed.
+  /// user owns cannot be removed, so the purge refuses new copies and gives its
+  /// path to the owner without logging the personal filename. A copy another
+  /// app still has open is skipped.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
+    String? unownedPath;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
@@ -879,7 +954,12 @@ class AttachmentCopies {
         );
         if (owned == null) continue;
         if (!owned) {
-          _logSkipped('legacy copy is not owned', entry.path);
+          _logSkipped(
+            'legacy copy is not owned',
+            entry.path,
+            includePath: false,
+          );
+          unownedPath ??= entry.path;
           continue;
         }
       }
@@ -887,18 +967,28 @@ class AttachmentCopies {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
         if (_isSharingViolation(e)) {
-          _logSkipped('legacy copy is still open', entry.path);
+          _logSkipped(
+            'legacy copy is still open',
+            entry.path,
+            includePath: false,
+          );
           continue;
         }
         rethrow;
       }
     }
+    if (unownedPath != null) {
+      throw _UnownedLegacyCopyFailure(unownedPath);
+    }
   }
 
-  static void _logSkipped(String reason, String path) {
-    debugPrint(
-      'attachment copies purge skipped $reason: ${redactDiagnostic(path)}',
-    );
+  static void _logSkipped(
+    String reason,
+    String path, {
+    bool includePath = true,
+  }) {
+    final location = includePath ? ': ${redactDiagnostic(path)}' : '';
+    debugPrint('attachment copies purge skipped $reason$location');
   }
 
   /// Whether [e] is a sharing violation from deleting a file or run directory
@@ -939,22 +1029,80 @@ class AttachmentCopies {
     // failed scan adds to _purgeErrors, which the check below reports.
     await purgeStale();
     final run = await _runDir();
+    await _validateRunDirectory(run);
     // Each open gets a new directory, so reopening an attachment never
     // truncates a copy that a viewer from an earlier open may still be reading.
     final copyDir = Directory(p.join(run.path, 'open-${_opened++}'));
     await copyDir.create();
-    await _chmod(copyDir.path, '700');
-    // Attachment ids and names are user-supplied; strip path separators so they
-    // can't escape the copy directory.
-    final safeId = _oneComponent(id);
-    final safeName = _oneComponent(name);
-    final path = p.join(copyDir.path, 'planka-$safeId-$safeName');
-    if (!p.isWithin(copyDir.path, path)) {
-      throw FileSystemException('copy would leave its directory', path);
+    try {
+      await _chmod(copyDir.path, '700');
+      await _verifyPosixMode(
+        copyDir.path,
+        '700',
+        FileSystemEntityType.directory,
+        'attachment copy directory',
+        requireOwner: true,
+      );
+      // Attachment ids and names are user-supplied; strip path separators so
+      // they can't escape the copy directory.
+      final safeId = _oneComponent(id);
+      final safeName = _oneComponent(name);
+      final path = p.join(copyDir.path, 'planka-$safeId-$safeName');
+      if (!p.isWithin(copyDir.path, path)) {
+        throw FileSystemException('copy would leave its directory', path);
+      }
+      await File(path).create(exclusive: true);
+      await _chmod(path, '600');
+      await _verifyPosixMode(
+        path,
+        '600',
+        FileSystemEntityType.file,
+        'attachment copy file',
+        requireOwner: true,
+      );
+      return path;
+    } catch (error, stackTrace) {
+      try {
+        await _deleteEntry(copyDir);
+      } catch (deleteError) {
+        _logCleanupFailure(deleteError);
+      }
+      Error.throwWithStackTrace(error, stackTrace);
     }
-    await File(path).create(exclusive: true);
-    await _chmod(path, '600');
-    return path;
+  }
+
+  Future<void> _validateRunDirectory(Directory run) async {
+    if (await _typeOf(run.path) != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'cached copies run is not a directory',
+        run.path,
+      );
+    }
+    if (!p.equals(await _resolvedPath(run.path), run.path)) {
+      throw FileSystemException('cached copies run changed location', run.path);
+    }
+    if (!_usesPosixModes()) return;
+    final sharedPath = await _privateFailurePath(run.path);
+    if (sharedPath != null) {
+      throw FileSystemException(
+        'cached copies run is under a shared directory: $sharedPath',
+        sharedPath,
+      );
+    }
+    await _verifyPosixMode(
+      p.dirname(run.path),
+      '700',
+      FileSystemEntityType.directory,
+      'copies root',
+      requireOwner: true,
+    );
+    await _verifyPosixMode(
+      run.path,
+      '700',
+      FileSystemEntityType.directory,
+      'copies run directory',
+      requireOwner: true,
+    );
   }
 
   void _throwIfPurgeFailed() {
@@ -963,6 +1111,7 @@ class AttachmentCopies {
     final causes = _purgeErrors
         .map((failure) {
           final error = failure.error;
+          if (error is _UnownedLegacyCopyFailure) return error.message;
           final message = error is FileSystemException
               ? error.message
               : '$error';
@@ -990,11 +1139,12 @@ class AttachmentCopies {
     final fix = paths.isEmpty
         ? 'the cause above is fixed'
         : '${paths.join(', ')} is fixed';
-    throw FileSystemException(
+    throw _AttachmentCopiesRefusal(
       'Attachment copies could not be removed ($causes). Opening attachments '
-      'stays unavailable until $fix and the app is restarted.',
+          'stays unavailable until $fix and the app is restarted.',
       paths.isEmpty ? null : paths.first,
-      failures.firstOrNull?.osError,
+      'Attachment copies could not be removed ($causes).',
+      osError: failures.firstOrNull?.osError,
     );
   }
 
@@ -1016,6 +1166,13 @@ class AttachmentCopies {
     // directory is backed up, and a copy must not reach a backup.
     await _excludeFromBackup(root);
     await _chmod(root.path, '700');
+    await _verifyPosixMode(
+      root.path,
+      '700',
+      FileSystemEntityType.directory,
+      'copies root',
+      requireOwner: true,
+    );
     final random = Random.secure();
     final token = List.generate(
       16,
@@ -1026,9 +1183,23 @@ class AttachmentCopies {
     RandomAccessFile? lock;
     try {
       await _chmod(run.path, '700');
+      await _verifyPosixMode(
+        run.path,
+        '700',
+        FileSystemEntityType.directory,
+        'copies run directory',
+        requireOwner: true,
+      );
       final lockFile = File(p.join(run.path, _lockName));
       await lockFile.create();
       await _chmod(lockFile.path, '600');
+      await _verifyPosixMode(
+        lockFile.path,
+        '600',
+        FileSystemEntityType.file,
+        'copies lock file',
+        requireOwner: true,
+      );
       lock = await lockFile.open(mode: FileMode.append);
       await _lockExclusive(lock);
       _liveRuns[run.path] = lock;

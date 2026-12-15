@@ -4,4 +4,5 @@
     <exclude domain="file" path="envelope_cache_invalidations/" />
     <exclude domain="file" path="envelope_cache_delete_intents/" />
     <exclude domain="file" path="envelope_cache_fail_closed/" />
+    <exclude domain="file" path="opened_attachments/" />
 </full-backup-content>

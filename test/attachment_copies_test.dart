@@ -36,6 +36,20 @@ Future<Process> startLockHolder(String path) => Process.start(
   ],
 );
 
+Future<List<String>> _captureLogs(Future<void> Function() body) async {
+  final original = debugPrint;
+  final logs = <String>[];
+  debugPrint = (String? message, {int? wrapWidth}) {
+    if (message != null) logs.add(message);
+  };
+  try {
+    await body();
+  } finally {
+    debugPrint = original;
+  }
+  return logs;
+}
+
 // Simulates a concurrent launch. The first mkdir of [racedPath] is preceded by
 // another launch's mkdir of the same path, made with [mode], so this launch's
 // mkdir fails with EEXIST. Every other command runs for real.
@@ -86,6 +100,13 @@ void main() {
 
   Directory runRoot() => Directory(p.join(support.path, 'opened_attachments'));
 
+  String runName(String label) {
+    final hex = label.codeUnits
+        .map((unit) => unit.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return 'run-${hex.padRight(32, '0').substring(0, 32)}';
+  }
+
   // errno for a non-blocking lock that another process holds, per platform.
   int contendedErrno() {
     if (Platform.isWindows) return 33; // ERROR_LOCK_VIOLATION
@@ -103,7 +124,7 @@ void main() {
   // Makes a finished run on disk: a lock file and the published marker.
   Directory staleRun(String token) {
     final root = Directory(p.join(support.path, 'opened_attachments'));
-    final run = Directory(p.join(root.path, 'run-$token'))
+    final run = Directory(p.join(root.path, runName(token)))
       ..createSync(recursive: true);
     File(p.join(run.path, '.lock')).createSync();
     File(p.join(run.path, '.ready')).createSync();
@@ -125,6 +146,136 @@ void main() {
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
+
+  for (final (label, requested, wrong, matches) in [
+    (
+      'copy directory',
+      '700',
+      '755',
+      (String path) => p.basename(path).startsWith('open-'),
+    ),
+    (
+      'copy file',
+      '600',
+      '644',
+      (String path) => p.basename(path) == 'planka-a1-report.pdf',
+    ),
+  ]) {
+    test(
+      'a successful chmod that leaves the $label mode wrong refuses the path',
+      () async {
+        String? target;
+        int? observedMode;
+        final copy = AttachmentCopies.forTesting(
+          supportDirectory: () async => support,
+          temporaryDirectory: () async => temp,
+          runProcess: (executable, arguments) async {
+            if (executable == 'chmod' &&
+                arguments.first == requested &&
+                matches(arguments.last)) {
+              target = arguments.last;
+              final result = await Process.run('chmod', [
+                wrong,
+                arguments.last,
+              ]);
+              expect(result.exitCode, 0);
+              observedMode = FileStat.statSync(arguments.last).mode & 0x1ff;
+              return ProcessResult(result.pid, 0, '', '');
+            }
+            return Process.run(executable, arguments);
+          },
+        );
+        addTearDown(copy.close);
+
+        await expectLater(
+          copy.prepare('a1', 'report.pdf'),
+          throwsA(
+            isA<FileSystemException>().having(
+              (error) => error.path,
+              'path',
+              isNotNull,
+            ),
+          ),
+        );
+
+        expect(target, isNotNull);
+        expect(observedMode, requested == '700' ? 0x1ed : 0x1a4);
+      },
+      skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+    );
+  }
+
+  test(
+    'a copies directory owned by another user refuses its path',
+    () async {
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        ownerUid: (path) async =>
+            p.basename(path).startsWith('open-') ? me + 1 : me,
+      );
+      addTearDown(copy.close);
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(
+          isA<FileSystemException>().having(
+            (error) => error.path,
+            'path',
+            endsWith('open-0'),
+          ),
+        ),
+      );
+    },
+    skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
+  );
+
+  test(
+    'a cached run replaced by a link is refused before a second copy',
+    () async {
+      final copy = copies();
+      addTearDown(copy.close);
+      final firstPath = await copy.prepare('a1', 'report.pdf');
+      final run = Directory(p.dirname(p.dirname(firstPath)));
+      final moved = Directory(p.join(support.path, 'moved-run'));
+      run.renameSync(moved.path);
+      Link(run.path).createSync(temp.path);
+
+      await expectLater(
+        copy.prepare('a2', 'second.pdf'),
+        throwsA(
+          isA<FileSystemException>().having(
+            (error) => error.path,
+            'path',
+            run.path,
+          ),
+        ),
+      );
+
+      expect(temp.listSync(), isEmpty);
+    },
+    skip: Platform.isWindows
+        ? 'symbolic link permissions vary on Windows'
+        : false,
+  );
+
+  test('Android backup rules exclude opened attachment copies', () {
+    final extractionRules = File(
+      'android/app/src/main/res/xml/data_extraction_rules.xml',
+    ).readAsStringSync();
+    final legacyRules = File(
+      'android/app/src/main/res/xml/backup_rules.xml',
+    ).readAsStringSync();
+    final openedCopies = RegExp(
+      r'<exclude domain="file" path="opened_attachments/"\s*/>',
+    );
+
+    expect(openedCopies.allMatches(extractionRules), hasLength(2));
+    expect(openedCopies.allMatches(legacyRules), hasLength(1));
+  });
 
   test(
     'a downloaded copy keeps 600 and holds the server bytes',
@@ -317,12 +468,13 @@ void main() {
   });
 
   test(
-    'a legacy copy another user owns survives even where this user could delete it',
+    'an unowned legacy copy refuses new copies without logging its filename',
     () async {
       final me = int.parse(
         Process.runSync('id', ['-u']).stdout.toString().trim(),
       );
-      final foreign = File(p.join(temp.path, 'planka-1-report.pdf'))
+      const distinctiveName = 'planka-8173-private-meeting-notes.pdf';
+      final foreign = File(p.join(temp.path, distinctiveName))
         ..writeAsStringSync('pdf');
       final deleted = <String>[];
       final copy = AttachmentCopies.forTesting(
@@ -338,13 +490,24 @@ void main() {
         },
       );
 
-      await copy.purgeStale();
-      final path = await copy.prepare('a2', 'report.pdf');
+      final logs = await _captureLogs(() async {
+        await expectLater(
+          copy.prepare('a2', 'report.pdf'),
+          throwsA(
+            isA<FileSystemException>()
+                .having((error) => error.path, 'path', foreign.path)
+                .having(
+                  (error) => error.message,
+                  'message',
+                  contains(foreign.path),
+                ),
+          ),
+        );
+      });
 
       expect(deleted, isNot(contains(foreign.path)));
       expect(foreign.existsSync(), isTrue);
-      expect(File(path).existsSync(), isTrue);
-      await copy.close();
+      expect(logs.join('\n'), isNot(contains(distinctiveName)));
     },
     skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
   );
@@ -412,7 +575,7 @@ void main() {
   );
 
   test('a stale run still open in another app is skipped, not fatal', () async {
-    staleRun('held');
+    final stale = staleRun('held');
     final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
@@ -424,7 +587,11 @@ void main() {
 
     expect(
       File(
-        p.join(runRoot().path, 'removing-run-held', 'planka-a0-old.pdf'),
+        p.join(
+          runRoot().path,
+          'removing-${p.basename(stale.path)}',
+          'planka-a0-old.pdf',
+        ),
       ).existsSync(),
       isTrue,
     );
@@ -460,7 +627,7 @@ void main() {
         throwsA(isA<FileSystemException>()),
       );
       final removing = Directory(
-        p.join(runRoot().path, 'removing-run-partial'),
+        p.join(runRoot().path, 'removing-${p.basename(stale.path)}'),
       );
       expect(stale.existsSync(), isFalse);
       expect(removing.existsSync(), isTrue);
@@ -1325,12 +1492,8 @@ void main() {
         runProcess: (executable, arguments) async {
           final failed =
               executable == 'chmod' && arguments.last.contains('run-');
-          return ProcessResult(
-            0,
-            failed ? 1 : 0,
-            '',
-            'chmod: Operation not permitted',
-          );
+          if (!failed) return Process.run(executable, arguments);
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
         },
         // The partial run cannot be removed either.
         deleteEntry: (entry) async {
@@ -1659,7 +1822,7 @@ void main() {
 
   test('purge skips a run that has no published marker yet', () async {
     // The run is still being created: its lock file may be unlocked.
-    final run = Directory(p.join(support.path, 'opened_attachments', 'run-new'))
+    final run = Directory(p.join(runRoot().path, runName('new')))
       ..createSync(recursive: true);
     File(p.join(run.path, '.lock')).createSync();
     final copy = File(p.join(run.path, 'planka-a1-report.pdf'))
@@ -1769,10 +1932,38 @@ void main() {
   }
 
   test(
+    'purge leaves unrelated removing and old run folders alone',
+    () async {
+      final root = runRoot()..createSync(recursive: true);
+      final removingBackup = Directory(p.join(root.path, 'removing-run-backup'))
+        ..createSync();
+      final removingFile = File(p.join(removingBackup.path, 'keep.txt'))
+        ..writeAsStringSync('keep');
+      final oldBackup = Directory(p.join(root.path, 'run-backup'))
+        ..createSync();
+      final oldFile = File(p.join(oldBackup.path, 'keep.txt'))
+        ..writeAsStringSync('keep');
+      Process.runSync('touch', [
+        '-t',
+        touchStamp(const Duration(days: 2)),
+        oldBackup.path,
+      ]);
+
+      await copies().purgeStale();
+
+      expect(removingBackup.existsSync(), isTrue);
+      expect(removingFile.readAsStringSync(), 'keep');
+      expect(oldBackup.existsSync(), isTrue);
+      expect(oldFile.readAsStringSync(), 'keep');
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
     'an unpublished run left by a stopped launch is removed once it is old',
     () async {
       final root = runRoot()..createSync(recursive: true);
-      final old = Directory(p.join(root.path, 'run-unpublished-old'))
+      final old = Directory(p.join(root.path, runName('unpublished-old')))
         ..createSync();
       File(p.join(old.path, '.lock')).createSync();
       Process.runSync('touch', [
@@ -1790,7 +1981,7 @@ void main() {
 
   test('an unpublished run that is still young is left alone', () async {
     final root = runRoot()..createSync(recursive: true);
-    final young = Directory(p.join(root.path, 'run-unpublished-new'))
+    final young = Directory(p.join(root.path, runName('unpublished-new')))
       ..createSync();
     File(p.join(young.path, '.lock')).createSync();
 
@@ -1805,7 +1996,8 @@ void main() {
       'a run that vanishes during owner lookup $lookup does not fail the purge',
       () async {
         final root = runRoot()..createSync(recursive: true);
-        final gone = Directory(p.join(root.path, 'run-vanish'))..createSync();
+        final gone = Directory(p.join(root.path, runName('vanish')))
+          ..createSync();
         File(p.join(gone.path, '.lock')).createSync();
         Process.runSync('touch', [
           '-t',
@@ -1822,7 +2014,7 @@ void main() {
           // Another process removes the run after the listing. The lookup then
           // fails, as stat does for a missing path.
           ownerUid: (path) async {
-            if (path.endsWith('run-vanish') && ++lookups == lookup) {
+            if (path == gone.path && ++lookups == lookup) {
               gone.deleteSync(recursive: true);
               throw FileSystemException('could not read the owner', path);
             }
@@ -1842,7 +2034,7 @@ void main() {
     'a failing owner lookup on a run that is still there fails the purge',
     () async {
       final root = runRoot()..createSync(recursive: true);
-      final stuck = Directory(p.join(root.path, 'run-lookup-fails'))
+      final stuck = Directory(p.join(root.path, runName('lookup-fails')))
         ..createSync();
       File(p.join(stuck.path, '.lock')).createSync();
       File(p.join(stuck.path, '.ready')).createSync();
@@ -1853,7 +2045,7 @@ void main() {
         supportDirectory: () async => support,
         temporaryDirectory: () async => temp,
         ownerUid: (path) async {
-          if (path.endsWith('run-lookup-fails')) {
+          if (path == stuck.path) {
             throw FileSystemException('could not read the owner', path);
           }
           return me;
@@ -1990,7 +2182,7 @@ void main() {
     'an old unpublished run that holds a link is reported, not skipped',
     () async {
       final root = runRoot()..createSync(recursive: true);
-      final stuck = Directory(p.join(root.path, 'run-unpublished-link'))
+      final stuck = Directory(p.join(root.path, runName('unpublished-link')))
         ..createSync();
       File(p.join(stuck.path, '.lock')).createSync();
       Link(p.join(stuck.path, 'open-0')).createSync(temp.path);

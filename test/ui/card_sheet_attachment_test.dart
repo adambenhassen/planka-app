@@ -197,14 +197,24 @@ void main() {
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
-            body: CardSheet(
-              boardId: cardIdFixture.boardId,
-              cardId: cardIdFixture.cardId,
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showCardSheet(
+                  context,
+                  cardIdFixture.boardId,
+                  cardIdFixture.cardId,
+                ),
+                child: const Text('show card'),
+              ),
             ),
           ),
         ),
       ),
     );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('show card'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('report.pdf'));
     await tester.pumpAndSettle();
 
     await tester.runAsync(() => tester.tap(find.text('report.pdf')));
@@ -218,6 +228,16 @@ void main() {
     });
     await tester.pumpAndSettle();
 
+    final refusalDialog = find.byType(AlertDialog);
+    expect(refusalDialog, findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(
+      find.descendant(
+        of: refusalDialog,
+        matching: find.textContaining(copiesFolder.path),
+      ),
+      findsOneWidget,
+    );
     expect(purgeFailure, isNotNull);
     expect(purgeFailure!.path, copiesFolder.path);
     expect(
@@ -230,6 +250,9 @@ void main() {
     // The owner sees the next step, not the exception's type.
     expect(find.textContaining('FileSystemException'), findsNothing);
     expect(api.savePaths, isEmpty);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
   }, skip: Platform.isWindows);
 
   testWidgets('a copy the default app cannot open shows the open error', (
