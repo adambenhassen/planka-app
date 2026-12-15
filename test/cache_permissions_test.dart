@@ -143,7 +143,7 @@ void main() {
       if (message != null) messages.add(message);
     };
 
-    final support = await cacheSupportDirectory();
+    final support = await prepareCacheSupportDirectory();
 
     expect(support.path, fallback.path);
     expect(messages, contains(contains(fallback.path)));
@@ -269,6 +269,14 @@ void main() {
               contains('Operation not permitted'),
               isNot(contains('s3cretvalue')),
             ),
+          ).having(
+            (e) => e.cause?.errorType,
+            'cause type',
+            'ProcessException',
+          ).having(
+            (e) => e.cause?.message,
+            'cause message',
+            isNot(contains('s3cretvalue')),
           ),
         ),
       );
@@ -400,7 +408,19 @@ void main() {
 
       await expectLater(
         isSharedTemporaryLocation(p.join(privateRoot.path, 'dangling', 'x')),
-        throwsA(isA<CachePermissionException>()),
+        throwsA(
+          isA<CachePermissionException>()
+              .having(
+                (error) => error.cause?.errorType,
+                'cause type',
+                anyOf('PathNotFoundException', 'FileSystemException'),
+              )
+              .having(
+                (error) => error.cause?.stackTrace,
+                'cause stack',
+                isNotNull,
+              ),
+        ),
       );
     });
 
@@ -444,6 +464,31 @@ void main() {
       final support = await cacheSupportDirectory();
 
       expect(support.path, fallback.path);
+    });
+
+    test('a private linked support directory resolves before restriction', () async {
+      if (!posix) return;
+      final target = Directory(p.join(privateRoot.path, 'support-target'))
+        ..createSync();
+      final supportLink = Link(p.join(privateRoot.path, 'support-link'))
+        ..createSync(target.path);
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => supportLink.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await cacheSupportDirectory();
+      await restrictCacheDirectory(support.path);
+
+      expect(support.path, target.path);
+      expect(_mode(target.path), 0x1C0);
     });
   });
 
@@ -502,7 +547,16 @@ void main() {
       final fallback = Directory(p.join(privateRoot.path, 'private'));
       cacheFallbackDirectory = (appName) async => fallback;
 
-      final support = await cacheSupportDirectory();
+      final lookup = await cacheSupportDirectory();
+      expect(lookup.path, fallback.path);
+      expect(bucket.existsSync(), isTrue);
+      expect(
+        File(p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'))
+            .existsSync(),
+        isFalse,
+      );
+
+      final support = await prepareCacheSupportDirectory();
 
       final moved = File(
         p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
@@ -560,7 +614,7 @@ void main() {
         final fallback = Directory(p.join(privateRoot.path, 'private'));
         cacheFallbackDirectory = (appName) async => fallback;
 
-        final support = await cacheSupportDirectory();
+        final support = await prepareCacheSupportDirectory();
 
         final moved = File(
           p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
@@ -570,5 +624,79 @@ void main() {
         expect(bucket.existsSync(), isFalse);
       },
     );
+
+    for (final failedCommand in ['id', 'stat']) {
+      test(
+        'a failed $failedCommand ownership check keeps the legacy root for retry',
+        () async {
+          if (!posix) return;
+          final source = Directory(
+            p.join(shared.path, 'support-$failedCommand'),
+          )..createSync();
+          final bucket = Directory(
+            p.join(source.path, 'envelope_cache', 'account-a'),
+          )..createSync(recursive: true);
+          File(p.join(bucket.path, 'board.json')).writeAsStringSync('board');
+          TestWidgetsFlutterBinding.ensureInitialized();
+          const channel = MethodChannel('plugins.flutter.io/path_provider');
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            return switch (call.method) {
+              'getApplicationSupportDirectory' => source.path,
+              _ => null,
+            };
+          });
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+          final realFallback = cacheFallbackDirectory;
+          addTearDown(() => cacheFallbackDirectory = realFallback);
+          final fallback = Directory(
+            p.join(privateRoot.path, 'private-$failedCommand'),
+          );
+          cacheFallbackDirectory = (appName) async => fallback;
+          final realOwnershipProcess = cacheOwnershipProcess;
+          addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+          final uid = (await Process.run('id', ['-u'])).stdout as String;
+          cacheOwnershipProcess = (executable, arguments) async {
+            if (executable == 'id' && failedCommand == 'id') {
+              return ProcessResult(0, 1, '', 'id denied');
+            }
+            if (executable == 'id') return ProcessResult(0, 0, uid, '');
+            return ProcessResult(0, 1, '', 'stat denied');
+          };
+          final messages = <String>[];
+          final realDebugPrint = debugPrint;
+          addTearDown(() => debugPrint = realDebugPrint);
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) messages.add(message);
+          };
+
+          await prepareCacheSupportDirectory();
+
+          expect(bucket.existsSync(), isTrue);
+          expect(
+            File(
+              p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
+            ).existsSync(),
+            isFalse,
+          );
+          expect(
+            messages,
+            contains(startsWith('legacy cache ownership check failed')),
+          );
+
+          cacheOwnershipProcess = realOwnershipProcess;
+          await prepareCacheSupportDirectory();
+
+          expect(
+            File(
+              p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
+            ).readAsStringSync(),
+            'board',
+          );
+          expect(bucket.existsSync(), isFalse);
+        },
+      );
+    }
   });
 }

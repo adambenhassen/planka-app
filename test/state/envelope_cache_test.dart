@@ -189,11 +189,15 @@ void main() {
     final planted = File('${bucket.path}/planted.json')
       ..writeAsStringSync('{}');
     await chmod('644', planted.path);
+    final checked = <String>[];
+    final realObserver = permissionCheckObserver;
+    addTearDown(() => permissionCheckObserver = realObserver);
+    permissionCheckObserver = checked.add;
 
     final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
     await relaunched.put('k', env('again'));
 
-    expect(FileStat.statSync(planted.path).mode & 0x1FF, 0x1A4); // 0644
+    expect(checked, isNot(contains(planted.path)));
   });
 
   test('a board write restricts the application support base', () async {

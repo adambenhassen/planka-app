@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'cache_log.dart';
+import 'cache_purge.dart';
 import 'security_redaction.dart';
 
 /// Owner-only permissions for the board and image caches.
@@ -26,27 +27,73 @@ bool get cachePermissionsApply {
 /// host is always Linux or macOS.
 String Function() cachePlatformName = () => Platform.operatingSystem;
 
-/// The application support directory that every cache lives under. On Linux
-/// path_provider honours XDG_DATA_HOME, which can point into the shared
-/// temporary directory. Every cache resolves its base here, so all of them
-/// move together: a base in a shared temporary directory falls back to the
-/// user's private data directory instead.
-Future<Directory> cacheSupportDirectory() async {
+/// A resolved cache directory and any one-time preparation it requires.
+/// Looking up [directory] is side-effect free; callers run [prepare] before
+/// creating cache data.
+class CacheSupportLocation {
+  CacheSupportLocation(this.directory) : _prepare = null;
+
+  CacheSupportLocation._withPreparation(this.directory, this._prepare);
+
+  final Directory directory;
+  final Future<void> Function()? _prepare;
+  Future<void>? _prepared;
+
+  Future<void> prepare() async {
+    final prepare = _prepare;
+    if (prepare == null) return;
+    final existing = _prepared;
+    if (existing != null) return existing;
+    final attempt = prepare();
+    _prepared = attempt;
+    try {
+      await attempt;
+    } catch (_) {
+      if (identical(_prepared, attempt)) _prepared = null;
+      rethrow;
+    }
+  }
+}
+
+/// Resolves the application support location without migrating cache data.
+/// On Linux, path_provider honours XDG_DATA_HOME, which can point into shared
+/// temporary storage; that location resolves to a private fallback instead.
+Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   final support = await getApplicationSupportDirectory();
-  if (!await isSharedTemporaryLocation(support.path)) return support;
+  final resolvedSupport = Directory(await _resolveLinks(support.path));
+  if (!await isSharedTemporaryLocation(resolvedSupport.path)) {
+    return CacheSupportLocation(resolvedSupport);
+  }
   final fallback = await cacheFallbackDirectory(p.basename(support.path));
-  if (await isSharedTemporaryLocation(fallback.path)) {
+  final resolvedFallback = Directory(await _resolveLinks(fallback.path));
+  if (await isSharedTemporaryLocation(resolvedFallback.path)) {
     throw CachePermissionException(
-      'Cache fallback ${redactDiagnostic(fallback.path)} is in a shared '
+      'Cache fallback ${redactDiagnostic(resolvedFallback.path)} is in a shared '
       'temporary directory',
     );
   }
-  debugPrint(
-    'Cache directory is in a shared temporary directory; using '
-    '${redactDiagnostic(fallback.path)}',
+  return CacheSupportLocation._withPreparation(
+    resolvedFallback,
+    () async {
+      debugPrint(
+        'Cache directory is in a shared temporary directory; using '
+        '${redactDiagnostic(resolvedFallback.path)}',
+      );
+      await _migrateSharedSupportOnce(support, resolvedFallback);
+    },
   );
-  await _migrateSharedSupportOnce(support, fallback);
-  return fallback;
+}
+
+/// The application support directory every cache lives under. This is a path
+/// lookup only; use [prepareCacheSupportDirectory] before creating cache data.
+Future<Directory> cacheSupportDirectory() async =>
+    (await resolveCacheSupportLocation()).directory;
+
+/// Resolves the support location and completes its one-time cache migration.
+Future<Directory> prepareCacheSupportDirectory() async {
+  final location = await resolveCacheSupportLocation();
+  await location.prepare();
+  return location.directory;
 }
 
 /// Resolves the private fallback for [appName]. Replaced in tests so they do
@@ -116,9 +163,16 @@ Future<String> _resolveLinks(String path) async {
       FileSystemEntityType.notFound) {
     try {
       existing = await File(existing).resolveSymbolicLinks();
-    } catch (_) {
+    } catch (error, stackTrace) {
+      final cause = RedactedCacheCause(error, stackTrace);
+      logCacheFailure(
+        'cache location resolution failed',
+        error: cause,
+        stackTrace: cause.stackTrace,
+      );
       throw CachePermissionException(
         'Cache location ${redactDiagnostic(path)} cannot be resolved',
+        cause: cause,
       );
     }
   }
@@ -129,11 +183,27 @@ Future<String> _resolveLinks(String path) async {
 /// so the migration runs once per process.
 final _sharedSupportMigrations = <String, Future<void>>{};
 
-Future<void> _migrateSharedSupportOnce(Directory from, Directory to) =>
-    _sharedSupportMigrations.putIfAbsent(
-      '${from.path}\u0000${to.path}',
-      () => _migrateSharedSupport(from, to),
-    );
+Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
+  final key = '${from.path}\u0000${to.path}';
+  final existing = _sharedSupportMigrations[key];
+  if (existing != null) return existing;
+  late final Future<void> migration;
+  migration = _migrateSharedSupport(from, to).then<void>(
+    (complete) {
+      if (!complete && identical(_sharedSupportMigrations[key], migration)) {
+        _sharedSupportMigrations.remove(key);
+      }
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      if (identical(_sharedSupportMigrations[key], migration)) {
+        _sharedSupportMigrations.remove(key);
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    },
+  );
+  _sharedSupportMigrations[key] = migration;
+  return migration;
+}
 
 /// Moves the cache an earlier build left in the shared support directory [from]
 /// into [to]. A symlink at [from] is resolved only when its target is also in
@@ -144,20 +214,21 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) =>
 ///
 /// This never throws. An entry that cannot be moved or removed is logged, and
 /// the next launch tries it again. Startup is not blocked by it.
-Future<void> _migrateSharedSupport(Directory from, Directory to) async {
+Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
     if (!await isSharedTemporaryLocation(resolvedFrom) ||
         await _isSharedTemporaryRoot(resolvedFrom)) {
-      return;
+      return true;
     }
     final source = Directory(resolvedFrom);
     final type = await FileSystemEntity.type(source.path, followLinks: false);
-    if (type != FileSystemEntityType.directory) return;
+    if (type != FileSystemEntityType.directory) return true;
     // Created owner-only here, so the directories beneath it are not made under
     // a base that was left at the default mode.
     await _createRestrictedDirectory(to.path);
     final entries = await source.list(followLinks: false).toList();
+    var complete = true;
     for (final entry in entries) {
       final name = p.basename(entry.path);
       try {
@@ -170,9 +241,10 @@ Future<void> _migrateSharedSupport(Directory from, Directory to) async {
           await _removeWithoutFollowing(entry.path);
         } else if (entryType == FileSystemEntityType.directory &&
             name.startsWith(_boardCachePrefix)) {
-          await _moveBoardRoot(entry.path, to);
+          if (!await _moveBoardRoot(entry.path, to)) complete = false;
         }
       } catch (error, stackTrace) {
+        complete = false;
         logCacheFailure(
           'shared cache entry not migrated',
           error: error,
@@ -180,12 +252,14 @@ Future<void> _migrateSharedSupport(Directory from, Directory to) async {
         );
       }
     }
+    return complete;
   } catch (error, stackTrace) {
     logCacheFailure(
       'shared cache migration incomplete',
       error: error,
       stackTrace: stackTrace,
     );
+    return false;
   }
 }
 
@@ -201,7 +275,7 @@ Future<bool> _isSharedTemporaryRoot(String path) async {
 const _boardCachePrefix = 'envelope_cache';
 const _imageCachePrefix = 'planka-images-';
 
-Future<void> _moveBoardRoot(String rootPath, Directory to) async {
+Future<bool> _moveBoardRoot(String rootPath, Directory to) async {
   final directories = <String>[];
   final files = <String>[];
   await for (final entry in Directory(
@@ -214,6 +288,7 @@ Future<void> _moveBoardRoot(String rootPath, Directory to) async {
     }
   }
   final owned = await _filesOwnedByCurrentUser(files);
+  if (owned == null) return false;
   final destination = p.join(to.path, p.basename(rootPath));
   await _createRestrictedDirectory(destination);
   directories.sort();
@@ -232,6 +307,7 @@ Future<void> _moveBoardRoot(String rootPath, Directory to) async {
     await writeCacheFile(File(target), await File(file).readAsString());
   }
   await Directory(rootPath).delete(recursive: true);
+  return true;
 }
 
 Future<void> _createRestrictedDirectory(String path) async {
@@ -240,23 +316,86 @@ Future<void> _createRestrictedDirectory(String path) async {
 }
 
 /// The files that the current user owns. Dart does not expose an owner, so
-/// `stat` reports it. A file whose owner cannot be read is not owned.
-Future<Set<String>> _filesOwnedByCurrentUser(List<String> paths) async {
+/// `stat` reports it. A failed check is unknown, not unowned, so callers keep
+/// the legacy root for a later retry.
+Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
   final owned = <String>{};
   if (paths.isEmpty) return owned;
-  final id = await Process.run('id', ['-u']);
-  if (id.exitCode != 0) return owned;
+  final idArguments = ['-u'];
+  final ProcessResult id;
+  try {
+    id = await cacheOwnershipProcess('id', idArguments);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'legacy cache ownership check failed',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return null;
+  }
+  if (id.exitCode != 0) {
+    _logOwnershipProcessFailure('id', idArguments, id);
+    return null;
+  }
   final uid = (id.stdout as String).trim();
+  if (!RegExp(r'^\d+$').hasMatch(uid)) {
+    logCacheFailure(
+      'legacy cache ownership check failed',
+      error: StateError('id -u returned an invalid user id'),
+      stackTrace: StackTrace.current,
+    );
+    return null;
+  }
   for (final path in paths) {
     final arguments = cachePlatformName() == 'macos'
         ? ['-f', '%u', path]
         : ['-c', '%u', '--', path];
-    final stat = await Process.run('stat', arguments);
-    if (stat.exitCode == 0 && (stat.stdout as String).trim() == uid) {
+    final ProcessResult stat;
+    try {
+      stat = await cacheOwnershipProcess('stat', arguments);
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'legacy cache ownership check failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return null;
+    }
+    if (stat.exitCode != 0) {
+      _logOwnershipProcessFailure('stat', arguments, stat);
+      return null;
+    }
+    final owner = (stat.stdout as String).trim();
+    if (!RegExp(r'^\d+$').hasMatch(owner)) {
+      logCacheFailure(
+        'legacy cache ownership check failed',
+        error: StateError('stat returned an invalid user id'),
+        stackTrace: StackTrace.current,
+      );
+      return null;
+    }
+    if (owner == uid) {
       owned.add(path);
     }
   }
   return owned;
+}
+
+void _logOwnershipProcessFailure(
+  String executable,
+  List<String> arguments,
+  ProcessResult result,
+) {
+  logCacheFailure(
+    'legacy cache ownership check failed',
+    error: ProcessException(
+      executable,
+      arguments,
+      result.stderr as String,
+      result.exitCode,
+    ),
+    stackTrace: StackTrace.current,
+  );
 }
 
 /// Removes [path] by its own type. A link is removed, never followed.
@@ -274,19 +413,22 @@ Future<void> _removeWithoutFollowing(String path) async {
 }
 
 /// A cache entry could not be made owner-only, or is not the kind of entry the
-/// cache expects. Readers treat it as a miss and log it with its stack.
+/// cache expects. Its cause is retained only after redaction.
 ///
 /// It is not a [StateError]: that type marks programmer errors, and a
 /// `catch (StateError)` must not swallow a permission failure. The message is
 /// redacted here so no caller can leak a path or chmod output through it.
 class CachePermissionException implements Exception {
-  CachePermissionException(String message)
+  CachePermissionException(String message, {this.cause})
     : message = redactDiagnostic(message);
 
   final String message;
+  final RedactedCacheCause? cause;
 
   @override
-  String toString() => 'CachePermissionException: $message';
+  String toString() => cause == null
+      ? 'CachePermissionException: $message'
+      : 'CachePermissionException: $message ($cause)';
 }
 
 const _ownerDirectoryMode = 0x1C0; // 0700
@@ -324,6 +466,10 @@ Future<void> writeCacheFile(File file, String contents) async {
       if (mode != _ownerFileMode) {
         throw CachePermissionException(
           'Cache file ${redactDiagnostic(file.path)} was not restricted',
+          cause: RedactedCacheCause(
+            StateError('The cache file mode did not match the owner-only mode'),
+            StackTrace.current,
+          ),
         );
       }
       await handle.writeString(contents);
@@ -436,6 +582,11 @@ Future<void> _restrict(
 Future<ProcessResult> Function(String executable, List<String> arguments)
 chmodProcess = Process.run;
 
+/// Runs ownership checks during legacy-cache migration. Tests replace it to
+/// simulate a failed `id` or `stat` command.
+Future<ProcessResult> Function(String executable, List<String> arguments)
+cacheOwnershipProcess = Process.run;
+
 /// chmod fails the whole call when one path disappears after it was checked,
 /// although it still changes the others. A path that is gone, or already has
 /// [mode], counts as restricted. Anything else is a real failure.
@@ -451,10 +602,17 @@ Future<void> _chmod(
   if (result.exitCode == 0) return;
   for (final path in paths) {
     if (!await _isRestricted(path, expected, mode)) {
+      final failure = ProcessException(
+        'chmod',
+        [mode.toRadixString(8), ...paths],
+        result.stderr as String,
+        result.exitCode,
+      );
       throw CachePermissionException(
         'Cache permissions could not be restricted: '
         '${redactDiagnostic(path)} to ${mode.toRadixString(8)}: '
         '${redactDiagnostic(result.stderr)}',
+        cause: RedactedCacheCause(failure, StackTrace.current),
       );
     }
   }
@@ -466,6 +624,10 @@ CachePermissionException _unexpectedType(
 ) => CachePermissionException(
   'Cache entry ${redactDiagnostic(path)} is not a '
   '${expected == FileSystemEntityType.directory ? 'directory' : 'file'}',
+  cause: RedactedCacheCause(
+    StateError('Cache entry has an unexpected filesystem type'),
+    StackTrace.current,
+  ),
 );
 
 Future<bool> _isRestricted(

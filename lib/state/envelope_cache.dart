@@ -106,8 +106,12 @@ class EnvelopeCache {
         // The OS can clear the base, so a prepared base is checked to exist. That
         // is a lookup, not a permission check, and it restores nothing itself.
         if (await base.exists()) return base;
-      } catch (_) {
-        // The failed preparation is retried below.
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'envelope cache base check failed',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
     }
     final attempt = _prepareBase();
@@ -121,7 +125,7 @@ class EnvelopeCache {
   }
 
   Future<Directory> _prepareBase() async {
-    final base = _override ?? await cacheSupportDirectory();
+    final base = _override ?? await prepareCacheSupportDirectory();
     // The base is created here at the default mode unless restricted first,
     // so the board cache does not depend on the image cache having run.
     await base.create(recursive: true);

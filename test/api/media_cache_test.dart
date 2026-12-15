@@ -1411,7 +1411,7 @@ void main() {
       final cache = AccountImageCacheManager(
         directory: root,
         lifecycle: AccountCacheLifecycle(
-          removalTimeout: const Duration(milliseconds: 20),
+          removalTimeout: const Duration(seconds: 1),
         ),
       );
       addTearDown(cache.dispose);
@@ -1579,7 +1579,7 @@ void main() {
   );
 
   test(
-    'purging an account on Linux empties the default cache in application support',
+    'purging an account on Linux removes the default support namespace',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -1621,18 +1621,72 @@ void main() {
       await cache.purgeAccount(account);
 
       expect(cached.existsSync(), isFalse);
-      if (namespace.existsSync()) {
-        expect(
-          namespace
-              .listSync(recursive: true, followLinks: false)
-              .whereType<File>()
-              .toList(),
-          isEmpty,
-        );
-      }
+      expect(namespace.existsSync(), isFalse);
       expect(temporary.listSync(recursive: true), isEmpty);
     },
   );
+
+  for (final platformName in ['linux', 'macos']) {
+    test(
+      'a cached image read does not resolve its $platformName base again',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final realPlatform = cachePlatformName;
+        addTearDown(() => cachePlatformName = realPlatform);
+        cachePlatformName = () => platformName;
+        final root = await createCacheTestRoot(
+          'media_cached_read_$platformName',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final support = Directory(p.join(root.path, 'support'))..createSync();
+        final temporary = Directory(p.join(root.path, 'tmp'))..createSync();
+        var supportResolutions = 0;
+        var temporaryResolutions = 0;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          switch (call.method) {
+            case 'getApplicationSupportDirectory':
+              supportResolutions++;
+              return support.path;
+            case 'getTemporaryDirectory':
+              temporaryResolutions++;
+              return temporary.path;
+            default:
+              return null;
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        const account = 'https://planka.example#cached-base-read';
+        const imageUrl = 'https://planka.example/media/cached-base-read.png';
+        final key = plankaImageCacheKey(account, imageUrl);
+        final cache = AccountImageCacheManager(
+          lifecycle: AccountCacheLifecycle(),
+          fileService: _RecordingFileService(),
+        );
+        addTearDown(cache.dispose);
+        final handle = cache.forAccount(account);
+
+        final written = await handle.getSingleFile(imageUrl, key: key);
+        final supportCalls = supportResolutions;
+        final temporaryCalls = temporaryResolutions;
+        final cached = await handle.getFileFromCache(key, ignoreMemCache: true);
+
+        expect(written.existsSync(), isTrue);
+        expect(
+          p.isWithin(
+            platformName == 'linux' ? support.path : temporary.path,
+            written.path,
+          ),
+          isTrue,
+        );
+        expect(cached, isNotNull);
+        expect(supportResolutions, supportCalls);
+        expect(temporaryResolutions, temporaryCalls);
+      },
+    );
+  }
 
   test(
     'a new image namespace is marked owner-only when it is created',
@@ -2153,6 +2207,18 @@ void main() {
       }
 
       expect(failures, everyElement(isA<CacheOperationException>()));
+      expect(
+        failures.cast<CacheOperationException>(),
+        everyElement(
+          isA<CacheOperationException>()
+              .having((error) => error.operation, 'operation', 'openCacheInfo')
+              .having(
+                (error) => error.cause?.errorType,
+                'cause type',
+                'StateError',
+              ),
+        ),
+      );
       expect(fileService.requests, 0);
     },
   );
@@ -2532,10 +2598,7 @@ void main() {
       final cache = AccountImageCacheManager(
         cacheBaseDirectory: () async {
           baseDirectoryCalls++;
-          if (baseDirectoryCalls > 1) {
-            throw StateError('cache base unavailable');
-          }
-          return root;
+          throw StateError('cache base unavailable');
         },
         createRepository: (namespace) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$namespace.json')),
@@ -2556,9 +2619,15 @@ void main() {
             .getFileStream(imageUrl)
             .toList()
             .timeout(const Duration(seconds: 2)),
-        throwsA(isA<CacheOperationException>()),
+        throwsA(
+          isA<CacheOperationException>().having(
+            (error) => error.cause?.errorType,
+            'cause type',
+            'StateError',
+          ),
+        ),
       );
-      expect(baseDirectoryCalls, 2);
+      expect(baseDirectoryCalls, 1);
       expect(messages, contains(contains('cache getFileStream failed')));
     },
   );
@@ -3199,13 +3268,7 @@ void main() {
       expect(await files.toList(), isNotEmpty);
 
       await cache.purgeAccount(account);
-      expect(
-        await Directory(p.join(root.path, namespace))
-            .list(recursive: true, followLinks: false)
-            .where((entry) => entry is File)
-            .toList(),
-        isEmpty,
-      );
+      expect(Directory(p.join(root.path, namespace)).existsSync(), isFalse);
 
       await cache.purgeAccount(account);
       final cold = AccountImageCacheManager(
