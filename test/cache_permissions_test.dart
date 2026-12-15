@@ -538,8 +538,9 @@ void main() {
         final bucket = Directory(
           p.join(linkedSupport.path, 'envelope_cache', 'account-a'),
         )..createSync(recursive: true);
-        final board = File(p.join(bucket.path, 'board.json'))
-          ..writeAsStringSync('{"board":"kept"}');
+        File(
+          p.join(bucket.path, 'board.json'),
+        ).writeAsStringSync('{"board":"kept"}');
         final supportLink = Link(p.join(privateRoot.path, 'support-link'))
           ..createSync(linkedSupport.path);
 
