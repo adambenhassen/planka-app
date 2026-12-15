@@ -152,18 +152,22 @@ void main() {
   );
 
   test('a name with path separators stays inside the copy directory', () async {
-    final path = await copies().prepare('a1', '../../escape/../x.pdf');
+    final copy = copies();
+    final path = await copy.prepare('a1', '../../escape/../x.pdf');
 
     expect(p.basename(path), 'planka-a1-.._.._escape_.._x.pdf');
     expect(p.isWithin(support.path, path), isTrue);
+    await copy.close();
   });
 
   test('an id with path separators stays inside its copy directory', () async {
-    final path = await copies().prepare('../../escape', 'x.pdf');
+    final copy = copies();
+    final path = await copy.prepare('../../escape', 'x.pdf');
 
     expect(p.basename(p.dirname(path)), 'open-0');
     expect(File(path).existsSync(), isTrue);
     expect(p.isWithin(support.path, path), isTrue);
+    await copy.close();
   });
 
   test('purge removes copies of a run that has exited', () async {
@@ -1946,8 +1950,10 @@ void main() {
       await expectLater(secondPurge, completes);
 
       expect(stale.existsSync(), isFalse);
-      final path = await copies().prepare('a1', 'report.pdf');
+      final opened = copies();
+      final path = await opened.prepare('a1', 'report.pdf');
       expect(File(path).existsSync(), isTrue);
+      await opened.close();
     },
   );
 
@@ -2035,9 +2041,11 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-    await copies().prepare('a1', 'report.pdf');
+    final copy = copies();
+    await copy.prepare('a1', 'report.pdf');
 
     expect(excluded, [p.join(support.path, 'opened_attachments')]);
+    await copy.close();
   });
 
   test('on iOS a failed backup exclusion refuses the copy', () async {
@@ -2158,6 +2166,7 @@ void main() {
 
     expect(File(path).existsSync(), isTrue);
     expect(launched, isEmpty);
+    await copy.close();
   });
 }
 

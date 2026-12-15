@@ -205,7 +205,14 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('report.pdf'));
+    await tester.runAsync(() => tester.tap(find.text('report.pdf')));
+    await tester.runAsync(() async {
+      try {
+        await copies.purgeStale();
+      } on FileSystemException {
+        // Wait for the real filesystem refusal that the tap surfaces.
+      }
+    });
     await tester.pumpAndSettle();
 
     expect(find.textContaining(copiesFolder.path), findsOneWidget);
