@@ -49,6 +49,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install unzip for Flutter setup
+        run: choco install unzip --no-progress -y
       - uses: subosito/flutter-action@v2.23.0
         with:
           flutter-version-file: .fvmrc

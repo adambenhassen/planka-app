@@ -1549,24 +1549,31 @@ void main() {
 
   test('a close error does not replace a contended run lock error', () async {
     final stale = staleRun('held-close-error');
-    var closeCalls = 0;
+    var lockContended = false;
+    var closeFailed = false;
     final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
-      lockExclusive: (_) async => throw FileSystemException(
-        'lock failed',
-        '',
-        OSError('Resource temporarily unavailable', contendedErrno()),
-      ),
+      lockExclusive: (_) async {
+        lockContended = true;
+        throw FileSystemException(
+          'lock failed',
+          '',
+          OSError('Resource temporarily unavailable', contendedErrno()),
+        );
+      },
       closeLock: (lock) async {
         await lock.close();
-        closeCalls++;
-        if (closeCalls == 2) throw FileSystemException('close failed');
+        if (lockContended && !closeFailed) {
+          closeFailed = true;
+          throw FileSystemException('close failed');
+        }
       },
     );
     final logs = await captureLogs(copy.purgeStale);
 
     expect(stale.existsSync(), isTrue);
+    expect(closeFailed, isTrue);
     expect(logs.join('\n'), contains('close failed'));
   });
 
@@ -2063,9 +2070,14 @@ void main() {
   test(
     'a missing mkdir executable is reported as a file error',
     () async {
+      final sharedSupport = Directory(p.join(support.path, 'shared'))
+        ..createSync();
+      Process.runSync('chmod', ['770', sharedSupport.path]);
       final copy = AttachmentCopies.forTesting(
-        supportDirectory: () async => support,
+        supportDirectory: () async => sharedSupport,
         temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async =>
+            Directory(p.join(support.path, 'private-fallback')),
         runProcess: (executable, arguments) async {
           if (executable == 'mkdir') {
             throw ProcessException(executable, arguments, 'no such program');
@@ -2075,7 +2087,7 @@ void main() {
       );
 
       await expectLater(
-        copy.prepare('a1', 'report.pdf'),
+        copy.purgeStale(),
         throwsA(
           isA<FileSystemException>().having(
             (e) => e.message,

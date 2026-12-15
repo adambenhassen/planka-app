@@ -214,7 +214,7 @@ void main() {
     // The owner sees the next step, not the exception's type.
     expect(find.textContaining('FileSystemException'), findsNothing);
     expect(api.savePaths, isEmpty);
-  }, skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false);
+  }, skip: Platform.isWindows);
 
   testWidgets('a copy the default app cannot open shows the open error', (
     tester,
