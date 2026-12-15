@@ -29,24 +29,27 @@ class _UnreachableKeyring implements SecureKeyValueStore {
       throw PlatformException(code: 'keyring-unavailable');
 }
 
-/// Records each keyring call, and holds no account.
+/// Records each keyring call and stores values in memory.
 class _RecordingKeyring implements SecureKeyValueStore {
   final List<String> calls = [];
+  final Map<String, String> data = {};
 
   @override
   Future<String?> read(String key) async {
     calls.add('read $key');
-    return null;
+    return data[key];
   }
 
   @override
   Future<void> write(String key, String value) async {
     calls.add('write $key');
+    data[key] = value;
   }
 
   @override
   Future<void> delete(String key) async {
     calls.add('delete $key');
+    data.remove(key);
   }
 }
 
@@ -60,7 +63,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
-    'with HOME set, Linux uses the keyring over the home file store',
+    'with HOME set, Linux falls back to files when the keyring is unreachable',
     () async {
       final home = await Directory.systemTemp.createTemp('planka_wiring_home');
       addTearDown(() => home.deleteSync(recursive: true));
@@ -81,6 +84,21 @@ void main() {
       expect((await store.load()).map((a) => a.token), ['wiring-token']);
     },
   );
+
+  test('with HOME set, Linux stores accounts in a reachable keyring', () async {
+    final home = await Directory.systemTemp.createTemp('planka_wiring_home');
+    addTearDown(() => home.deleteSync(recursive: true));
+
+    final keyring = _RecordingKeyring();
+    final store = AccountStore(
+      linuxKeyValueStoreFor({'HOME': home.path}, keyring: keyring),
+    );
+
+    await store.save([_account()]);
+
+    expect(keyring.data['accounts'], contains('wiring-token'));
+    expect(File('${home.path}/.planka_app/accounts').existsSync(), isFalse);
+  });
 
   test(
     'with no HOME, Linux uses the no-home store and refuses to save',

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -531,6 +532,57 @@ void main() {
       expect(_fileExists(dir, 'accounts'), isTrue);
       expect(_tokens(await store.load()), ['file-token']);
     });
+
+    test(
+      'fallback permission changes are asynchronous and restrict the directory once',
+      () async {
+        final directoryRestrictionStarted = Completer<void>();
+        final releaseDirectoryRestriction = Completer<ProcessResult>();
+        final commands = <List<String>>[];
+        final files = FileKeyValueStore(
+          dir,
+          runProcess: (executable, arguments) {
+            expect(executable, 'chmod');
+            commands.add(arguments);
+            if (arguments.first == '700') {
+              if (!directoryRestrictionStarted.isCompleted) {
+                directoryRestrictionStarted.complete();
+              }
+              return releaseDirectoryRestriction.future;
+            }
+            return Future.value(ProcessResult(0, 0, '', ''));
+          },
+        );
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(reachable: false),
+            files: files,
+          ),
+        );
+
+        var saveCompleted = false;
+        final saving = store
+            .save([_userAccount('a', 'a-token')])
+            .then((_) => saveCompleted = true);
+        await directoryRestrictionStarted.future.timeout(
+          const Duration(seconds: 1),
+        );
+
+        var eventLoopRan = false;
+        Timer.run(() => eventLoopRan = true);
+        await Future<void>.delayed(Duration.zero);
+        expect(eventLoopRan, isTrue);
+        expect(saveCompleted, isFalse);
+
+        releaseDirectoryRestriction.complete(ProcessResult(0, 0, '', ''));
+        await saving;
+        await store.writeCurrentId('https://keyring.example#a');
+
+        expect(commands.where((args) => args.first == '700'), hasLength(1));
+        expect(commands.where((args) => args.first == '600'), hasLength(4));
+      },
+      skip: Platform.isWindows,
+    );
 
     test('moves file values into the keyring on the first launch', () async {
       final files = FileKeyValueStore(dir);

@@ -74,11 +74,20 @@ class FlutterSecureKeyValueStore implements SecureKeyValueStore {
 class FileKeyValueStore implements SecureKeyValueStore {
   final Directory _dir;
   final Future<void> Function(File file)? _deleteTemporaryFile;
+  final Future<ProcessResult> Function(
+    String executable,
+    List<String> arguments,
+  )?
+  _runProcess;
   Future<void>? _tidied;
+  Future<void>? _directoryRestriction;
   FileKeyValueStore(
     this._dir, {
     Future<void> Function(File file)? deleteTemporaryFile,
-  }) : _deleteTemporaryFile = deleteTemporaryFile;
+    Future<ProcessResult> Function(String executable, List<String> arguments)?
+    runProcess,
+  }) : _deleteTemporaryFile = deleteTemporaryFile,
+       _runProcess = runProcess;
 
   File _fileFor(String key) => File('${_dir.path}/$key');
 
@@ -151,12 +160,12 @@ class FileKeyValueStore implements SecureKeyValueStore {
   Future<void> write(String key, String value) async {
     await _tidy();
     await _dir.create(recursive: true);
-    _restrict(_dir.path, '700');
+    await (_directoryRestriction ??= _restrict(_dir.path, '700'));
     final f = _fileFor(key);
     final temp = File('${f.path}.tmp');
     try {
       await temp.writeAsString(value);
-      _restrict(temp.path, '600');
+      await _restrict(temp.path, '600');
       await temp.rename(f.path);
     } on Object {
       try {
@@ -179,10 +188,11 @@ class FileKeyValueStore implements SecureKeyValueStore {
   // ponytail: Dart's stdlib has no chmod, so shell out. Best-effort — a failure
   // just leaves default perms, it must not crash session restore. No-op on
   // Windows (different permission model).
-  void _restrict(String path, String mode) {
+  Future<void> _restrict(String path, String mode) async {
     if (Platform.isWindows) return;
     try {
-      Process.runSync('chmod', [mode, path]);
+      await (_runProcess?.call('chmod', [mode, path]) ??
+          Process.run('chmod', [mode, path]));
     } catch (_) {}
   }
 }
