@@ -31,6 +31,35 @@ jobs:
           flutter test --dart-define=ENABLE_IN_APP_UPDATER=false \
             test/update/store_flavor_updater_test.dart
 
+  # The owner-only copies code has macOS-only branches (the stat owner lookup,
+  # the EAGAIN lock errno, the caches base) that the Linux job never reaches.
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/attachment_copies_test.dart
+      - run: flutter test test/ui/card_sheet_download_location_test.dart
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install unzip for Flutter setup
+        run: choco install unzip --no-progress -y
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/attachment_copies_test.dart
+
   # Analysis and widget tests never compile the real app, so a breakage that
   # only shows up at build time (assets, manifest, platform config, codegen)
   # used to reach a release tag unnoticed. Both flavors are built: only the
