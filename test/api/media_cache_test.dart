@@ -2100,7 +2100,6 @@ void main() {
       final cache = AccountImageCacheManager(
         fileService: _RecordingFileService(),
       );
-      addTearDown(cache.dispose);
 
       await expectLater(
         cache
@@ -2112,6 +2111,7 @@ void main() {
         throwsA(isA<CacheOperationException>()),
       );
 
+      await expectLater(cache.dispose(), throwsA(isA<CachePurgeException>()));
       expect(target.readAsStringSync(), '{"preserve":"exact bytes"}');
     },
   );
