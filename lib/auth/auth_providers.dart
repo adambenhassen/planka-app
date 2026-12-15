@@ -165,13 +165,19 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
     state = AsyncData(list);
   });
 
-  Future<void> removeExpired(String accountId) => _serializeMutation(() async {
-    final current = await future;
-    final list = current.where((account) => account.id != accountId).toList();
-    if (list.length == current.length) return;
-    await ref.read(accountStoreProvider).save(list);
-    state = AsyncData(list);
-  });
+  Future<void> removeExpired(Account expected) =>
+      _serializeMutation(() async {
+        final current = await future;
+        final list = current
+            .where(
+              (account) =>
+                  account.id != expected.id || account.token != expected.token,
+            )
+            .toList();
+        if (list.length == current.length) return;
+        await ref.read(accountStoreProvider).save(list);
+        state = AsyncData(list);
+      });
 
   Future<void> remove(String accountId) => _serializeMutation(() async {
     final lifecycle = ref.read(cacheLifecycleProvider);
@@ -351,7 +357,7 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   Future<void> expireIfCurrent(Account expected) {
     return _enqueueSelection(() async {
       if (!_sameAccount(state, expected)) return;
-      await ref.read(accountsProvider.notifier).removeExpired(expected.id);
+      await ref.read(accountsProvider.notifier).removeExpired(expected);
       await _selectNow(
         null,
         invalidateState: true,

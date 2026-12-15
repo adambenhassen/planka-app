@@ -533,6 +533,45 @@ void main() {
     expect(container.read(authExpiredProvider), isNull);
   });
 
+  test(
+    'a stale 401 does not remove a replacement persisted before selection',
+    () async {
+      final oldAccount = Account(
+        serverUrl: 'https://replacement-race.example',
+        token: 'old-token',
+        userId: 'same-user',
+        displayName: 'Old session',
+      );
+      final replacement = Account(
+        serverUrl: oldAccount.serverUrl,
+        token: 'replacement-token',
+        userId: oldAccount.userId,
+        displayName: 'Replacement session',
+      );
+      final store = AccountStore(FakeStorage());
+      await store.save([oldAccount]);
+      final container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(accountsProvider.future);
+      await container.read(currentAccountProvider.notifier).select(oldAccount);
+      await container.read(accountsProvider.notifier).upsert(replacement);
+
+      final expiry = container
+          .read(currentAccountProvider.notifier)
+          .expireIfCurrent(oldAccount);
+      final signInSelection = container
+          .read(currentAccountProvider.notifier)
+          .select(replacement);
+      await Future.wait([expiry, signInSelection]);
+
+      expect(container.read(currentAccountProvider), same(replacement));
+      expect((await store.load()).single.token, replacement.token);
+    },
+  );
+
   test('a delayed 401 cannot sign out a queued account switch', () async {
     final requestStarted = Completer<void>();
     final releaseResponse = Completer<void>();
