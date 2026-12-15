@@ -468,7 +468,7 @@ void main() {
   });
 
   test(
-    'an unowned legacy copy refuses new copies without logging its filename',
+    'an unowned legacy copy is skipped without logging its filename',
     () async {
       final me = int.parse(
         Process.runSync('id', ['-u']).stdout.toString().trim(),
@@ -489,24 +489,16 @@ void main() {
           entry.deleteSync();
         },
       );
+      addTearDown(copy.close);
 
+      late String copyPath;
       final logs = await _captureLogs(() async {
-        await expectLater(
-          copy.prepare('a2', 'report.pdf'),
-          throwsA(
-            isA<FileSystemException>()
-                .having((error) => error.path, 'path', foreign.path)
-                .having(
-                  (error) => error.message,
-                  'message',
-                  contains(foreign.path),
-                ),
-          ),
-        );
+        copyPath = await copy.prepare('a2', 'report.pdf');
       });
 
       expect(deleted, isNot(contains(foreign.path)));
       expect(foreign.existsSync(), isTrue);
+      expect(File(copyPath).existsSync(), isTrue);
       expect(logs.join('\n'), isNot(contains(distinctiveName)));
     },
     skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,

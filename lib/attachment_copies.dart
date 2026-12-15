@@ -10,11 +10,6 @@ import 'package:path_provider/path_provider.dart';
 
 import 'security_redaction.dart';
 
-class _UnownedLegacyCopyFailure extends FileSystemException {
-  _UnownedLegacyCopyFailure(String path)
-    : super('legacy attachment copy is owned by another user', path);
-}
-
 class _AttachmentCopiesRefusal extends FileSystemException {
   _AttachmentCopiesRefusal(
     String message,
@@ -27,7 +22,6 @@ class _AttachmentCopiesRefusal extends FileSystemException {
 }
 
 String _cleanupDiagnostic(Object error) => switch (error) {
-  _UnownedLegacyCopyFailure failure => failure.message,
   _AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
   _ => redactDiagnostic(error),
 };
@@ -932,14 +926,12 @@ class AttachmentCopies {
 
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
-  /// touched, never an update APK, and links are never followed. A file another
-  /// user owns cannot be removed, so the purge refuses new copies and gives its
-  /// path to the owner without logging the personal filename. A copy another
-  /// app still has open is skipped.
+  /// touched, never an update APK, and links are never followed. Files another
+  /// user owns and copies another app still has open are skipped; only a failed
+  /// removal of this user's own copy refuses new copies.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;
-    String? unownedPath;
     await for (final entry in temp.list(followLinks: false)) {
       if (entry is! File) continue;
       final name = p.basename(entry.path);
@@ -959,7 +951,6 @@ class AttachmentCopies {
             entry.path,
             includePath: false,
           );
-          unownedPath ??= entry.path;
           continue;
         }
       }
@@ -976,9 +967,6 @@ class AttachmentCopies {
         }
         rethrow;
       }
-    }
-    if (unownedPath != null) {
-      throw _UnownedLegacyCopyFailure(unownedPath);
     }
   }
 
@@ -1111,7 +1099,6 @@ class AttachmentCopies {
     final causes = _purgeErrors
         .map((failure) {
           final error = failure.error;
-          if (error is _UnownedLegacyCopyFailure) return error.message;
           final message = error is FileSystemException
               ? error.message
               : '$error';
