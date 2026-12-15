@@ -211,9 +211,32 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       final cause = e is AttachmentCopiesRefusal
           ? e.reason.name
           : e.runtimeType;
-      debugPrint('attachment copies refused: $cause');
+      final diagnosticPaths = <String>{
+        if (e.path != null && e.path!.isNotEmpty) e.path!,
+        if (e is AttachmentCopiesRefusal) ...e.diagnosticPaths,
+      };
+      final diagnostic = attachmentCopiesDiagnostic(
+        e.message,
+        paths: diagnosticPaths,
+      );
+      final osError = attachmentCopiesDiagnostic(
+        e.osError,
+        paths: diagnosticPaths,
+      );
+      debugPrint(
+        'attachment copies refused: $cause: $diagnostic; osError: $osError',
+      );
       final refusedPath = e.path;
       final refusalMessage = switch (e) {
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.purgeFailure,
+          path: final String path,
+        ) =>
+          l10n.cardAttachmentCopyPurgeRefusedPath(path),
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.purgeFailure,
+        ) =>
+          l10n.cardAttachmentCopyPurgeRefused,
         AttachmentCopiesRefusal(
           reason: AttachmentCopiesRefusalReason.homeUnavailable,
         ) =>

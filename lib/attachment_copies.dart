@@ -14,6 +14,7 @@ enum AttachmentCopiesRefusalReason {
   privateStorage,
   homeUnavailable,
   backupExclusion,
+  purgeFailure,
 }
 
 class AttachmentCopiesRefusal extends FileSystemException {
@@ -21,7 +22,7 @@ class AttachmentCopiesRefusal extends FileSystemException {
     String message,
     String? path,
     this.diagnostic, {
-    this.reason = AttachmentCopiesRefusalReason.privateStorage,
+    required this.reason,
     Iterable<String> diagnosticPaths = const [],
     OSError? osError,
   }) : diagnosticPaths = List.unmodifiable(diagnosticPaths),
@@ -59,6 +60,12 @@ String _attachmentCopiesDiagnostic(
       .replaceAll(_fileUriPathPattern, 'file:[PATH]')
       .replaceAll(_attachmentPathPattern, '[PATH]');
 }
+
+/// Redacts a diagnostic from an attachment copy failure, including known paths.
+String attachmentCopiesDiagnostic(
+  Object? value, {
+  Iterable<String> paths = const [],
+}) => _attachmentCopiesDiagnostic(value, paths: paths);
 
 String _cleanupDiagnostic(Object error) {
   final diagnostic = switch (error) {
@@ -1011,11 +1018,7 @@ class AttachmentCopies {
         );
         if (owned == null) continue;
         if (!owned) {
-          _logSkipped(
-            'legacy copy is not owned',
-            entry.path,
-            includePath: false,
-          );
+          _logSkipped('legacy copy is not owned', entry.path);
           continue;
         }
       }
@@ -1057,12 +1060,13 @@ class AttachmentCopies {
       e.osError?.errorCode == 32;
 
   /// Whether [e] is a non-blocking lock that another process holds. The errno
-  /// differs by platform: EAGAIN on POSIX, ERROR_LOCK_VIOLATION on Windows.
+  /// differs by platform: EAGAIN/EWOULDBLOCK on POSIX and
+  /// ERROR_LOCK_VIOLATION on Windows.
   static bool _isLockContention(FileSystemException e) {
     final code = e.osError?.errorCode;
     if (Platform.isWindows) return code == 33;
     final eagain = Platform.isMacOS || Platform.isIOS ? 35 : 11;
-    return code == eagain || code == 13; // EAGAIN or EACCES
+    return code == eagain;
   }
 
   /// Ends this run's hold on its copies, so a later purge may remove them. The
@@ -1169,16 +1173,21 @@ class AttachmentCopies {
     final causes = _purgeErrors
         .map((failure) {
           final error = failure.error;
-          final message = error is FileSystemException
-              ? error.message
-              : '$error';
+          var message = error is FileSystemException ? error.message : '$error';
+          final paths = <String>{
+            if (error is FileSystemException &&
+                error.path != null &&
+                error.path!.isNotEmpty)
+              error.path!,
+            if (error is AttachmentCopiesRefusal) ...error.diagnosticPaths,
+          };
           if (error is FileSystemException &&
               error.path != null &&
               error.path!.isNotEmpty &&
               !message.contains(error.path!)) {
-            return '$message: ${error.path}';
+            message = '$message: ${error.path}';
           }
-          return message;
+          return _attachmentCopiesDiagnostic(message, paths: paths);
         })
         .toSet()
         .join('; ');
@@ -1197,18 +1206,12 @@ class AttachmentCopies {
     final fix = paths.isEmpty
         ? 'the cause above is fixed'
         : '${paths.join(', ')} is fixed';
-    final reason =
-        failures
-            .whereType<AttachmentCopiesRefusal>()
-            .map((failure) => failure.reason)
-            .firstOrNull ??
-        AttachmentCopiesRefusalReason.privateStorage;
     throw AttachmentCopiesRefusal(
       'Attachment copies could not be removed ($causes). Opening attachments '
           'stays unavailable until $fix and the app is restarted.',
       paths.isEmpty ? null : paths.first,
       'Attachment copies could not be removed ($causes).',
-      reason: reason,
+      reason: AttachmentCopiesRefusalReason.purgeFailure,
       diagnosticPaths: paths,
       osError: failures.firstOrNull?.osError,
     );

@@ -326,6 +326,15 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get cardAttachmentCopyPurgeRefused =>
+      'The attachment could not be opened because earlier attachment copies could not be removed. Resolve the cleanup issue, then restart the app.';
+
+  @override
+  String cardAttachmentCopyPurgeRefusedPath(String path) {
+    return 'The attachment could not be opened because earlier attachment copies could not be removed at this path:\n$path\nResolve the cleanup issue, then restart the app.';
+  }
+
+  @override
   String get cardAttachmentCopyRefusedHome =>
       'The attachment could not be opened because the HOME environment variable is not set. Set HOME to a private writable location, then restart the app.';
 

@@ -86,7 +86,9 @@ class _DownloadRecorder extends PlankaApi {
   }
 }
 
-Future<List<String>> _captureDebugPrintLogs(Future<void> Function() body) async {
+Future<List<String>> _captureDebugPrintLogs(
+  Future<void> Function() body,
+) async {
   final previousDebugPrint = debugPrint;
   final logs = <String>[];
   debugPrint = (String? message, {int? wrapWidth}) {
@@ -166,120 +168,122 @@ void main() {
     expect(api.savePaths, [copyPath]);
   });
 
-  testWidgets('a refused copy shows its error and downloads nothing', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(800, 1600);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets(
+    'a purge failure shows a cleanup error and downloads nothing',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    final api = _DownloadRecorder();
-    final toolDirectory = Directory(
-      p.join(Directory.current.path, '.dart_tool'),
-    )..createSync(recursive: true);
-    final copiesFolder = toolDirectory.createTempSync('card-sheet-shared-');
-    final temp = Directory.systemTemp.createTempSync('card-sheet-temp');
-    Process.runSync('chmod', ['770', copiesFolder.path]);
-    addTearDown(() {
-      copiesFolder.deleteSync(recursive: true);
-      temp.deleteSync(recursive: true);
-    });
-    final copies = AttachmentCopies.forTesting(
-      supportDirectory: () async => copiesFolder,
-      temporaryDirectory: () async => temp,
-      fallbackSupportDirectory: (_) async => copiesFolder,
-    );
-    final attachment = PlankaAttachment(
-      id: 'att-1',
-      cardId: cardIdFixture.cardId,
-      type: 'file',
-      name: 'report.pdf',
-    );
+      final api = _DownloadRecorder();
+      final toolDirectory = Directory(
+        p.join(Directory.current.path, '.dart_tool'),
+      )..createSync(recursive: true);
+      final copiesFolder = toolDirectory.createTempSync('card-sheet-shared-');
+      final temp = Directory.systemTemp.createTempSync('card-sheet-temp');
+      Process.runSync('chmod', ['770', copiesFolder.path]);
+      addTearDown(() {
+        copiesFolder.deleteSync(recursive: true);
+        temp.deleteSync(recursive: true);
+      });
+      final copies = AttachmentCopies.forTesting(
+        supportDirectory: () async => copiesFolder,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => copiesFolder,
+      );
+      final attachment = PlankaAttachment(
+        id: 'att-1',
+        cardId: cardIdFixture.cardId,
+        type: 'file',
+        name: 'report.pdf',
+      );
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
-          boardProvider.overrideWith2(
-            (arg) => _BoardNotifier(
-              arg,
-              (state) => state.copyWith(attachments: [attachment]),
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+            boardProvider.overrideWith2(
+              (arg) => _BoardNotifier(
+                arg,
+                (state) => state.copyWith(attachments: [attachment]),
+              ),
             ),
-          ),
-          attachmentCopiesProvider.overrideWithValue(copies),
-          apiProvider.overrideWithValue(api),
-        ],
-        child: MaterialApp(
-          theme: ThemeData(splashFactory: NoSplash.splashFactory),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => TextButton(
-                onPressed: () => showCardSheet(
-                  context,
-                  cardIdFixture.boardId,
-                  cardIdFixture.cardId,
+            attachmentCopiesProvider.overrideWithValue(copies),
+            apiProvider.overrideWithValue(api),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(splashFactory: NoSplash.splashFactory),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showCardSheet(
+                    context,
+                    cardIdFixture.boardId,
+                    cardIdFixture.cardId,
+                  ),
+                  child: const Text('show card'),
                 ),
-                child: const Text('show card'),
               ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('show card'));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('report.pdf'));
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('show card'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('report.pdf'));
+      await tester.pumpAndSettle();
 
-    await tester.runAsync(() => tester.tap(find.text('report.pdf')));
-    FileSystemException? purgeFailure;
-    await tester.runAsync(() async {
-      try {
-        await copies.purgeStale();
-      } on FileSystemException catch (error) {
-        purgeFailure = error;
-      }
-    });
-    await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(find.text('report.pdf')));
+      FileSystemException? purgeFailure;
+      await tester.runAsync(() async {
+        try {
+          await copies.purgeStale();
+        } on FileSystemException catch (error) {
+          purgeFailure = error;
+        }
+      });
+      await tester.pumpAndSettle();
 
-    final refusalDialog = find.byType(AlertDialog);
-    expect(refusalDialog, findsOneWidget);
-    expect(find.byType(SnackBar), findsNothing);
-    expect(
-      find.descendant(
-        of: refusalDialog,
-        matching: find.textContaining(copiesFolder.path),
-      ),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: refusalDialog,
-        matching: find.textContaining(
-          'private copy could not be created at this path',
+      final refusalDialog = find.byType(AlertDialog);
+      expect(refusalDialog, findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(
+        find.descendant(
+          of: refusalDialog,
+          matching: find.textContaining(copiesFolder.path),
         ),
-      ),
-      findsOneWidget,
-    );
-    expect(purgeFailure, isNotNull);
-    expect(purgeFailure!.path, copiesFolder.path);
-    expect(
-      purgeFailure!.message,
-      contains('no private directory outside shared directories'),
-    );
-    expect(find.textContaining(copiesFolder.path), findsOneWidget);
-    expect(find.textContaining('owner-only'), findsOneWidget);
-    expect(find.textContaining('restart the app'), findsOneWidget);
-    // The owner sees the next step, not the exception's type.
-    expect(find.textContaining('FileSystemException'), findsNothing);
-    expect(api.savePaths, isEmpty);
-    await tester.tap(find.text('OK'));
-    await tester.pumpAndSettle();
-    expect(find.byType(AlertDialog), findsNothing);
-  }, skip: Platform.isWindows);
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: refusalDialog,
+          matching: find.textContaining(
+            'earlier attachment copies could not be removed at this path',
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(purgeFailure, isNotNull);
+      expect(purgeFailure!.path, copiesFolder.path);
+      expect(
+        purgeFailure!.message,
+        contains('no private directory outside shared directories'),
+      );
+      expect(find.textContaining(copiesFolder.path), findsOneWidget);
+      expect(find.textContaining('owner-only'), findsNothing);
+      expect(find.textContaining('restart the app'), findsOneWidget);
+      // The owner sees the next step, not the exception's type.
+      expect(find.textContaining('FileSystemException'), findsNothing);
+      expect(api.savePaths, isEmpty);
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+    },
+    skip: Platform.isWindows,
+  );
 
   testWidgets('a refusal dialog identifies HOME and backup causes', (
     tester,
@@ -351,7 +355,10 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('Check storage permissions'), findsNothing);
-    expect(homeLogs, contains('attachment copies refused: homeUnavailable'));
+    expect(
+      homeLogs.join('\n'),
+      contains('attachment copies refused: homeUnavailable'),
+    );
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
 
@@ -360,6 +367,7 @@ void main() {
       backupPath,
       'backup exclusion failed',
       reason: AttachmentCopiesRefusalReason.backupExclusion,
+      osError: OSError('Operation not permitted', 13),
     );
     await tester.ensureVisible(find.text('report.pdf'));
     final backupLogs = await _captureDebugPrintLogs(() async {
@@ -373,8 +381,82 @@ void main() {
     );
     expect(find.textContaining(backupPath), findsOneWidget);
     expect(find.textContaining('Check storage permissions'), findsNothing);
-    expect(backupLogs, contains('attachment copies refused: backupExclusion'));
+    expect(
+      backupLogs.join('\n'),
+      contains('attachment copies refused: backupExclusion'),
+    );
+    expect(backupLogs.join('\n'), contains('backup exclusion failed'));
+    expect(backupLogs.join('\n'), contains('errno = 13'));
     expect(backupLogs.join('\n'), isNot(contains(backupPath)));
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('a filesystem refusal logs its redacted cause and OS error', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const privatePath = '/private/attachment-copy-run/planka-a1-report.pdf';
+    final copies = _RecordingCopies(
+      '',
+      refusal: FileSystemException(
+        'chmod failed: Operation not permitted for $privatePath',
+        privatePath,
+        OSError('Operation not permitted', 13),
+      ),
+    );
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(_DownloadRecorder()),
+        ],
+        child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: CardSheet(
+              boardId: cardIdFixture.boardId,
+              cardId: cardIdFixture.cardId,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final logs = await _captureDebugPrintLogs(() async {
+      await tester.tap(find.text('report.pdf'));
+      await tester.pumpAndSettle();
+    });
+
+    final diagnostic = logs.join('\n');
+    expect(
+      diagnostic,
+      contains('attachment copies refused: FileSystemException'),
+    );
+    expect(diagnostic, contains('chmod failed: Operation not permitted'));
+    expect(diagnostic, contains('errno = 13'));
+    expect(diagnostic, contains('[PATH]'));
+    expect(diagnostic, isNot(contains(privatePath)));
   });
 
   testWidgets('a copy the default app cannot open shows the open error', (

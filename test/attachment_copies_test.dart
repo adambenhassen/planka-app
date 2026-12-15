@@ -468,7 +468,7 @@ void main() {
   });
 
   test(
-    'an unowned legacy copy is skipped without logging its filename',
+    'an unowned legacy copy is skipped with its redacted path',
     () async {
       final me = int.parse(
         Process.runSync('id', ['-u']).stdout.toString().trim(),
@@ -499,6 +499,9 @@ void main() {
       expect(deleted, isNot(contains(foreign.path)));
       expect(foreign.existsSync(), isTrue);
       expect(File(copyPath).existsSync(), isTrue);
+      expect(logs.join('\n'), contains('legacy copy is not owned'));
+      expect(logs.join('\n'), contains('[PATH]'));
+      expect(logs.join('\n'), isNot(contains(foreign.path)));
       expect(logs.join('\n'), isNot(contains(distinctiveName)));
     },
     skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
@@ -1425,7 +1428,7 @@ void main() {
               .having(
                 (e) => e.reason,
                 'reason',
-                AttachmentCopiesRefusalReason.homeUnavailable,
+                AttachmentCopiesRefusalReason.purgeFailure,
               )
               .having(
                 (e) => e.message,
@@ -1840,6 +1843,44 @@ void main() {
     await purgeStaleCopiesAtLaunch(container);
 
     expect(stale.existsSync(), isFalse);
+  });
+
+  test('a failed launch purge is logged and blocks the next copy', () async {
+    staleRun('launch-delete-failure');
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async => throw FileSystemException(
+        'delete failed',
+        entry.path,
+        OSError('Permission denied', 13),
+      ),
+    );
+    final container = ProviderContainer(
+      overrides: [attachmentCopiesProvider.overrideWithValue(copy)],
+    );
+    addTearDown(container.dispose);
+    addTearDown(copy.close);
+
+    final logs = await _captureLogs(() => purgeStaleCopiesAtLaunch(container));
+
+    expect(logs.join('\n'), contains('attachment copies purge failed:'));
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(
+        isA<AttachmentCopiesRefusal>()
+            .having(
+              (error) => error.reason,
+              'reason',
+              AttachmentCopiesRefusalReason.purgeFailure,
+            )
+            .having(
+              (error) => error.message,
+              'message',
+              contains('Attachment copies could not be removed'),
+            ),
+      ),
+    );
   });
 
   test('purge still removes a legacy copy whose name ends in .apk', () async {
@@ -2405,6 +2446,35 @@ void main() {
             )
             .having((e) => e.path, 'path', isNull),
       ),
+    );
+    expect(stale.existsSync(), isTrue);
+  });
+
+  test('purge fails when a stale run lock returns EACCES', () async {
+    final stale = staleRun('permission-denied');
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Permission denied', 13), // EACCES
+      ),
+    );
+
+    await expectLater(
+      copy.purgeStale(),
+      throwsA(
+        isA<FileSystemException>().having(
+          (error) => error.message,
+          'message',
+          contains('Attachment copies could not be removed'),
+        ),
+      ),
+    );
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(isA<FileSystemException>()),
     );
     expect(stale.existsSync(), isTrue);
   });
