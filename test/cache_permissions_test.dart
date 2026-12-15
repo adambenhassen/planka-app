@@ -21,9 +21,17 @@ void main() {
 
   test('writeCacheFile creates the file owner-only before writing', () async {
     if (!posix) return;
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    int? sizeAtChmod;
+    chmodProcess = (executable, arguments) async {
+      sizeAtChmod = File(arguments.last).lengthSync();
+      return realChmod(executable, arguments);
+    };
     final file = File(p.join(root.path, 'entry.json'));
     await writeCacheFile(file, '{"ok":true}');
 
+    expect(sizeAtChmod, 0);
     expect(file.readAsStringSync(), '{"ok":true}');
     expect(_mode(file.path), 0x180); // 0600
   });

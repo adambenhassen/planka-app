@@ -201,10 +201,11 @@ class EnvelopeCache {
         // bucket made here. If it cannot, the next write restricts it instead.
         try {
           await directory.delete();
-        } catch (deleteError) {
-          debugPrint(
-            'Envelope cache bucket cleanup failed: '
-            '${redactDiagnostic(deleteError)}',
+        } catch (deleteError, stackTrace) {
+          logCacheFailure(
+            'Envelope cache bucket cleanup failed',
+            error: deleteError,
+            stackTrace: stackTrace,
           );
         }
         rethrow;

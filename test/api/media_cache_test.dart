@@ -1308,24 +1308,33 @@ void main() {
     },
   );
 
-  test('the default image cache leaves the temporary directory on Linux', () async {
+  test('the default image cache uses application support on Linux', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    final messenger = TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      return switch (call.method) {
-        'getApplicationSupportDirectory' => '/app-support',
-        'getTemporaryDirectory' => '/shared-temp',
-        _ => null,
-      };
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'linux';
+    final root = await createCacheTestRoot('media_default_location_linux');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    _mockPathProvider(support, temporary);
+    const account = 'https://planka.example#default-location-linux';
+    const imageUrl = 'https://planka.example/media/default-location.png';
+    final cache = AccountImageCacheManager(
+      createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+        File(p.join(metadata.path, '$namespace.json')),
+      ),
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
 
-    final base = await defaultImageCacheDirectory();
+    final fetched = await cache
+        .forAccount(account)
+        .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
-    expect(base.path, Platform.isLinux ? '/app-support' : '/shared-temp');
+    expect(p.isWithin(support.path, fetched.path), isTrue);
+    expect(p.isWithin(temporary.path, fetched.path), isFalse);
   });
 
   test(
@@ -1402,6 +1411,38 @@ void main() {
     },
   );
 
+  test('a synchronous write cannot create a cache file on Linux', () async {
+    if (!Platform.isLinux) return;
+    final root = await createCacheTestRoot('media_sync_no_create');
+    addTearDown(() => root.delete(recursive: true));
+    const account = 'https://planka.example#sync-no-create';
+    const imageUrl = 'https://planka.example/media/sync-no-create.png';
+    final key = plankaImageCacheKey(account, imageUrl);
+    final cache = AccountImageCacheManager(
+      directory: root,
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
+    final handle = cache.forAccount(account);
+    await handle.putFile(
+      imageUrl,
+      Uint8List.fromList('A'.codeUnits),
+      key: key,
+    );
+    final cached = (await handle.getFileFromCache(
+      key,
+      ignoreMemCache: true,
+    ))!.file;
+    final path = cached.path;
+    await cached.delete();
+
+    expect(
+      () => cached.writeAsBytesSync('late'.codeUnits),
+      throwsA(isA<CachePermissionException>()),
+    );
+    expect(File(path).existsSync(), isFalse);
+  });
+
   test(
     'removal during owner-only setup keeps a later stream from writing',
     () async {
@@ -1452,26 +1493,33 @@ void main() {
     },
   );
 
-  test('a platform without owner-only caches uses the temporary directory', () async {
+  test('the default image cache uses temporary storage on Android', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final realPlatform = cachePlatformName;
     addTearDown(() => cachePlatformName = realPlatform);
     cachePlatformName = () => 'android';
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      return switch (call.method) {
-        'getApplicationSupportDirectory' => '/app-support',
-        'getTemporaryDirectory' => '/shared-temp',
-        _ => null,
-      };
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final root = await createCacheTestRoot('media_default_location_android');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    _mockPathProvider(support, temporary);
+    const account = 'https://planka.example#default-location-android';
+    const imageUrl = 'https://planka.example/media/default-location.png';
+    final cache = AccountImageCacheManager(
+      createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+        File(p.join(metadata.path, '$namespace.json')),
+      ),
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
 
-    final base = await defaultImageCacheDirectory();
+    final fetched = await cache
+        .forAccount(account)
+        .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
-    expect(base.path, '/shared-temp');
+    expect(p.isWithin(temporary.path, fetched.path), isTrue);
+    expect(p.isWithin(support.path, fetched.path), isFalse);
     expect(cachePermissionsApply, isFalse);
   });
 

@@ -189,15 +189,11 @@ void main() {
     final planted = File('${bucket.path}/planted.json')
       ..writeAsStringSync('{}');
     await chmod('644', planted.path);
-    final checked = <String>[];
-    final realObserver = permissionCheckObserver;
-    addTearDown(() => permissionCheckObserver = realObserver);
-    permissionCheckObserver = checked.add;
 
     final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
     await relaunched.put('k', env('again'));
 
-    expect(checked, isNot(contains(planted.path)));
+    expect(FileStat.statSync(planted.path).mode & 0x1FF, 0x1A4); // 0644
   });
 
   test('a board write restricts the application support base', () async {
@@ -276,6 +272,12 @@ void main() {
       const account = 'https://planka.example#bucketretry';
       final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
       final bucket = Directory('${dir.path}/envelope_cache/$bucketName');
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
       var failing = true;
@@ -291,6 +293,14 @@ void main() {
 
       await cache.put('$account-board', env('first'));
       expect(await cache.get('$account-board'), isNull);
+      expect(
+        messages.any(
+          (message) =>
+              message.contains('Envelope cache bucket cleanup failed') &&
+              message.contains('\n#0 '),
+        ),
+        isTrue,
+      );
 
       failing = false;
       await cache.put('$account-board', env('second'));

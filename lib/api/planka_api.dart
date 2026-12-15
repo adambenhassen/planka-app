@@ -390,13 +390,6 @@ const _legacyLinuxImageCacheRoots = ['/tmp', '/var/tmp'];
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
 
-/// Where the image cache lives. Linux used the shared temporary directory
-/// (`/tmp` unless TMPDIR is set), so it moves to application support there.
-/// macOS and mobile keep the per-user temporary directory they already use.
-Future<Directory> defaultImageCacheDirectory() => cachePlatformName() == 'linux'
-    ? cacheSupportDirectory()
-    : getTemporaryDirectory();
-
 /// Removes one legacy entry. Tests replace it to make a removal fail, which
 /// root or non-root users cannot do reliably with permissions alone.
 Future<void> Function(FileSystemEntity entry) legacyEntryDelete =
