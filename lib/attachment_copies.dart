@@ -1141,10 +1141,10 @@ class AttachmentCopies {
         run.path,
       );
     }
+    if (!_usesPosixModes()) return;
     if (!p.equals(await _resolvedPath(run.path), run.path)) {
       throw FileSystemException('cached copies run changed location', run.path);
     }
-    if (!_usesPosixModes()) return;
     final alreadyValidated = _validatedPrivateRunPath == run.path;
     if (!alreadyValidated) {
       // Another user cannot change ownership or replace these validated

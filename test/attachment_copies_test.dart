@@ -2667,6 +2667,35 @@ void main() {
         : 'POSIX modes apply only on Linux and macOS',
   );
 
+  test(
+    'non-POSIX copies work through a symlinked support directory',
+    () async {
+      final linkParent = Directory.systemTemp.createTempSync(
+        'attachment-support-link',
+      );
+      addTearDown(() => linkParent.deleteSync(recursive: true));
+      final supportParentLink = Link(p.join(linkParent.path, 'support-parent'))
+        ..createSync(p.dirname(support.path));
+      final linkedSupport = Directory(
+        p.join(supportParentLink.path, p.basename(support.path)),
+      );
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => linkedSupport,
+        temporaryDirectory: () async => temp,
+        usesPosixModes: () => false,
+      );
+      addTearDown(copy.close);
+
+      final path = await copy.prepare('a1', 'report.pdf');
+
+      expect(p.isWithin(linkedSupport.path, path), isTrue);
+      expect(File(path).existsSync(), isTrue);
+    },
+    skip: Platform.isWindows
+        ? 'symbolic link permissions vary on Windows'
+        : false,
+  );
+
   test('copies on iOS and Android never launch chmod', () async {
     final launched = <String>[];
     final copy = AttachmentCopies.forTesting(
