@@ -1737,6 +1737,50 @@ void main() {
   );
 
   test(
+    'startup purge removes old shared cache after TMPDIR changes',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final customTmp = await createCacheTestRoot('media_changed_tmpdir');
+      addTearDown(() => customTmp.delete(recursive: true));
+      final oldAccount = 'https://planka.example#old-tmpdir-$pid';
+      final oldNamespace = Directory(
+        p.join(
+          '/tmp',
+          'planka-images-${sha256.convert(utf8.encode(oldAccount))}',
+        ),
+      )..createSync();
+      File(p.join(oldNamespace.path, 'image.bin')).writeAsStringSync('old');
+      const newAccount = 'https://planka.example#new-tmpdir';
+      final newNamespace = Directory(
+        p.join(
+          customTmp.path,
+          'planka-images-${sha256.convert(utf8.encode(newAccount))}',
+        ),
+      )..createSync();
+      File(p.join(newNamespace.path, 'image.bin')).writeAsStringSync('new');
+      addTearDown(() {
+        if (oldNamespace.existsSync()) oldNamespace.deleteSync(recursive: true);
+      });
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getTemporaryDirectory' => customTmp.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await purgeLegacyLinuxImageCache();
+
+      expect(oldNamespace.existsSync(), isFalse);
+      expect(newNamespace.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'the default metadata index is owner-only in the application support directory',
     () async {
       if (!Platform.isLinux) return;

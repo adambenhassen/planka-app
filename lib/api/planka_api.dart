@@ -445,17 +445,32 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
 /// left to delete. A failure is logged here and retried on the next launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
+  final locations = <Directory>[Directory('/tmp')];
   try {
-    await removeLegacyImageCache(await getTemporaryDirectory());
+    final temporary = await getTemporaryDirectory();
+    if (!p.equals(p.normalize(temporary.path), '/tmp')) {
+      locations.add(temporary);
+    }
   } catch (e, stackTrace) {
-    // The exception's toString omits its cause, so log the redacted cause.
-    final cause = e is CachePurgeException ? e : null;
-    logCacheFailure(
-      'legacy image cache purge incomplete',
-      error: cause?.cause ?? e,
-      stackTrace: cause?.causeStackTrace ?? stackTrace,
-    );
+    _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
+  for (final location in locations) {
+    try {
+      await removeLegacyImageCache(location);
+    } catch (e, stackTrace) {
+      _logLegacyImageCachePurgeFailure(e, stackTrace);
+    }
+  }
+}
+
+void _logLegacyImageCachePurgeFailure(Object error, StackTrace stackTrace) {
+  // The exception's toString omits its cause, so log the redacted cause.
+  final cause = error is CachePurgeException ? error : null;
+  logCacheFailure(
+    'legacy image cache purge incomplete',
+    error: cause?.cause ?? error,
+    stackTrace: cause?.causeStackTrace ?? stackTrace,
+  );
 }
 
 /// Owns one persistent media cache namespace per account.
