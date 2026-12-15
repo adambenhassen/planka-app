@@ -385,7 +385,10 @@ String _plankaImageCacheNamespace(String accountId) =>
 const _ownerOnlyMarker = '.owner-only';
 
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
-const _legacyLinuxImageCacheRoots = ['/tmp', '/var/tmp'];
+List<Directory> Function() legacyLinuxImageCacheRoots = () => [
+  Directory('/tmp'),
+  Directory('/var/tmp'),
+];
 
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
@@ -446,23 +449,29 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
 /// launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
-  final locations = _legacyLinuxImageCacheRoots
-      .map((path) => Directory(path))
-      .toList();
+  final List<String> locations;
+  final String activeBase;
   try {
+    activeBase = await resolveCacheLocationPath(
+      (await cacheSupportDirectory()).path,
+    );
+    locations = legacyLinuxImageCacheRoots()
+        .map((directory) => directory.path)
+        .toList();
     final temporary = await getTemporaryDirectory();
-    final temporaryPath = p.normalize(temporary.path);
-    if (!locations.any(
-      (location) => p.equals(p.normalize(location.path), temporaryPath),
-    )) {
-      locations.add(temporary);
+    final temporaryPath = await resolveCacheLocationPath(temporary.path);
+    if (!locations.any((location) => p.equals(location, temporaryPath))) {
+      locations.add(temporaryPath);
     }
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
+    return;
   }
-  for (final location in locations) {
+  for (final path in locations) {
     try {
-      await removeLegacyImageCache(location);
+      final resolved = await resolveCacheLocationPath(path);
+      if (p.equals(resolved, activeBase)) continue;
+      await removeLegacyImageCache(Directory(resolved));
     } catch (e, stackTrace) {
       _logLegacyImageCachePurgeFailure(e, stackTrace);
     }
@@ -890,6 +899,8 @@ class AccountImageCacheManager {
       p.join(base.path, namespace),
     );
     final existed = await namespaceDirectory.exists();
+    await fileSystem.directory(base.path).create(recursive: true);
+    if (cachePermissionsApply) await restrictCacheDirectory(base.path);
     await namespaceDirectory.create(recursive: true);
     // Mobile caches sit in app-private storage with no owner-only mode to set,
     // so there is no marker to write. A marker write could fail on a full or
@@ -1168,6 +1179,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       support.path,
       Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
     );
+    await restrictCacheIndex(index);
     if (!Platform.isMacOS && !await File(index).exists()) {
       await writeCacheFile(File(index), '[]');
     }
@@ -1191,6 +1203,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> _connect(CacheInfoRepository store) async {
     final openState = _readyStore?.openState;
     if (openState == null) throw StateError('Cache index store is not ready');
+    // Validate the index path before the repository opens it. Closing a store
+    // after a failed post-open check can write through a symlink.
+    await _restrictIndex();
     final bool opened;
     try {
       opened = await store.open();

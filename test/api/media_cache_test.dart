@@ -178,6 +178,29 @@ Future<Directory> createCacheTestRoot(String prefix) async {
   return base.createTemp(prefix);
 }
 
+void _useLegacyImageCacheRoots(List<Directory> roots) {
+  final realRoots = legacyLinuxImageCacheRoots;
+  addTearDown(() => legacyLinuxImageCacheRoots = realRoots);
+  legacyLinuxImageCacheRoots = () => roots;
+}
+
+void _forceModeAtPermissionCheck(
+  bool Function(String path) matches,
+  String mode,
+) {
+  final realObserver = permissionCheckObserver;
+  addTearDown(() => permissionCheckObserver = realObserver);
+  permissionCheckObserver = (path) {
+    realObserver(path);
+    if (!matches(path) ||
+        FileSystemEntity.typeSync(path, followLinks: false) ==
+            FileSystemEntityType.notFound) {
+      return;
+    }
+    Process.runSync('chmod', [mode, path]);
+  };
+}
+
 /// An image cache whose metadata index and image namespace both live in a
 /// fresh support directory. [checks] records every permission check made on
 /// the index.
@@ -1798,6 +1821,9 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized();
       final tmp = await Directory.systemTemp.createTemp('media_legacy_startup');
       addTearDown(() => tmp.delete(recursive: true));
+      final support = await createCacheTestRoot('media_legacy_support');
+      addTearDown(() => support.delete(recursive: true));
+      _useLegacyImageCacheRoots([tmp]);
       final sha = sha256.convert(utf8.encode('https://planka.example#startup'));
       final legacy = Directory(p.join(tmp.path, 'planka-images-$sha'))
         ..createSync();
@@ -1811,6 +1837,7 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
           'getTemporaryDirectory' => tmp.path,
           _ => null,
         };
@@ -1843,12 +1870,17 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
+      final oldShared = await createCacheTestRoot('media_old_shared_tmp');
+      addTearDown(() => oldShared.delete(recursive: true));
       final customTmp = await createCacheTestRoot('media_changed_tmpdir');
       addTearDown(() => customTmp.delete(recursive: true));
+      final support = await createCacheTestRoot('media_changed_support');
+      addTearDown(() => support.delete(recursive: true));
+      _useLegacyImageCacheRoots([oldShared]);
       final oldAccount = 'https://planka.example#old-tmpdir-$pid';
       final oldNamespace = Directory(
         p.join(
-          '/tmp',
+          oldShared.path,
           'planka-images-${sha256.convert(utf8.encode(oldAccount))}',
         ),
       )..createSync();
@@ -1869,6 +1901,7 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
           'getTemporaryDirectory' => customTmp.path,
           _ => null,
         };
@@ -1887,10 +1920,17 @@ void main() {
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
+      final oldShared = await createCacheTestRoot('media_old_var_tmp');
+      addTearDown(() => oldShared.delete(recursive: true));
+      final temporary = await createCacheTestRoot('media_returned_tmp');
+      addTearDown(() => temporary.delete(recursive: true));
+      final support = await createCacheTestRoot('media_returned_support');
+      addTearDown(() => support.delete(recursive: true));
+      _useLegacyImageCacheRoots([oldShared]);
       final oldAccount = 'https://planka.example#old-var-tmp-$pid';
       final oldNamespace = Directory(
         p.join(
-          '/var/tmp',
+          oldShared.path,
           'planka-images-${sha256.convert(utf8.encode(oldAccount))}',
         ),
       )..createSync();
@@ -1904,7 +1944,8 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         return switch (call.method) {
-          'getTemporaryDirectory' => '/tmp',
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
           _ => null,
         };
       });
@@ -1914,6 +1955,47 @@ void main() {
 
       expect(oldImage.existsSync(), isFalse);
       expect(oldNamespace.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'startup purge preserves the active cache when temporary and support paths match',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#active-temp-cache';
+      const imageUrl = 'https://planka.example/media/active-cache.png';
+      final support = await createCacheTestRoot('media_active_temp');
+      addTearDown(() => support.delete(recursive: true));
+      _mockPathProvider(support, support);
+      _useLegacyImageCacheRoots([support]);
+      final firstService = _RecordingFileService();
+      final firstCache = AccountImageCacheManager(fileService: firstService);
+      var firstDisposed = false;
+      addTearDown(() async {
+        if (!firstDisposed) await firstCache.dispose();
+      });
+      final key = plankaImageCacheKey(account, imageUrl);
+      final cached = await firstCache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(firstService.requests, 1);
+      await firstCache.dispose();
+      firstDisposed = true;
+
+      await purgeLegacyLinuxImageCache();
+
+      expect(File(cached.path).existsSync(), isTrue);
+      final secondService = _RecordingFileService();
+      final coldCache = AccountImageCacheManager(fileService: secondService);
+      addTearDown(coldCache.dispose);
+      final offline = await coldCache.forAccount(account).getSingleFile(
+        imageUrl,
+        key: key,
+      );
+
+      expect(secondService.requests, 0);
+      expect(offline.readAsStringSync(), 'media');
     },
   );
 
@@ -1999,6 +2081,42 @@ void main() {
   );
 
   test(
+    'a linked default index is rejected without changing its target',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_linked_index');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final target = File(p.join(root.path, 'unrelated.json'))
+        ..writeAsStringSync('{"preserve":"exact bytes"}');
+      const account = 'https://planka.example#linked-index';
+      const imageUrl = 'https://planka.example/media/linked-index.png';
+      final namespace =
+          'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = p.join(support.path, '$namespace.json');
+      Link(index).createSync(target.path);
+      _mockPathProvider(support, root);
+      final cache = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+
+      await expectLater(
+        cache
+            .forAccount(account)
+            .getSingleFile(
+              imageUrl,
+              key: plankaImageCacheKey(account, imageUrl),
+            ),
+        throwsA(isA<CacheOperationException>()),
+      );
+
+      expect(target.readAsStringSync(), '{"preserve":"exact bytes"}');
+    },
+  );
+
+  test(
     'the macOS metadata database and its sidecars are owner-only',
     () async {
       if (!Platform.isMacOS) return;
@@ -2053,6 +2171,45 @@ void main() {
   );
 
   test(
+    'an absent macOS cache base is created owner-only before its namespace',
+    () async {
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
+      final root = await createCacheTestRoot('media_macos_base_mode');
+      addTearDown(() => root.delete(recursive: true));
+      final base = Directory(
+        p.join(root.path, 'Library', 'Caches', 'planka'),
+      );
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      const account = 'https://planka.example#macos-base-mode';
+      const imageUrl = 'https://planka.example/media/macos-base-mode.png';
+      final namespace = Directory(
+        p.join(
+          base.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      final cache = AccountImageCacheManager(
+        cacheBaseDirectory: () async => base,
+        createRepository: (name) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$name.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+
+      await cache.forAccount(account).getSingleFile(
+        imageUrl,
+        key: plankaImageCacheKey(account, imageUrl),
+      );
+
+      expect(FileStat.statSync(base.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
+    },
+  );
+
+  test(
     'a failed namespace chmod settles the request and purge runs after recovery',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
@@ -2078,6 +2235,7 @@ void main() {
         root.path,
         'planka-images-${sha256.convert(utf8.encode(account))}',
       );
+      _forceModeAtPermissionCheck((path) => path == namespace, '0755');
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
       var denied = true;
@@ -2135,6 +2293,14 @@ void main() {
       const account = 'https://planka.example#index-chmod';
       const imageUrl = 'https://planka.example/attachments/8/cover.png';
       final key = plankaImageCacheKey(account, imageUrl);
+      _forceModeAtPermissionCheck(
+        (path) =>
+            p.dirname(path) == support.path &&
+            (p.basename(path).contains('.json') ||
+                p.basename(path).contains('.db')) &&
+            p.basename(path).endsWith('.tmp'),
+        '0644',
+      );
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
       var denied = true;
@@ -2471,6 +2637,14 @@ void main() {
         ignoreMemCache: true,
       ))!.file;
       await file.delete();
+      _forceModeAtPermissionCheck(
+        (path) =>
+            p.isWithin(fixture.namespace.path, path) &&
+            !p.basename(path).startsWith('.') &&
+            FileSystemEntity.typeSync(path, followLinks: false) ==
+                FileSystemEntityType.file,
+        '0644',
+      );
       final chmodStarted = Completer<void>();
       final releaseChmod = Completer<void>();
       final realChmod = chmodProcess;
@@ -2509,6 +2683,14 @@ void main() {
     const imageUrl = 'https://planka.example/attachments/41/cover.png';
     final fixture = await _indexReadinessFixture(account);
     final namespace = fixture.namespace;
+    _forceModeAtPermissionCheck(
+      (path) =>
+          p.isWithin(namespace.path, path) &&
+          !p.basename(path).startsWith('.') &&
+          FileSystemEntity.typeSync(path, followLinks: false) ==
+              FileSystemEntityType.file,
+      '0644',
+    );
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
     chmodProcess = (executable, arguments) async {
@@ -2752,6 +2934,14 @@ void main() {
     const account = 'https://planka.example#denied-downloads';
     final fixture = await _indexReadinessFixture(account);
     final namespace = fixture.namespace;
+    _forceModeAtPermissionCheck(
+      (path) =>
+          p.isWithin(namespace.path, path) &&
+          !p.basename(path).startsWith('.') &&
+          FileSystemEntity.typeSync(path, followLinks: false) ==
+              FileSystemEntityType.file,
+      '0644',
+    );
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
     chmodProcess = (executable, arguments) async {
@@ -2798,6 +2988,14 @@ void main() {
     const imageUrl = 'https://planka.example/attachments/42/cover.png';
     final fixture = await _indexReadinessFixture(account);
     final namespace = fixture.namespace;
+    _forceModeAtPermissionCheck(
+      (path) =>
+          p.isWithin(namespace.path, path) &&
+          !p.basename(path).startsWith('.') &&
+          FileSystemEntity.typeSync(path, followLinks: false) ==
+              FileSystemEntityType.file,
+      '0644',
+    );
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
     chmodProcess = (executable, arguments) async {
@@ -3781,9 +3979,12 @@ void main() {
           .timeout(const Duration(seconds: 10));
 
       // The OS clears the prepared namespace, and the next chmod fails.
-      Directory(
-        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
-      ).deleteSync(recursive: true);
+      final namespace = p.join(
+        root.path,
+        'planka-images-${sha256.convert(utf8.encode(account))}',
+      );
+      Directory(namespace).deleteSync(recursive: true);
+      _forceModeAtPermissionCheck((path) => path == namespace, '0755');
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
       chmodProcess = (executable, arguments) async =>

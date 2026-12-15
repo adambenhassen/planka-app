@@ -170,8 +170,11 @@ class EnvelopeCache {
   /// existing bucket is not restricted again. Only first-time creation is
   /// serialized, so no other write can use a bucket that is about to be
   /// removed; a bucket already prepared here is not queued behind others.
-  Future<void> _createRestrictedDirectory(Directory directory) {
-    if (_preparedBuckets.contains(directory.path)) return Future<void>.value();
+  Future<void> _createRestrictedDirectory(Directory directory) async {
+    if (_preparedBuckets.contains(directory.path)) {
+      if (await directory.exists()) return;
+      _preparedBuckets.remove(directory.path);
+    }
     final inFlight = _bucketPreparations[directory.path];
     if (inFlight != null) return inFlight;
     final creation = _directoryCreations.then((_) async {
@@ -227,7 +230,7 @@ class EnvelopeCache {
         },
       ),
     );
-    return creation;
+    await creation;
   }
 
   /// Restricts what an earlier build wrote into [root] with default
@@ -539,6 +542,23 @@ class EnvelopeCache {
     Object? firstFailure;
     StackTrace? firstFailureStack;
     Directory? directory;
+
+    if (_override == null) {
+      try {
+        // Resolve without preparing so shared legacy data can be purged before
+        // a failed migration blocks access to the private fallback.
+        await resolveCacheSupportLocation();
+      } catch (e, s) {
+        firstFailure = e;
+        firstFailureStack = s;
+      }
+      try {
+        await purgeLegacyBoardCache(accountId);
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
+      }
+    }
 
     try {
       directory = await _directory();

@@ -8,6 +8,17 @@ import 'package:planka_app/cache_permissions.dart';
 
 int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
 
+void _forceTemporaryMode(int mode) {
+  final realObserver = permissionCheckObserver;
+  addTearDown(() => permissionCheckObserver = realObserver);
+  permissionCheckObserver = (path) {
+    realObserver(path);
+    if (p.basename(path).endsWith('.tmp') && File(path).existsSync()) {
+      Process.runSync('chmod', [mode.toRadixString(8), path]);
+    }
+  };
+}
+
 void main() {
   final posix = Platform.isLinux || Platform.isMacOS;
 
@@ -21,17 +32,18 @@ void main() {
 
   test('writeCacheFile creates the file owner-only before writing', () async {
     if (!posix) return;
-    final realChmod = chmodProcess;
-    addTearDown(() => chmodProcess = realChmod);
-    int? sizeAtChmod;
-    chmodProcess = (executable, arguments) async {
-      sizeAtChmod = File(arguments.last).lengthSync();
-      return realChmod(executable, arguments);
+    final realObserver = permissionCheckObserver;
+    addTearDown(() => permissionCheckObserver = realObserver);
+    final sizesBeforeRestriction = <int>[];
+    permissionCheckObserver = (path) {
+      if (p.basename(path).endsWith('.tmp') && File(path).existsSync()) {
+        sizesBeforeRestriction.add(File(path).lengthSync());
+      }
     };
     final file = File(p.join(root.path, 'entry.json'));
     await writeCacheFile(file, '{"ok":true}');
 
-    expect(sizeAtChmod, 0);
+    expect(sizesBeforeRestriction, [0]);
     expect(file.readAsStringSync(), '{"ok":true}');
     expect(_mode(file.path), 0x180); // 0600
   });
@@ -157,6 +169,65 @@ void main() {
     expect(messages, contains(contains(fallback.path)));
   });
 
+  test(
+    'Linux shared XDG data home is resolved without provider creation',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'xdg-shared-$pid'),
+      )..createSync(recursive: true);
+      final fallback = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'xdg-fallback-$pid'),
+      );
+      addTearDown(() {
+        if (sharedDataHome.existsSync()) {
+          sharedDataHome.deleteSync(recursive: true);
+        }
+        if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      });
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => [sharedDataHome.path];
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      var providerCalls = 0;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          final created = Directory(
+            p.join(sharedDataHome.path, 'app.planka.planka_app'),
+          )..createSync(recursive: true);
+          return created.path;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await cacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(providerCalls, 0);
+      expect(
+        Directory(p.join(sharedDataHome.path, 'app.planka.planka_app'))
+            .existsSync(),
+        isFalse,
+      );
+    },
+  );
+
   test('a platform without owner-only caches writes without chmod', () async {
     final realPlatform = cachePlatformName;
     addTearDown(() => cachePlatformName = realPlatform);
@@ -212,6 +283,7 @@ void main() {
 
   test('a denied chmod publishes no new marker', () async {
     if (!posix) return;
+    _forceTemporaryMode(0x1A4);
     final marker = File(p.join(root.path, '.owner-only'));
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
@@ -231,6 +303,7 @@ void main() {
     'a temporary file that disappears during chmod is not published',
     () async {
       if (!posix) return;
+      _forceTemporaryMode(0x1A4);
       final target = File(p.join(root.path, 'vanishing-marker'));
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
@@ -309,6 +382,7 @@ void main() {
 
   test('a failed cleanup does not replace the chmod error', () async {
     if (!posix) return;
+    _forceTemporaryMode(0x1A4);
     final target = File(p.join(root.path, 'unrestricted.json'));
     final realChmod = chmodProcess;
     final realDelete = temporaryFileDelete;
@@ -529,15 +603,27 @@ void main() {
         p.join(shared.path, 'envelope_cache_fail_closed', 'account-a'),
       )..createSync(recursive: true);
       File(p.join(failed.path, 'x.failed')).writeAsStringSync('');
-      final index = File(p.join(shared.path, 'planka-images-abc.json'))
+      final imageHash = List.filled(64, 'a').join();
+      final index = File(p.join(shared.path, 'planka-images-$imageHash.json'))
         ..writeAsStringSync('[]');
-      final images = Directory(p.join(shared.path, 'planka-images-abc'))
+      final databaseSidecar = File(
+        p.join(shared.path, 'planka-images-$imageHash.db-wal'),
+      )..writeAsStringSync('sidecar');
+      final images = Directory(p.join(shared.path, 'planka-images-$imageHash'))
         ..createSync();
       File(p.join(images.path, 'image.bin')).writeAsStringSync('img');
+      final archive = Directory(
+        p.join(shared.path, 'planka-images-archive'),
+      )..createSync();
+      final invalidImageIndex = File(
+        p.join(shared.path, 'planka-images-not-a-hash.json'),
+      )..writeAsStringSync('keep');
       // A link planted in the shared bucket must never be followed.
       final outside = File(p.join(privateRoot.path, 'outside.txt'))
         ..writeAsStringSync('not ours');
       Link(p.join(bucket.path, 'planted')).createSync(outside.path);
+      final unrelatedLink = Link(p.join(shared.path, 'unrelated-link'))
+        ..createSync(outside.path);
 
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -573,7 +659,14 @@ void main() {
       );
       expect(bucket.existsSync(), isFalse);
       expect(index.existsSync(), isFalse);
+      expect(databaseSidecar.existsSync(), isFalse);
       expect(images.existsSync(), isFalse);
+      expect(archive.existsSync(), isTrue);
+      expect(invalidImageIndex.readAsStringSync(), 'keep');
+      expect(
+        FileSystemEntity.typeSync(unrelatedLink.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
       expect(
         FileSystemEntity.typeSync(
           p.join(bucket.path, 'planted'),
@@ -672,7 +765,10 @@ void main() {
             if (message != null) messages.add(message);
           };
 
-          await prepareCacheSupportDirectory();
+          await expectLater(
+            prepareCacheSupportDirectory(),
+            throwsA(isA<CachePermissionException>()),
+          );
 
           expect(bucket.existsSync(), isTrue);
           expect(

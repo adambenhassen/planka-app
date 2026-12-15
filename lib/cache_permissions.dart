@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -64,11 +66,12 @@ class CacheSupportLocation {
 /// On Linux, path_provider honours XDG_DATA_HOME, which can point into shared
 /// temporary storage; that location resolves to a private fallback instead.
 Future<CacheSupportLocation> resolveCacheSupportLocation() async {
-  final support = await getApplicationSupportDirectory();
+  final support = await _applicationSupportDirectoryWithoutSharedCreation();
   final resolvedSupport = Directory(await _resolveLinks(support.path));
   if (!await isSharedTemporaryLocation(resolvedSupport.path)) {
     return CacheSupportLocation(resolvedSupport);
   }
+  _legacySharedSupportDirectories.add(resolvedSupport.path);
   final fallback = await cacheFallbackDirectory(p.basename(support.path));
   final resolvedFallback = Directory(await _resolveLinks(fallback.path));
   if (await isSharedTemporaryLocation(resolvedFallback.path)) {
@@ -77,6 +80,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
       'temporary directory',
     );
   }
+  _privateCacheSupportDirectories.add(resolvedFallback.path);
   return CacheSupportLocation._withPreparation(
     resolvedFallback,
     () async {
@@ -87,6 +91,38 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
       await _migrateSharedSupportOnce(support, resolvedFallback);
     },
   );
+}
+
+const _linuxApplicationId = 'app.planka.planka_app';
+
+/// The data home path used by path_provider_linux. Tests replace this to model
+/// XDG_DATA_HOME without changing the process environment.
+String? Function() linuxXdgDataHomePath = () {
+  final xdgDataHome = Platform.environment['XDG_DATA_HOME'];
+  if (xdgDataHome != null && xdgDataHome.isNotEmpty) return xdgDataHome;
+  final home = homeDirectory();
+  return home == null || home.isEmpty ? null : p.join(home, '.local', 'share');
+};
+
+Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
+  if (cachePlatformName() != 'linux') return getApplicationSupportDirectory();
+  final dataHome = linuxXdgDataHomePath();
+  if (dataHome == null || !await isSharedTemporaryLocation(dataHome)) {
+    return getApplicationSupportDirectory();
+  }
+
+  // path_provider_linux creates the app-specific directory while resolving
+  // this path. When XDG_DATA_HOME is shared, select its existing location
+  // without invoking that creation path; migration will move it to the private
+  // fallback below.
+  final candidates = <String>[
+    p.join(dataHome, _linuxApplicationId),
+    p.join(dataHome, p.basenameWithoutExtension(Platform.resolvedExecutable)),
+  ];
+  for (final candidate in candidates) {
+    if (await Directory(candidate).exists()) return Directory(candidate);
+  }
+  return Directory(candidates.first);
 }
 
 /// The prepared application support directory every cache lives under.
@@ -123,7 +159,15 @@ Future<Directory> _userDataDirectory(String appName) async {
   return directory;
 }
 
-const _sharedTemporaryRoots = ['/tmp', '/var/tmp'];
+List<String> Function() cacheSharedTemporaryRoots = () => const [
+  '/tmp',
+  '/var/tmp',
+];
+
+List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
+
+final _legacySharedSupportDirectories = <String>{};
+final _privateCacheSupportDirectories = <String>{};
 
 /// Whether [path] is the shared temporary directory or lies inside it. Other
 /// local users can write there, so no cache may live under it.
@@ -182,6 +226,9 @@ Future<String> _resolveLinks(String path) async {
   return p.joinAll([existing, ...missing]);
 }
 
+/// Resolves symbolic links in a cache path without creating missing parts.
+Future<String> resolveCacheLocationPath(String path) => _resolveLinks(path);
+
 /// Sessions that migrated the same old support directory, keyed by its path,
 /// so the migration runs once per process.
 final _sharedSupportMigrations = <String, Future<void>>{};
@@ -195,6 +242,13 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
     (complete) {
       if (!complete && identical(_sharedSupportMigrations[key], migration)) {
         _sharedSupportMigrations.remove(key);
+        throw CachePermissionException(
+          'Shared cache migration could not verify all cache entries',
+          cause: RedactedCacheCause(
+            StateError('Shared cache migration was incomplete'),
+            StackTrace.current,
+          ),
+        );
       }
     },
     onError: (Object error, StackTrace stackTrace) {
@@ -210,13 +264,13 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
 
 /// Moves the cache an earlier build left in the shared support directory [from]
 /// into [to]. A symlink at [from] is resolved only when its target is also in
-/// shared temporary storage. Board roots move: each regular file owned by the
-/// current user is copied owner-only, unless the same file already exists in
-/// [to], and the old root is then removed. Image entries and links within the
-/// support tree are removed without following links.
+/// shared temporary storage. Invalidation roots move before envelopes; every
+/// source file must be owned by the current user, and marker files are verified
+/// before their source roots are removed. Only valid image cache names are
+/// deleted, and links are never followed.
 ///
-/// This never throws. An entry that cannot be moved or removed is logged, and
-/// the next launch tries it again. Startup is not blocked by it.
+/// An incomplete migration is logged and fails cache preparation closed. A
+/// later call retries it.
 Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
@@ -232,19 +286,55 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
     await _createRestrictedDirectory(to.path);
     final entries = await source.list(followLinks: false).toList();
     var complete = true;
+    var markersComplete = true;
+    // Invalidation and deletion markers must arrive before their envelopes.
+    // Any uncertainty here keeps the envelope root in the shared source, and
+    // the failed preparation prevents offline reads from reaching fallback.
+    for (final name in _markerBoardRoots) {
+      final path = p.join(source.path, name);
+      try {
+        final type = await FileSystemEntity.type(path, followLinks: false);
+        if (type == FileSystemEntityType.notFound) continue;
+        if (type != FileSystemEntityType.directory ||
+            !await _moveBoardRoot(
+              path,
+              to,
+              requireAllEntriesSafe: true,
+              verifyCopiedFiles: true,
+            )) {
+          complete = false;
+          markersComplete = false;
+        }
+      } catch (error, stackTrace) {
+        complete = false;
+        markersComplete = false;
+        logCacheFailure(
+          'shared cache invalidation not migrated',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
     for (final entry in entries) {
       final name = p.basename(entry.path);
+      if (_markerBoardRoots.contains(name)) continue;
       try {
         final entryType = await FileSystemEntity.type(
           entry.path,
           followLinks: false,
         );
-        if (entryType == FileSystemEntityType.link ||
-            name.startsWith(_imageCachePrefix)) {
+        if (_isLegacyImageCacheEntry(name, entryType)) {
           await _removeWithoutFollowing(entry.path);
-        } else if (entryType == FileSystemEntityType.directory &&
-            name.startsWith(_boardCachePrefix)) {
-          if (!await _moveBoardRoot(entry.path, to)) complete = false;
+        } else if (name == _envelopeBoardRoot &&
+            entryType == FileSystemEntityType.directory) {
+          if (markersComplete) {
+            if (!await _moveBoardRoot(entry.path, to)) complete = false;
+          } else {
+            complete = false;
+          }
+        } else if (name == _envelopeBoardRoot &&
+            entryType != FileSystemEntityType.notFound) {
+          complete = false;
         }
       } catch (error, stackTrace) {
         complete = false;
@@ -273,14 +363,42 @@ Future<bool> _isSharedTemporaryRoot(String path) async {
   return false;
 }
 
-/// Name prefixes of the entries an earlier build wrote into the support
-/// directory: the board roots and the image index with its namespaces.
-const _boardCachePrefix = 'envelope_cache';
-const _imageCachePrefix = 'planka-images-';
+/// Exact board roots and valid image namespace and index names from earlier
+/// builds.
+const _envelopeBoardRoot = 'envelope_cache';
+const _markerBoardRoots = {
+  'envelope_cache_invalidations',
+  'envelope_cache_delete_intents',
+  'envelope_cache_fail_closed',
+};
+const _boardCacheRoots = {
+  _envelopeBoardRoot,
+  ..._markerBoardRoots,
+};
+final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+final _legacyImageIndex = RegExp(
+  r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',
+);
 
-Future<bool> _moveBoardRoot(String rootPath, Directory to) async {
+bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
+    (type == FileSystemEntityType.directory &&
+        _legacyImageNamespace.hasMatch(name)) ||
+    ((type == FileSystemEntityType.file ||
+            type == FileSystemEntityType.link) &&
+        _legacyImageIndex.hasMatch(name)) ||
+    (type == FileSystemEntityType.link &&
+        _legacyImageNamespace.hasMatch(name));
+
+Future<bool> _moveBoardRoot(
+  String rootPath,
+  Directory to, {
+  bool requireAllEntriesSafe = false,
+  bool verifyCopiedFiles = false,
+}) async {
   final directories = <String>[];
   final files = <String>[];
+  var containsUnsupportedEntry = false;
+  final links = <String>[];
   await for (final entry in Directory(
     rootPath,
   ).list(recursive: true, followLinks: false)) {
@@ -288,10 +406,21 @@ Future<bool> _moveBoardRoot(String rootPath, Directory to) async {
       directories.add(entry.path);
     } else if (entry is File) {
       files.add(entry.path);
+    } else if (entry is Link) {
+      links.add(entry.path);
+    } else {
+      containsUnsupportedEntry = true;
     }
   }
+  if (containsUnsupportedEntry ||
+      (requireAllEntriesSafe && links.isNotEmpty)) {
+    return false;
+  }
+  for (final link in links) {
+    await _removeWithoutFollowing(link);
+  }
   final owned = await _filesOwnedByCurrentUser(files);
-  if (owned == null) return false;
+  if (owned == null || owned.length != files.length) return false;
   final destination = p.join(to.path, p.basename(rootPath));
   await _createRestrictedDirectory(destination);
   directories.sort();
@@ -303,14 +432,140 @@ Future<bool> _moveBoardRoot(String rootPath, Directory to) async {
   for (final file in files) {
     if (!owned.contains(file)) continue;
     final target = p.join(destination, p.relative(file, from: rootPath));
-    if (await FileSystemEntity.type(target, followLinks: false) !=
-        FileSystemEntityType.notFound) {
+    final targetType = await FileSystemEntity.type(target, followLinks: false);
+    if (targetType != FileSystemEntityType.notFound) {
+      if (targetType != FileSystemEntityType.file) return false;
+      if (verifyCopiedFiles &&
+          !await _sameFileBytes(File(file), File(target))) {
+        return false;
+      }
       continue;
     }
     await writeCacheFile(File(target), await File(file).readAsString());
+    if (verifyCopiedFiles && !await _sameFileBytes(File(file), File(target))) {
+      return false;
+    }
   }
   await Directory(rootPath).delete(recursive: true);
+  if (await Directory(rootPath).exists()) return false;
   return true;
+}
+
+Future<bool> _sameFileBytes(File left, File right) async {
+  final leftBytes = await left.readAsBytes();
+  final rightBytes = await right.readAsBytes();
+  if (leftBytes.length != rightBytes.length) return false;
+  for (var i = 0; i < leftBytes.length; i++) {
+    if (leftBytes[i] != rightBytes[i]) return false;
+  }
+  return true;
+}
+
+/// Removes [accountId]'s envelope buckets from both a shared legacy support
+/// location and its private fallback. Account removal calls this before normal
+/// directory preparation, so a failed earlier migration cannot leave data
+/// that a later launch revives.
+Future<void> purgeLegacyBoardCache(String accountId) async {
+  final bucket = 'account-${sha256.convert(utf8.encode(accountId))}';
+  Object? firstFailure;
+  StackTrace? firstFailureStack;
+  for (final base in {
+    ..._legacySharedSupportDirectories,
+    ..._privateCacheSupportDirectories,
+  }) {
+    final sharedSource = _legacySharedSupportDirectories.contains(base);
+    try {
+      final resolved = await _resolveLinks(base);
+      if (await _isSharedTemporaryRoot(resolved)) continue;
+      if (await FileSystemEntity.type(base, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        continue;
+      }
+      for (final rootName in _boardCacheRoots) {
+        final root = Directory(p.join(base, rootName));
+        if (await FileSystemEntity.type(root.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          continue;
+        }
+        for (final target in [
+          p.join(root.path, bucket),
+          p.join(root.path, '.prepared-$bucket'),
+        ]) {
+          try {
+            await _removeLegacyAccountTarget(target, sharedSource);
+          } catch (error, stackTrace) {
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+          }
+        }
+        if (rootName != _envelopeBoardRoot) continue;
+        await for (final entry in root.list(followLinks: false)) {
+          final name = p.basename(entry.path);
+          if (!name.endsWith('.json')) continue;
+          try {
+            final key = utf8.decode(
+              base64Url.decode(name.substring(0, name.length - 5)),
+            );
+            if (!key.startsWith('$accountId-')) continue;
+            await _removeLegacyAccountTarget(entry.path, sharedSource);
+          } on FormatException {
+            continue;
+          } catch (error, stackTrace) {
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+          }
+        }
+      }
+    } catch (error, stackTrace) {
+      firstFailure ??= error;
+      firstFailureStack ??= stackTrace;
+    }
+  }
+  if (firstFailure != null) {
+    Error.throwWithStackTrace(firstFailure!, firstFailureStack!);
+  }
+}
+
+Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if (type == FileSystemEntityType.link) {
+    await Link(path).delete();
+  } else {
+    final files = <String>[];
+    if (type == FileSystemEntityType.directory) {
+      await for (final entry in Directory(
+        path,
+      ).list(recursive: true, followLinks: false)) {
+        if (entry is File) {
+          files.add(entry.path);
+        } else if (entry is! Directory) {
+          throw FileSystemException(
+            'Unsupported cache purge entry',
+            entry.path,
+          );
+        }
+      }
+    } else if (type == FileSystemEntityType.file) {
+      files.add(path);
+    } else {
+      throw FileSystemException('Unsupported cache purge target', path);
+    }
+    if (sharedSource && files.isNotEmpty) {
+      final owned = await _filesOwnedByCurrentUser(files);
+      if (owned == null || owned.length != files.length) {
+        throw FileSystemException(
+          'Cache purge ownership could not be verified',
+          path,
+        );
+      }
+    }
+    await _removeWithoutFollowing(path);
+  }
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    throw FileSystemException('Cache purge target remains', path);
+  }
 }
 
 Future<void> _createRestrictedDirectory(String path) async {

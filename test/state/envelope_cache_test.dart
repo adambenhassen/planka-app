@@ -14,6 +14,21 @@ import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/security_redaction.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 
+void _forceModeAtPermissionCheck(
+  bool Function(String path) matches,
+  String mode,
+) {
+  final realObserver = permissionCheckObserver;
+  addTearDown(() => permissionCheckObserver = realObserver);
+  permissionCheckObserver = (path) {
+    realObserver(path);
+    final type = FileSystemEntity.typeSync(path, followLinks: false);
+    if (matches(path) && type != FileSystemEntityType.notFound) {
+      Process.runSync('chmod', [mode, path]);
+    }
+  };
+}
+
 void main() {
   late Directory dir;
   late EnvelopeCache cache;
@@ -42,6 +57,27 @@ void main() {
     final got = await cache.get('k');
     expect(got!.item['name'], 'hello');
   });
+
+  test(
+    'a removed prepared bucket is recreated for a later offline write',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#removed-prepared-bucket';
+      final key = '$account-projects';
+      await cache.put(key, env('first'));
+      final bucket = Directory(
+        p.join(
+          dir.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+        ),
+      );
+      await bucket.delete(recursive: true);
+
+      expect(await cache.putReplacement(key, env('second')), isTrue);
+      expect((await cache.get(key))!.item['name'], 'second');
+    },
+  );
 
   test('iOS cache and marker directories are excluded from backups', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -208,6 +244,10 @@ void main() {
   test('a bucket whose chmod failed once is restricted by the next write', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     const key = 'https://planka.example#u1-board';
+    _forceModeAtPermissionCheck(
+      (path) => path.startsWith('${dir.path}/envelope_cache/account-'),
+      '0755',
+    );
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
     var failBucket = true;
@@ -237,6 +277,10 @@ void main() {
     const second = 'https://planka.example#u2';
     final secondBucket = 'account-${sha256.convert(utf8.encode(second))}';
     await cache.put('$first-board', env('first'));
+    _forceModeAtPermissionCheck(
+      (path) => path == '${dir.path}/envelope_cache/$secondBucket',
+      '0755',
+    );
 
     final realChmod = chmodProcess;
     final gate = Completer<void>();
@@ -272,6 +316,7 @@ void main() {
       const account = 'https://planka.example#bucketretry';
       final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
       final bucket = Directory('${dir.path}/envelope_cache/$bucketName');
+      _forceModeAtPermissionCheck((path) => path == bucket.path, '0755');
       final messages = <String>[];
       final previousDebugPrint = debugPrint;
       debugPrint = (String? message, {int? wrapWidth}) {
@@ -381,6 +426,7 @@ void main() {
 
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
+    await chmod('755', dir.path);
     final messages = <String>[];
     final previousDebugPrint = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
@@ -876,6 +922,201 @@ void main() {
       isTrue,
     );
     expect(temporary.listSync(recursive: true), isEmpty);
+  });
+
+  test(
+    'account removal clears a legacy bucket after a failed migration',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#failed-migration-purge';
+      final key = '$account-projects';
+      final testHome = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+      )..createSync(recursive: true);
+      final sharedRoot = await testHome.createTemp(
+        'envelope_failed_migration',
+      );
+      addTearDown(() => sharedRoot.delete(recursive: true));
+      final shared = Directory(p.join(sharedRoot.path, 'support'))
+        ..createSync();
+      final fallback = Directory(
+        p.join(testHome.path, 'failed-migration-fallback-$pid'),
+      );
+      addTearDown(() {
+        if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      });
+      final accountHash = sha256.convert(utf8.encode(account));
+      final keyHash = sha256.convert(utf8.encode(key));
+      final bucket = Directory(
+        p.join(shared.path, 'envelope_cache', 'account-$accountHash'),
+      )..createSync(recursive: true);
+      final source = File(
+        p.join(bucket.path, '$keyHash.json'),
+      )..writeAsStringSync('{"item":{"id":"1","name":"stale"}}');
+      final realFallback = cacheFallbackDirectory;
+      final realOwnership = cacheOwnershipProcess;
+      final realSharedRoots = cacheSharedTemporaryRoots;
+      addTearDown(() {
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnership;
+        cacheSharedTemporaryRoots = realSharedRoots;
+      });
+      cacheSharedTemporaryRoots = () => [sharedRoot.path];
+      cacheFallbackDirectory = (appName) async => fallback;
+      final uid = (await Process.run('id', ['-u'])).stdout as String;
+      var failNextStat = true;
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, uid, '');
+        if (executable == 'stat' && failNextStat) {
+          failNextStat = false;
+          return ProcessResult(0, 1, '', 'temporary stat failure');
+        }
+        return realOwnership(executable, arguments);
+      };
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? shared.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final removing = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+
+      expect(await removing.get(key), isNull);
+      expect(source.existsSync(), isTrue);
+
+      await removing.purgeAccount(account);
+
+      expect(source.existsSync(), isFalse);
+      expect(
+        File(
+          p.join(
+            fallback.path,
+            'envelope_cache',
+            'account-$accountHash',
+            '$keyHash.json',
+          ),
+        ).existsSync(),
+        isFalse,
+      );
+      cacheOwnershipProcess = realOwnership;
+      final cold = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+      expect(await cold.get(key), isNull);
+    },
+  );
+
+  test('a board stays unreadable until its pending marker migrates', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const account = 'https://planka.example#marker-migration-gate';
+    final key = '$account-projects';
+    final testHome = Directory(
+      p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+    )..createSync(recursive: true);
+    final sharedRoot = await testHome.createTemp('envelope_marker_migration');
+    addTearDown(() => sharedRoot.delete(recursive: true));
+    final shared = Directory(p.join(sharedRoot.path, 'support'))..createSync();
+    final fallback = Directory(
+      p.join(testHome.path, 'marker-migration-fallback-$pid'),
+    );
+    addTearDown(() {
+      if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+    });
+    final accountHash = sha256.convert(utf8.encode(account));
+    final keyHash = sha256.convert(utf8.encode(key));
+    final board = File(
+      p.join(
+        shared.path,
+        'envelope_cache',
+        'account-$accountHash',
+        '$keyHash.json',
+      ),
+    )..createSync(recursive: true);
+    board.writeAsStringSync('{"item":{"id":"1","name":"stale"}}');
+    final pending = File(
+      p.join(
+        shared.path,
+        'envelope_cache_delete_intents',
+        'account-$accountHash',
+        '$keyHash.pending',
+      ),
+    )..createSync(recursive: true);
+    final realFallback = cacheFallbackDirectory;
+    final realOwnership = cacheOwnershipProcess;
+    final realSharedRoots = cacheSharedTemporaryRoots;
+    addTearDown(() {
+      cacheFallbackDirectory = realFallback;
+      cacheOwnershipProcess = realOwnership;
+      cacheSharedTemporaryRoots = realSharedRoots;
+    });
+    cacheSharedTemporaryRoots = () => [sharedRoot.path];
+    cacheFallbackDirectory = (appName) async => fallback;
+    final uid = (await Process.run('id', ['-u'])).stdout as String;
+    cacheOwnershipProcess = (executable, arguments) async {
+      if (executable == 'id') return ProcessResult(0, 0, uid, '');
+      final path = arguments.last;
+      if (executable == 'stat' && path == pending.path) {
+        return ProcessResult(0, 0, '${int.parse(uid.trim()) + 1}\n', '');
+      }
+      if (executable == 'stat') return ProcessResult(0, 0, uid, '');
+      return realOwnership(executable, arguments);
+    };
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? shared.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final firstRead = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+    expect(await firstRead.get(key), isNull);
+    expect(board.existsSync(), isTrue);
+    expect(pending.existsSync(), isTrue);
+    expect(
+      File(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-$accountHash',
+          '$keyHash.json',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+
+    cacheOwnershipProcess = realOwnership;
+    final recovered = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+    expect(await recovered.get(key), isNull);
+    expect(board.existsSync(), isFalse);
+    expect(pending.existsSync(), isFalse);
+    expect(
+      File(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-$accountHash',
+          '$keyHash.json',
+        ),
+      ).existsSync(),
+      isTrue,
+    );
+    expect(
+      File(
+        p.join(
+          fallback.path,
+          'envelope_cache_delete_intents',
+          'account-$accountHash',
+          '$keyHash.pending',
+        ),
+      ).existsSync(),
+      isTrue,
+    );
   });
 
   test('a warm board read does not re-check the base directory per root', () async {
