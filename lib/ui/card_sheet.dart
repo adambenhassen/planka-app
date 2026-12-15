@@ -201,6 +201,8 @@ class _CardSheetState extends ConsumerState<CardSheet> {
   ) async {
     // Read before the first await: dismissing the sheet disposes this ref, and
     // the download can outlive the sheet.
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
     final copies = ref.read(attachmentCopiesProvider);
     final opener = ref.read(attachmentOpenerProvider);
     final String path;
@@ -267,7 +269,12 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       final dialogMessage = refusalDetails.isEmpty
           ? refusalMessage
           : '$refusalMessage\n\n$refusalDetails';
-      if (!context.mounted) return;
+      if (!context.mounted) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(dialogMessage), backgroundColor: errorColor),
+        );
+        return;
+      }
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(

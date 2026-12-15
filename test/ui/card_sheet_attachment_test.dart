@@ -49,15 +49,17 @@ class _CardAccountNotifier extends CurrentAccountNotifier {
 
 /// Hands out a fixed copy path and records every request for one.
 class _RecordingCopies extends AttachmentCopies {
-  _RecordingCopies(this.copyPath, {this.refusal});
+  _RecordingCopies(this.copyPath, {this.refusal, this.prepareGate});
 
   final String copyPath;
   FileSystemException? refusal;
+  final Future<void>? prepareGate;
   final prepared = <(String, String)>[];
 
   @override
   Future<String> prepare(String id, String name) async {
     prepared.add((id, name));
+    await prepareGate;
     final error = refusal;
     if (error != null) throw error;
     return copyPath;
@@ -765,5 +767,94 @@ void main() {
 
     expect(api.savePaths, [copyPath]);
     expect(openedPaths, [copyPath]);
+  });
+
+  testWidgets('dismissing the sheet during a refusal shows a snackbar', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const copyPath =
+        '/app-support/opened_attachments/run-test/open-0/report.pdf';
+    final gate = Completer<void>();
+    final copies = _RecordingCopies(
+      copyPath,
+      refusal: FileSystemException('private copy unavailable'),
+      prepareGate: gate.future,
+    );
+    final api = _DownloadRecorder();
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(api),
+        ],
+        child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        body: CardSheet(
+                          boardId: cardIdFixture.boardId,
+                          cardId: cardIdFixture.cardId,
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: const Text('open sheet'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('open sheet'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('report.pdf'));
+    await tester.tap(find.text('report.pdf'));
+    await tester.pump();
+    expect(copies.prepared, [('att-1', 'report.pdf')]);
+
+    Navigator.of(tester.element(find.byType(CardSheet))).pop();
+    await tester.pumpAndSettle();
+    expect(find.byType(CardSheet), findsNothing);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SnackBar), findsOneWidget);
+    expect(
+      find.textContaining(
+        'The attachment could not be opened because a private copy could not be created',
+      ),
+      findsOneWidget,
+    );
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(api.savePaths, isEmpty);
   });
 }
