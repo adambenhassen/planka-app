@@ -16,25 +16,79 @@ import 'ui/keyring_fallback_banner.dart';
 import 'ui/startup_error_app.dart';
 import 'ui/theme/app_theme.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final container = ProviderContainer();
   // Copies from earlier runs are removed in the background, so the first frame
   // does not wait for them. prepare waits for this cleanup, so no attachment
   // is downloaded before it finishes.
   unawaited(purgeStaleCopiesAtLaunch(container));
-  // Rehydrate the persisted session before the first frame so a returning user
-  // lands on their boards instead of the login screen.
-  final startupError = await restoreSession(
-    () => container.read(currentAccountProvider.notifier).restore(),
-  );
-  if (startupError != null) {
-    // No account opens. The error is shown through the app's error path.
-    runApp(StartupErrorApp(error: startupError));
-    return;
-  }
   runApp(
-    UncontrolledProviderScope(container: container, child: const PlankaApp()),
+    UncontrolledProviderScope(
+      container: container,
+      child: StartupRestoreGate(
+        restore: () => container.read(currentAccountProvider.notifier).restore(),
+        app: const PlankaApp(),
+      ),
+    ),
+  );
+}
+
+/// Paints a loading frame before [restore] calls the keyring, then opens the
+/// app or its existing startup error screen when session recovery completes.
+class StartupRestoreGate extends StatefulWidget {
+  const StartupRestoreGate({
+    super.key,
+    required this.restore,
+    required this.app,
+  });
+
+  final Future<void> Function() restore;
+  final Widget app;
+
+  @override
+  State<StartupRestoreGate> createState() => _StartupRestoreGateState();
+}
+
+class _StartupRestoreGateState extends State<StartupRestoreGate> {
+  Object? _startupError;
+  var _restored = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_restore());
+    });
+  }
+
+  Future<void> _restore() async {
+    final error = await restoreSession(widget.restore);
+    if (!mounted) return;
+    setState(() {
+      _startupError = error;
+      _restored = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_restored) return const _StartupLoadingApp();
+    final error = _startupError;
+    return error == null ? widget.app : StartupErrorApp(error: error);
+  }
+}
+
+class _StartupLoadingApp extends StatelessWidget {
+  const _StartupLoadingApp();
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    theme: AppTheme.light,
+    home: const Scaffold(
+      body: Center(child: CircularProgressIndicator()),
+    ),
   );
 }
 

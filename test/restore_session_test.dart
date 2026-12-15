@@ -1,12 +1,56 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/main.dart';
 import 'package:planka_app/ui/error_handling.dart';
 
 void main() {
+  testWidgets('the loading frame appears before session restore completes', (
+    tester,
+  ) async {
+    final restoreStarted = Completer<void>();
+    final finishRestore = Completer<void>();
+
+    await tester.pumpWidget(
+      StartupRestoreGate(
+        restore: () async {
+          restoreStarted.complete();
+          await finishRestore.future;
+        },
+        app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+      ),
+    );
+
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    await restoreStarted.future;
+    expect(find.text('Ready'), findsNothing);
+
+    finishRestore.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Ready'), findsOneWidget);
+  });
+
+  testWidgets('startup restore errors replace the loading frame', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      StartupRestoreGate(
+        restore: () async => throw const AppAlreadyOpenException(),
+        app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+      ),
+    );
+
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Planka is already open for this profile.'),
+      findsOneWidget,
+    );
+    expect(find.text('Ready'), findsNothing);
+  });
+
   test('a successful restore starts the app with no startup error', () async {
     expect(await restoreSession(() async {}), isNull);
   });
