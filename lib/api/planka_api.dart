@@ -377,6 +377,7 @@ String _plankaImageCacheNamespace(String accountId) =>
 const _ownerOnlyMarker = '.owner-only';
 
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+const _legacyLinuxImageCacheRoots = ['/tmp', '/var/tmp'];
 
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
@@ -439,16 +440,21 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
   }
 }
 
-/// Runs [removeLegacyImageCache] for the platform's legacy location. Started
-/// without awaiting at startup so it does not hold the first frame. Safe to
-/// call on every launch: after the first successful pass there is nothing
-/// left to delete. A failure is logged here and retried on the next launch.
+/// Runs [removeLegacyImageCache] for the known shared roots and configured
+/// temporary directory. Started without awaiting at startup so it does not
+/// hold the first frame. A failure is logged here and retried on the next
+/// launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
-  final locations = <Directory>[Directory('/tmp')];
+  final locations = _legacyLinuxImageCacheRoots
+      .map((path) => Directory(path))
+      .toList();
   try {
     final temporary = await getTemporaryDirectory();
-    if (!p.equals(p.normalize(temporary.path), '/tmp')) {
+    final temporaryPath = p.normalize(temporary.path);
+    if (!locations.any(
+      (location) => p.equals(p.normalize(location.path), temporaryPath),
+    )) {
       locations.add(temporary);
     }
   } catch (e, stackTrace) {

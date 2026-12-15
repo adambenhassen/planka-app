@@ -1781,6 +1781,41 @@ void main() {
   );
 
   test(
+    'startup purge removes old /var/tmp cache when TMPDIR returns to /tmp',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final oldAccount = 'https://planka.example#old-var-tmp-$pid';
+      final oldNamespace = Directory(
+        p.join(
+          '/var/tmp',
+          'planka-images-${sha256.convert(utf8.encode(oldAccount))}',
+        ),
+      )..createSync();
+      final oldImage = File(p.join(oldNamespace.path, 'image.bin'))
+        ..writeAsStringSync('old');
+      addTearDown(() {
+        if (oldNamespace.existsSync()) oldNamespace.deleteSync(recursive: true);
+      });
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getTemporaryDirectory' => '/tmp',
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await purgeLegacyLinuxImageCache();
+
+      expect(oldImage.existsSync(), isFalse);
+      expect(oldNamespace.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'the default metadata index is owner-only in the application support directory',
     () async {
       if (!Platform.isLinux) return;
