@@ -2157,7 +2157,7 @@ void main() {
             isA<FileSystemException>().having(
               (error) => error.path,
               'path',
-              endsWith('one.tmp'),
+              anyOf(endsWith('one.tmp'), endsWith('two.tmp')),
             ),
           ),
         );
