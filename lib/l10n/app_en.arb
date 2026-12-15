@@ -124,13 +124,17 @@
   "@errorStartupRestore": {
     "description": "Shown on startup when a saved session cannot be restored for an unexpected reason"
   },
-  "noticeKeyringFileFallback": "The system keyring is unavailable. Planka is using local file storage until it can reconnect.",
+  "noticeKeyringFileFallback": "Planka could not verify access to the system keyring. It is using local file storage for this launch.",
   "@noticeKeyringFileFallback": {
-    "description": "Persistent banner explaining that account data is using the local file store because the keyring is unavailable"
+    "description": "Persistent banner explaining that account data is using the local file store because the keyring could not be verified"
   },
-  "noticeSavedAccountsUnavailable": "Saved accounts are unavailable until the system keyring is unlocked or reachable.",
+  "noticeProfileStorageUnavailable": "Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.",
+  "@noticeProfileStorageUnavailable": {
+    "description": "Persistent banner explaining that profile file operations failed during account storage reconciliation"
+  },
+  "noticeSavedAccountsUnavailable": "Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.",
   "@noticeSavedAccountsUnavailable": {
-    "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts during a keyring outage"
+    "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts"
   },
 
   "loginSubtitle": "Sign in to your server",

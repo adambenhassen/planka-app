@@ -102,11 +102,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeKeyringFileFallback =>
-      'The system keyring is unavailable. Planka is using local file storage until it can reconnect.';
+      'Planka could not verify access to the system keyring. It is using local file storage for this launch.';
+
+  @override
+  String get noticeProfileStorageUnavailable =>
+      'Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.';
 
   @override
   String get noticeSavedAccountsUnavailable =>
-      'Saved accounts are unavailable until the system keyring is unlocked or reachable.';
+      'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.';
 
   @override
   String get loginSubtitle => 'Sign in to your server';

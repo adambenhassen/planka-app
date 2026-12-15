@@ -203,6 +203,33 @@ bool _makeDirectoryWritable(Directory dir) {
   }
 }
 
+bool _fileDeletionPermissionsAreEnforced() {
+  if (!Platform.isLinux && !Platform.isMacOS) return false;
+  final dir = Directory.systemTemp.createTempSync('planka_delete_permission');
+  final file = File('${dir.path}/temporary')..writeAsStringSync('stale');
+  try {
+    final chmod = Process.runSync('chmod', ['500', dir.path]);
+    if (chmod.exitCode != 0) return false;
+    try {
+      file.deleteSync();
+      return false;
+    } on FileSystemException {
+      return true;
+    }
+  } on ProcessException {
+    return false;
+  } finally {
+    try {
+      Process.runSync('chmod', ['700', dir.path]);
+    } on ProcessException {
+      // The test is skipped if permission changes are unsupported.
+    }
+    dir.deleteSync(recursive: true);
+  }
+}
+
+final _canTestUndeletableFiles = _fileDeletionPermissionsAreEnforced();
+
 /// Name of the file-store marker that records a fallback write for [key].
 String _markerKey(String key) => 'fallback.$key';
 
@@ -2061,10 +2088,11 @@ void main() {
         await files.write('fallback.accounts', 'merge');
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        if (!_makeFileUndeletable(dir, temporary)) return;
+        expect(_makeFileUndeletable(dir, temporary), isTrue);
 
         expect(await FileKeyValueStore(dir).read('fallback.accounts'), 'merge');
       },
+      skip: !_canTestUndeletableFiles,
     );
 
     test(
@@ -2073,7 +2101,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        if (!_makeFileUndeletable(dir, temporary)) return;
+        expect(_makeFileUndeletable(dir, temporary), isTrue);
 
         final files = FileKeyValueStore(dir);
         await expectLater(
@@ -2082,10 +2110,11 @@ void main() {
         );
         expect(temporary.existsSync(), isTrue);
 
-        if (!_makeDirectoryWritable(dir)) return;
+        expect(_makeDirectoryWritable(dir), isTrue);
         await files.removeTemporaryFiles();
         expect(_fileExists(dir, 'fallback.accounts.tmp'), isFalse);
       },
+      skip: !_canTestUndeletableFiles,
     );
 
     test(
@@ -2115,6 +2144,34 @@ void main() {
         expect(_tokens(await _launch(keyring, dir).load()), [
           'a-token',
           'b-token',
+        ]);
+      },
+    );
+
+    test(
+      'an unread current id after temp cleanup failure reports saved accounts unavailable',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        final initial = _launch(keyring, dir);
+        await initial.save([account]);
+        await initial.writeCurrentId(account.id);
+        File('${dir.path}/accounts.tmp').writeAsStringSync('stale');
+
+        final notices = <KeyringFallbackNotice>[];
+        final failing = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _UncleanableTemporaryFiles(dir),
+            onFallback: notices.add,
+          ),
+        );
+
+        expect(_tokens(await failing.load()), [account.token]);
+        expect(await failing.readCurrentId(), isNull);
+        expect(notices, [
+          KeyringFallbackNotice.profileStorageUnavailable,
+          KeyringFallbackNotice.savedAccountsUnavailable,
         ]);
       },
     );
@@ -2155,7 +2212,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        if (!_makeFileUndeletable(dir, temporary)) return;
+        expect(_makeFileUndeletable(dir, temporary), isTrue);
 
         await FileKeyValueStore(dir).read('fallback.accounts');
 
@@ -2164,6 +2221,7 @@ void main() {
         expect(output, contains('FileSystemException('));
         expect(output, isNot(contains(dir.path)));
       },
+      skip: !_canTestUndeletableFiles,
     );
 
     test(
@@ -2190,7 +2248,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        if (!_makeFileUndeletable(dir, temporary)) return;
+        expect(_makeFileUndeletable(dir, temporary), isTrue);
 
         await expectLater(
           FileKeyValueStore(dir).removeTemporaryFiles(),
@@ -2205,6 +2263,7 @@ void main() {
           ),
         );
       },
+      skip: !_canTestUndeletableFiles,
     );
 
     test(

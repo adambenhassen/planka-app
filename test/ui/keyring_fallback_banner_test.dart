@@ -6,6 +6,23 @@ import 'package:planka_app/auth/auth_providers.dart';
 import 'package:planka_app/l10n/gen/app_localizations.dart';
 import 'package:planka_app/ui/keyring_fallback_banner.dart';
 
+class _EditCounter extends StatefulWidget {
+  const _EditCounter();
+
+  @override
+  State<_EditCounter> createState() => _EditCounterState();
+}
+
+class _EditCounterState extends State<_EditCounter> {
+  var edits = 0;
+
+  @override
+  Widget build(BuildContext context) => TextButton(
+    onPressed: () => setState(() => edits++),
+    child: Text('edits: $edits'),
+  );
+}
+
 void main() {
   testWidgets('file-store fallback is shown and can be dismissed', (
     tester,
@@ -58,5 +75,70 @@ void main() {
 
     final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
     expect(find.text(l10n.noticeSavedAccountsUnavailable), findsOneWidget);
+  });
+
+  testWidgets('profile and saved account failures explain how to recover', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    container
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.profileStorageUnavailable);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: KeyringFallbackBanner(child: const Scaffold()),
+        ),
+      ),
+    );
+
+    final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+    expect(find.text(l10n.noticeProfileStorageUnavailable), findsOneWidget);
+
+    container
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.savedAccountsUnavailable);
+    await tester.pump();
+    expect(find.text(l10n.noticeSavedAccountsUnavailable), findsOneWidget);
+  });
+
+  testWidgets('child state survives showing and dismissing the banner', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: KeyringFallbackBanner(
+            child: const Scaffold(body: _EditCounter()),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('edits: 0'));
+    await tester.pump();
+    expect(find.text('edits: 1'), findsOneWidget);
+
+    container
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.usingFileStorage);
+    await tester.pump();
+    expect(find.text('edits: 1'), findsOneWidget);
+
+    final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+    await tester.tap(find.text(l10n.actionClose));
+    await tester.pump();
+    expect(find.text('edits: 1'), findsOneWidget);
   });
 }

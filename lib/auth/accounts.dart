@@ -19,9 +19,26 @@ abstract class SecureKeyValueStore {
 }
 
 /// A user-visible explanation for keyring failures that safely use files.
-enum KeyringFallbackNotice { usingFileStorage, savedAccountsUnavailable }
+enum KeyringFallbackNotice {
+  usingFileStorage,
+  profileStorageUnavailable,
+  savedAccountsUnavailable,
+}
 
 typedef KeyringFallbackCallback = void Function(KeyringFallbackNotice notice);
+
+enum _AccountStorageKey {
+  accounts('accounts'),
+  removalFailures('accountRemovalFailures'),
+  currentAccountId('currentAccountId');
+
+  const _AccountStorageKey(this.storageKey);
+
+  final String storageKey;
+
+  static _AccountStorageKey fromStorageKey(String key) =>
+      values.firstWhere((candidate) => candidate.storageKey == key);
+}
 
 /// The kind of a failure for a log line: the Secret Service code for a
 /// PlatformException, the OS errno for a FileSystemException (EACCES and EBUSY
@@ -272,11 +289,7 @@ enum _FallbackMarkerKind { replace, merge }
 
 class LinuxKeyringStore implements SecureKeyValueStore {
   /// Every key [AccountStore] writes.
-  static const _storedKeys = [
-    'accounts',
-    'accountRemovalFailures',
-    'currentAccountId',
-  ];
+  static final _storedKeys = _AccountStorageKey.values;
 
   /// Marker names share the file store with data keys, so no data key may use
   /// this prefix.
@@ -293,6 +306,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<void>? _migration;
   var _keyringActive = false;
   var _keyringUnavailable = false;
+  var _fileStorageUnavailable = false;
+  var _savedAccountsUnavailableLogged = false;
   final _keyringFailuresLogged = <String>{};
 
   /// Whether this profile is flagged. An unreadable flag counts as set.
@@ -319,11 +334,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     required SecureKeyValueStore files,
     this.onFallback,
   }) : assert(
-         _storedKeys.every((key) => !key.startsWith(_markerPrefix)),
+         _storedKeys.every((key) => !key.storageKey.startsWith(_markerPrefix)),
          'data keys must not use the marker prefix',
        ),
        assert(
-         !_storedKeys.contains(_flagKey) && !_flagKey.startsWith(_markerPrefix),
+         !_storedKeys.any((key) => key.storageKey == _flagKey) &&
+             !_flagKey.startsWith(_markerPrefix),
          'the flag key must not collide with data or marker keys',
        ),
        _keyring = keyring,
@@ -343,7 +359,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     };
   }
 
-  static const _removalKey = 'accountRemovalFailures';
+  static const _removalKey = _AccountStorageKey.removalFailures;
 
   /// The keyring entry that holds a key's value before a merge overwrites it.
   static String _preMergeKey(String key) => '$key.premerge';
@@ -384,10 +400,19 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     onFallback?.call(KeyringFallbackNotice.usingFileStorage);
   }
 
+  void _reportFileStorageFailure(String operation, String key, Object error) {
+    if (!_fileStorageUnavailable) {
+      _fileStorageUnavailable = true;
+      onFallback?.call(KeyringFallbackNotice.profileStorageUnavailable);
+    }
+    _logFailure(operation, key, error);
+  }
+
   void _reportSavedAccountsUnavailable() {
-    if (_keyringFailuresLogged.add('accounts')) {
+    if (!_savedAccountsUnavailableLogged) {
+      _savedAccountsUnavailableLogged = true;
       debugPrint(
-        'LinuxKeyringStore accounts unavailable: keyring unreachable on flagged profile',
+        'LinuxKeyringStore saved accounts unavailable: flagged key was not read',
       );
     }
     onFallback?.call(KeyringFallbackNotice.savedAccountsUnavailable);
@@ -413,21 +438,19 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// this launch. Unexpected errors propagate to the caller.
   Future<void> _migrate() async {
     _flagged = await _readFlag();
+    final probeKey = _AccountStorageKey.accounts.storageKey;
     try {
-      _rememberKeyringRead(
-        _storedKeys.first,
-        await _keyring.read(_storedKeys.first),
-      );
+      _rememberKeyringRead(probeKey, await _keyring.read(probeKey));
     } on PlatformException catch (e) {
-      _reportKeyringFailure('probe', _storedKeys.first, e);
+      _reportKeyringFailure('probe', probeKey, e);
       return;
     } on MissingPluginException catch (e) {
-      _reportKeyringFailure('probe', _storedKeys.first, e);
+      _reportKeyringFailure('probe', probeKey, e);
       return;
     }
     final reconciled = await _reconcile();
     _keyringActive = reconciled && !_keyringUnavailable;
-    if (!_keyringActive && !_keyringUnavailable) {
+    if (!_keyringActive && !_keyringUnavailable && !_fileStorageUnavailable) {
       onFallback?.call(KeyringFallbackNotice.usingFileStorage);
     }
   }
@@ -437,7 +460,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _flagStored = await _files.read(_flagKey) != null;
       return _flagStored;
     } on FileSystemException catch (e) {
-      _logFailure('flag read', _flagKey, e);
+      _reportFileStorageFailure('flag read', _flagKey, e);
       return true;
     }
   }
@@ -460,7 +483,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (!await _clearLeftovers()) return false;
     if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
-    for (final key in _storedKeys) {
+    for (final storageKey in _storedKeys) {
+      final key = storageKey.storageKey;
       if (await _reconcileKey(key)) continue;
       _forgetKeyringRead(key);
       allReconciled = false;
@@ -478,9 +502,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       await files.removeTemporaryFiles();
       return true;
     } on FileSystemException catch (e) {
-      debugPrint(
-        'LinuxKeyringStore temporary cleanup failed: ${_failureKind(e)}',
-      );
+      _reportFileStorageFailure('temporary cleanup', 'profile', e);
       // A cached null here would hide the unmarked file value, so drop it, as
       // the other early returns do.
       _forgetEmptyKeyringReads();
@@ -493,7 +515,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// each legacy value served. Returns false if a value cannot be staged, and
   /// the launch reconciles nothing.
   Future<bool> _stageLegacyValues() async {
-    for (final key in _storedKeys) {
+    for (final storageKey in _storedKeys) {
+      final key = storageKey.storageKey;
       try {
         if (await _markerKind(key) != null) continue;
         if (await _files.read(key) == null) continue;
@@ -509,7 +532,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _forgetEmptyKeyringReads();
         return false;
       } on FileSystemException catch (e) {
-        _logFailure('stage', key, e);
+        _reportFileStorageFailure('stage', key, e);
         // A cached null here would hide the unmarked file value, so drop it. A
         // value the keyring did hold is still a valid read.
         _forgetEmptyKeyringReads();
@@ -554,7 +577,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _logFailure('reconcile', key, e);
       return false;
     } on FileSystemException catch (e) {
-      _logFailure('reconcile', key, e);
+      _reportFileStorageFailure('reconcile', key, e);
       return false;
     }
   }
@@ -588,7 +611,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// removed, staging overwrites it or refuses to merge when the main value is
   /// absent.
   Future<bool> _clearLeftovers() async {
-    for (final key in _storedKeys) {
+    for (final storageKey in _storedKeys) {
+      final key = storageKey.storageKey;
       try {
         final staged = await _files.read(_stagedKey(key)) != null;
         final merging = await _markerKind(key) == _mergeKind;
@@ -610,7 +634,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _forgetEmptyKeyringReads();
         return false;
       } on FileSystemException catch (e) {
-        _logFailure('leftover', key, e);
+        _reportFileStorageFailure('leftover', key, e);
         // A cached null here would hide a legacy file value, so drop it.
         _forgetEmptyKeyringReads();
         return false;
@@ -648,11 +672,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// pre-merge copy as the keyring side, never the main keyring value, so a rerun
   /// gives the same result.
   Future<bool> _restoreMerged(String key, String? fileValue) async {
+    final storageKey = _AccountStorageKey.fromStorageKey(key);
     final staged = await _files.read(_stagedKey(key)) != null;
     if (!staged && !await _stageMerge(key)) return false;
     final keyringSide = await _keyring.read(_preMergeKey(key));
-    final combined = _combine(key, fileValue, keyringSide);
-    if (key == 'accounts' &&
+    final combined = _combine(storageKey, fileValue, keyringSide);
+    if (storageKey == _AccountStorageKey.accounts &&
         keyringSide != null &&
         _decodeAccounts(keyringSide).isNotEmpty) {
       await _verifyRemovalStateBeforeAccountMerge();
@@ -682,17 +707,18 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Confirms the full removal state before a merge can add keyring accounts
   /// to the account list that startup will serve.
   Future<void> _verifyRemovalStateBeforeAccountMerge() async {
-    final marker = await _markerKind(_removalKey);
-    final fileValue = await _files.read(_removalKey);
+    final key = _removalKey.storageKey;
+    final marker = await _markerKind(key);
+    final fileValue = await _files.read(key);
     if (marker == _replaceKind) {
       if (fileValue != null) _decodeRemovalFailures(fileValue);
       return;
     }
 
-    final staged = await _files.read(_stagedKey(_removalKey)) != null;
+    final staged = await _files.read(_stagedKey(key)) != null;
     final keyringValue = staged
-        ? await _keyring.read(_preMergeKey(_removalKey))
-        : await _readKeyring(_removalKey);
+        ? await _keyring.read(_preMergeKey(key))
+        : await _readKeyring(key);
     final removalValue = marker == _mergeKind
         ? _combine(_removalKey, fileValue, keyringValue)
         : keyringValue;
@@ -717,17 +743,21 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// The value a merge marker leaves behind: the keyring copy and the file
   /// value, combined per key. A missing side yields the other side.
-  static String? _combine(String key, String? fileValue, String? keyringValue) {
+  static String? _combine(
+    _AccountStorageKey key,
+    String? fileValue,
+    String? keyringValue,
+  ) {
     if (keyringValue == null) return fileValue;
     if (fileValue == null) return keyringValue;
     return switch (key) {
-      'accounts' => _mergeAccounts(keyringValue, fileValue),
-      'accountRemovalFailures' => _mergeRemovalFailures(
+      _AccountStorageKey.accounts => _mergeAccounts(keyringValue, fileValue),
+      _AccountStorageKey.removalFailures => _mergeRemovalFailures(
         keyringValue,
         fileValue,
       ),
       // currentAccountId: the file value wins.
-      _ => fileValue,
+      _AccountStorageKey.currentAccountId => fileValue,
     };
   }
 
@@ -795,7 +825,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       try {
         final value = await _keyring.read(key);
         _rememberKeyringRead(key, value);
-        if (key == 'accounts') _rememberKeyringAccounts(value);
+        if (key == _AccountStorageKey.accounts.storageKey) {
+          _rememberKeyringAccounts(value);
+        }
         return value;
       } on PlatformException catch (e) {
         _reportKeyringFailure('read', key, e);
@@ -816,7 +848,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final readThisLaunch = _keyringReadKeys.contains(key);
     // A launch that serves keyring accounts must know the removal state in
     // full. Without a keyring read or a replace-marked value, it fails closed.
-    if (key == _removalKey &&
+    if (key == _removalKey.storageKey &&
         _servedKeyringAccounts &&
         !readThisLaunch &&
         kind != _replaceKind) {
@@ -825,11 +857,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (kind != null) return _files.read(key);
     if (readThisLaunch) {
       final value = _keyringReadValues[key];
-      if (key == 'accounts') _rememberKeyringAccounts(value);
+      if (key == _AccountStorageKey.accounts.storageKey) {
+        _rememberKeyringAccounts(value);
+      }
       return value;
     }
     if (_flagged) {
-      if (_keyringUnavailable) _reportSavedAccountsUnavailable();
+      _reportSavedAccountsUnavailable();
       return null;
     }
     return _files.read(key);
@@ -841,9 +875,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       try {
         await _ensureFlag();
       } on FileSystemException catch (e) {
-        _logFailure('flag write', key, e);
+        _reportFileStorageFailure('flag write', key, e);
         _keyringActive = false;
-        onFallback?.call(KeyringFallbackNotice.usingFileStorage);
       }
       if (_keyringActive) {
         var stored = false;
@@ -863,7 +896,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         }
         if (stored) {
           _launchValues[key] = value;
-          if (key == 'accounts') _rememberKeyringAccounts(value);
+          if (key == _AccountStorageKey.accounts.storageKey) {
+            _rememberKeyringAccounts(value);
+          }
           // The keyring holds the value, so a stale file copy that cannot be
           // removed here is removed by the next launch.
           await _deleteQuietly(_files, key);
@@ -900,7 +935,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       if (deleted) {
         _launchValues[key] = null;
         _rememberKeyringRead(key, null);
-        if (key == 'accounts') _servedKeyringAccounts = false;
+        if (key == _AccountStorageKey.accounts.storageKey) {
+          _servedKeyringAccounts = false;
+        }
         return;
       }
       await _removeFromFiles(
@@ -1067,8 +1104,8 @@ class Account {
 }
 
 class AccountStore {
-  static const _key = 'accounts';
-  static const _removalFailuresKey = 'accountRemovalFailures';
+  static const _key = _AccountStorageKey.accounts;
+  static const _removalFailuresKey = _AccountStorageKey.removalFailures;
   static final _removalMarkerLocks = Expando<_RemovalMarkerLock>();
   final SecureKeyValueStore _storage;
   final _RemovalMarkerLock _removalMarkerLock;
@@ -1084,7 +1121,7 @@ class AccountStore {
   }
 
   Future<List<Account>> load() async {
-    final raw = await _storage.read(_key);
+    final raw = await _storage.read(_key.storageKey);
     if (raw == null) return [];
     try {
       return (jsonDecode(raw) as List)
@@ -1104,7 +1141,7 @@ class AccountStore {
   }
 
   Future<void> save(List<Account> accounts) => _storage.write(
-    _key,
+    _key.storageKey,
     jsonEncode(accounts.map((a) => a.toJson()).toList()),
   );
 
@@ -1115,7 +1152,7 @@ class AccountStore {
       _removalMarkerLock.run(_readRemovalFailures);
 
   Future<Set<String>> _readRemovalFailures() async {
-    final raw = await _storage.read(_removalFailuresKey);
+    final raw = await _storage.read(_removalFailuresKey.storageKey);
     if (raw == null) return <String>{};
     try {
       final decoded = jsonDecode(raw);
@@ -1138,7 +1175,7 @@ class AccountStore {
       final ids = await _readRemovalFailures()
         ..add(accountId);
       final sorted = ids.toList()..sort();
-      await _storage.write(_removalFailuresKey, jsonEncode(sorted));
+      await _storage.write(_removalFailuresKey.storageKey, jsonEncode(sorted));
     });
   }
 
@@ -1148,21 +1185,21 @@ class AccountStore {
       final ids = await _readRemovalFailures()
         ..remove(accountId);
       if (ids.isEmpty) {
-        await _storage.delete(_removalFailuresKey);
+        await _storage.delete(_removalFailuresKey.storageKey);
         return;
       }
       final sorted = ids.toList()..sort();
-      await _storage.write(_removalFailuresKey, jsonEncode(sorted));
+      await _storage.write(_removalFailuresKey.storageKey, jsonEncode(sorted));
     });
   }
 
-  static const _currentKey = 'currentAccountId';
+  static const _currentKey = _AccountStorageKey.currentAccountId;
 
-  Future<String?> readCurrentId() => _storage.read(_currentKey);
+  Future<String?> readCurrentId() => _storage.read(_currentKey.storageKey);
 
   Future<void> writeCurrentId(String? id) => id == null
-      ? _storage.delete(_currentKey)
-      : _storage.write(_currentKey, id);
+      ? _storage.delete(_currentKey.storageKey)
+      : _storage.write(_currentKey.storageKey, id);
 }
 
 class _RemovalMarkerLock {

@@ -40,6 +40,10 @@ class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
 
   void report(KeyringFallbackNotice notice) {
     if (state == KeyringFallbackNotice.savedAccountsUnavailable) return;
+    if (state == KeyringFallbackNotice.profileStorageUnavailable &&
+        notice == KeyringFallbackNotice.usingFileStorage) {
+      return;
+    }
     state = notice;
   }
 

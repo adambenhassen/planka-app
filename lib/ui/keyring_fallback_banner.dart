@@ -14,28 +14,31 @@ class KeyringFallbackBanner extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final notice = ref.watch(keyringFallbackNoticeProvider);
-    if (notice == null) return child;
-
     final l10n = AppLocalizations.of(context);
     final message = switch (notice) {
+      null => null,
       KeyringFallbackNotice.usingFileStorage => l10n.noticeKeyringFileFallback,
+      KeyringFallbackNotice.profileStorageUnavailable =>
+        l10n.noticeProfileStorageUnavailable,
       KeyringFallbackNotice.savedAccountsUnavailable =>
         l10n.noticeSavedAccountsUnavailable,
     };
 
     return Column(
       children: [
-        MaterialBanner(
-          content: Text(message),
-          actions: [
-            TextButton(
-              onPressed: ref
-                  .read(keyringFallbackNoticeProvider.notifier)
-                  .dismiss,
-              child: Text(l10n.actionClose),
-            ),
-          ],
-        ),
+        message == null
+            ? const SizedBox.shrink()
+            : MaterialBanner(
+                content: Text(message),
+                actions: [
+                  TextButton(
+                    onPressed: ref
+                        .read(keyringFallbackNoticeProvider.notifier)
+                        .dismiss,
+                    child: Text(l10n.actionClose),
+                  ),
+                ],
+              ),
         Expanded(child: child),
       ],
     );

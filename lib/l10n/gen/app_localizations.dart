@@ -274,16 +274,22 @@ abstract class AppLocalizations {
   /// **'Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.'**
   String get errorStartupRestore;
 
-  /// Persistent banner explaining that account data is using the local file store because the keyring is unavailable
+  /// Persistent banner explaining that account data is using the local file store because the keyring could not be verified
   ///
   /// In en, this message translates to:
-  /// **'The system keyring is unavailable. Planka is using local file storage until it can reconnect.'**
+  /// **'Planka could not verify access to the system keyring. It is using local file storage for this launch.'**
   String get noticeKeyringFileFallback;
 
-  /// Persistent banner shown when a flagged Linux profile cannot read saved accounts during a keyring outage
+  /// Persistent banner explaining that profile file operations failed during account storage reconciliation
   ///
   /// In en, this message translates to:
-  /// **'Saved accounts are unavailable until the system keyring is unlocked or reachable.'**
+  /// **'Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.'**
+  String get noticeProfileStorageUnavailable;
+
+  /// Persistent banner shown when a flagged Linux profile cannot read saved accounts
+  ///
+  /// In en, this message translates to:
+  /// **'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.'**
   String get noticeSavedAccountsUnavailable;
 
   /// Subtitle under the app name on the login screen
