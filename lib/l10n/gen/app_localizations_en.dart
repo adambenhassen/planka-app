@@ -317,6 +317,15 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get cardAttachmentCopyRefused =>
+      'The attachment could not be opened because a private copy could not be created. Check storage permissions and restart the app.';
+
+  @override
+  String cardAttachmentCopyRefusedPath(String path) {
+    return 'The attachment could not be opened because a private copy could not be created at this path:\n$path\nCheck the path and its permissions, make the attachment copies folder owner-only, then restart the app.';
+  }
+
+  @override
   String get moveCardTitle => 'Move card';
 
   @override

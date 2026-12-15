@@ -505,6 +505,35 @@ void main() {
   );
 
   test(
+    'attachment cleanup diagnostics redact absolute local paths',
+    () async {
+      final privatePath = Directory(
+        p.join(support.path, 'personal-diagnostic-path'),
+      )..createSync();
+      Process.runSync('chmod', ['777', privatePath.path]);
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => privatePath,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => privatePath,
+      );
+      addTearDown(copy.close);
+
+      final logs = await _captureLogs(() async {
+        await expectLater(
+          copy.purgeStale(),
+          throwsA(isA<FileSystemException>()),
+        );
+      });
+      final diagnostic = logs.join('\n');
+
+      expect(diagnostic, contains('[PATH]'));
+      expect(diagnostic, isNot(contains(privatePath.path)));
+      expect(diagnostic, isNot(contains('personal-diagnostic-path')));
+    },
+    skip: Platform.isWindows ? 'POSIX paths do not apply on Windows' : false,
+  );
+
+  test(
     'a legacy copy skipped while open is removed at the next launch',
     () async {
       final held = File(p.join(temp.path, 'planka-1-report.pdf'))
@@ -1467,10 +1496,12 @@ void main() {
       });
 
       expect(p.isWithin(fallback.path, path), isTrue);
-      expect(logs.join('\n'), contains('support base rejected'));
-      expect(logs.join('\n'), contains(shared.path));
-      expect(logs.join('\n'), contains('fallback base selected'));
-      expect(logs.join('\n'), contains(fallback.path));
+      final diagnostic = logs.join('\n');
+      expect(diagnostic, contains('support base rejected'));
+      expect(diagnostic, contains('fallback base selected'));
+      expect(diagnostic, contains('[PATH]'));
+      expect(diagnostic, isNot(contains(shared.path)));
+      expect(diagnostic, isNot(contains(fallback.path)));
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );

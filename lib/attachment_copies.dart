@@ -21,10 +21,18 @@ class _AttachmentCopiesRefusal extends FileSystemException {
   final String diagnostic;
 }
 
-String _cleanupDiagnostic(Object error) => switch (error) {
-  _AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
-  _ => redactDiagnostic(error),
-};
+final _attachmentPathPattern = RegExp(
+  r"""(?<![:\w])(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/]|~/|/)[^\s'"()<>]+""",
+);
+
+String _attachmentCopiesDiagnostic(Object? value) =>
+    redactDiagnostic(value).replaceAll(_attachmentPathPattern, '[PATH]');
+
+String _cleanupDiagnostic(Object error) =>
+    _attachmentCopiesDiagnostic(switch (error) {
+      _AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
+      _ => error,
+    });
 
 final attachmentCopiesProvider = Provider<AttachmentCopies>(
   (ref) => AttachmentCopies(),
@@ -238,8 +246,8 @@ class AttachmentCopies {
         if (index == 0) {
           debugPrint(
             'attachment copies support base rejected: '
-            '${redactDiagnostic(base.path)}; shared path: '
-            '${redactDiagnostic(issuePath)}',
+            '${_attachmentCopiesDiagnostic(base.path)}; shared path: '
+            '${_attachmentCopiesDiagnostic(issuePath)}',
           );
         }
       }
@@ -270,7 +278,7 @@ class AttachmentCopies {
     if (bases.first.path != candidates.bases.first.path) {
       debugPrint(
         'attachment copies fallback base selected: '
-        '${redactDiagnostic(bases.first.path)}',
+        '${_attachmentCopiesDiagnostic(bases.first.path)}',
       );
     }
     return bases;
@@ -641,7 +649,7 @@ class AttachmentCopies {
       _recordPurgeFailure(e, stackTrace);
       debugPrint(
         'attachment copies purge failed: ${_cleanupDiagnostic(e)}\n'
-        '${redactDiagnostic(stackTrace)}',
+        '${_attachmentCopiesDiagnostic(stackTrace)}',
       );
       rethrow;
     } finally {
@@ -975,7 +983,9 @@ class AttachmentCopies {
     String path, {
     bool includePath = true,
   }) {
-    final location = includePath ? ': ${redactDiagnostic(path)}' : '';
+    final location = includePath
+        ? ': ${_attachmentCopiesDiagnostic(path)}'
+        : '';
     debugPrint('attachment copies purge skipped $reason$location');
   }
 
@@ -1243,7 +1253,8 @@ class AttachmentCopies {
   ) {
     // The owner sees this message, so it names the step, not the raw error.
     debugPrint(
-      'attachment copies backup exclusion failed: ${redactDiagnostic(error)}',
+      'attachment copies backup exclusion failed: '
+      '${_attachmentCopiesDiagnostic(error)}',
     );
     return FileSystemException(
       'Attachment copies could not be excluded from backup, so the attachment '
@@ -1304,7 +1315,10 @@ class AttachmentCopies {
   /// Logs a cleanup step that failed while another error is being raised. The
   /// raised error is the one that matters, so this never replaces it.
   static void _logCleanupFailure(Object error) {
-    debugPrint('attachment copies cleanup failed: ${redactDiagnostic(error)}');
+    debugPrint(
+      'attachment copies cleanup failed: '
+      '${_attachmentCopiesDiagnostic(error)}',
+    );
   }
 
   // Dart's stdlib has no chmod. Unlike the best-effort restrict in

@@ -688,6 +688,18 @@ abstract class AppLocalizations {
   /// **'Could not open {name}: {message}'**
   String cardOpenAttachmentFailed(String name, String message);
 
+  /// Dialog shown when the app cannot safely create a private attachment copy
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because a private copy could not be created. Check storage permissions and restart the app.'**
+  String get cardAttachmentCopyRefused;
+
+  /// Dialog shown when an unsafe attachment-copy path can be named
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because a private copy could not be created at this path:\n{path}\nCheck the path and its permissions, make the attachment copies folder owner-only, then restart the app.'**
+  String cardAttachmentCopyRefusedPath(String path);
+
   /// Title of the move-card dialog
   ///
   /// In en, this message translates to:

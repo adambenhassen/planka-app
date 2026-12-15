@@ -238,6 +238,15 @@ void main() {
       ),
       findsOneWidget,
     );
+    expect(
+      find.descendant(
+        of: refusalDialog,
+        matching: find.textContaining(
+          'private copy could not be created at this path',
+        ),
+      ),
+      findsOneWidget,
+    );
     expect(purgeFailure, isNotNull);
     expect(purgeFailure!.path, copiesFolder.path);
     expect(

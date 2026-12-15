@@ -210,20 +210,14 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       // The owner needs the location and the step that makes opening available.
       debugPrint('attachment copies refused');
       final refusedPath = e.path;
-      final location = refusedPath == null || refusedPath.isEmpty
-          ? ''
-          : '\nPath: $refusedPath';
-      final nextStep = refusedPath == null || refusedPath.isEmpty
-          ? 'Fix the cause above, then restart the app.'
-          : 'Check the named path and permissions, make the attachment copies '
-                'folder owner-only, then restart the app.';
+      final refusalMessage = refusedPath == null || refusedPath.isEmpty
+          ? l10n.cardAttachmentCopyRefused
+          : l10n.cardAttachmentCopyRefusedPath(refusedPath);
       if (!context.mounted) return;
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          content: SingleChildScrollView(
-            child: SelectableText('${e.message}$location\n$nextStep'),
-          ),
+          content: SingleChildScrollView(child: SelectableText(refusalMessage)),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
