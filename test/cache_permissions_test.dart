@@ -1,10 +1,14 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/cache_permissions.dart';
+import 'package:planka_app/state/envelope_cache.dart';
 
 int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
 
@@ -21,11 +25,34 @@ void _forceTemporaryMode(int mode) {
 
 void main() {
   final posix = Platform.isLinux || Platform.isMacOS;
+  final defaultFallbackDirectory = cacheFallbackDirectory;
 
   late Directory root;
+  late Directory pathFixtures;
 
   setUp(() {
     root = Directory.systemTemp.createTempSync('cache_permissions_test');
+    pathFixtures = Directory(
+      p.join(Directory.current.path, '.dart_tool', 'cache-paths-$pid'),
+    )..createSync(recursive: true);
+    final realXdgDataHomePath = linuxXdgDataHomePath;
+    final realSharedRoots = cacheSharedTemporaryRoots;
+    final realFallbackDirectory = cacheFallbackDirectory;
+    linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
+    cacheSharedTemporaryRoots = () => [
+      '/tmp',
+      '/var/tmp',
+      p.join(pathFixtures.path, 'shared-root'),
+    ];
+    cacheFallbackDirectory = (appName) async => Directory(
+      p.join(pathFixtures.path, 'fallback', appName),
+    );
+    addTearDown(() {
+      linuxXdgDataHomePath = realXdgDataHomePath;
+      cacheSharedTemporaryRoots = realSharedRoots;
+      cacheFallbackDirectory = realFallbackDirectory;
+      pathFixtures.deleteSync(recursive: true);
+    });
   });
 
   tearDown(() => root.deleteSync(recursive: true));
@@ -153,7 +180,7 @@ void main() {
       if (fallback.existsSync()) fallback.deleteSync(recursive: true);
     });
     cacheFallbackDirectory = (appName) async {
-      expect(appName, 'planka-redirect-$pid');
+      expect(appName, 'app.planka.planka_app');
       return fallback;
     };
     final messages = <String>[];
@@ -228,6 +255,126 @@ void main() {
     },
   );
 
+  test(
+    'a support link under shared XDG storage does not restrict its private target',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(p.join(pathFixtures.path, 'shared-xdg'))
+        ..createSync(recursive: true);
+      final target = Directory(p.join(pathFixtures.path, 'linked-target'))
+        ..createSync();
+      final board = File(
+        p.join(target.path, 'envelope_cache', 'account-a', 'board.json'),
+      )..createSync(recursive: true);
+      board.writeAsStringSync('private board');
+      await Process.run('chmod', ['755', target.path]);
+      await Process.run('chmod', ['644', board.path]);
+      Link(
+        p.join(sharedDataHome.path, 'app.planka.planka_app'),
+      ).createSync(target.path);
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => [sharedDataHome.path];
+      final fallback = Directory(p.join(pathFixtures.path, 'private-fallback'));
+      cacheFallbackDirectory = (appName) async {
+        expect(appName, 'app.planka.planka_app');
+        return fallback;
+      };
+
+      final cache = EnvelopeCache();
+      expect(await cache.get('account-a-projects'), isNull);
+      final support = await prepareCacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(board.readAsStringSync(), 'private board');
+      expect(_mode(target.path), 0x1ED); // 0755 remains untouched
+      expect(_mode(board.path), 0x1A4); // 0644 remains untouched
+    },
+  );
+
+  test(
+    'a writable XDG data home outside temporary roots selects a private fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(
+        p.join(pathFixtures.path, 'world-writable-xdg'),
+      )..createSync();
+      await Process.run('chmod', ['777', sharedDataHome.path]);
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => ['/tmp', '/var/tmp'];
+      final fallback = Directory(p.join(pathFixtures.path, 'private-fallback'));
+      cacheFallbackDirectory = (appName) async => fallback;
+      var providerCalls = 0;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          return p.join(sharedDataHome.path, 'app.planka.planka_app');
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await prepareCacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(providerCalls, 0);
+    },
+  );
+
+  test('a fallback below a writable parent is refused', () async {
+    if (!Platform.isLinux) return;
+    final sharedDataHome = Directory(p.join(pathFixtures.path, 'shared-xdg'))
+      ..createSync(recursive: true);
+    await Process.run('chmod', ['777', sharedDataHome.path]);
+    final writableHome = Directory(p.join(pathFixtures.path, 'writable-home'))
+      ..createSync();
+    await Process.run('chmod', ['777', writableHome.path]);
+    final realPlatform = cachePlatformName;
+    final realDataHome = linuxXdgDataHomePath;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      linuxXdgDataHomePath = realDataHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    cachePlatformName = () => 'linux';
+    linuxXdgDataHomePath = () => sharedDataHome.path;
+    cacheFallbackDirectory = (appName) async =>
+        Directory(p.join(writableHome.path, appName));
+
+    await expectLater(
+      resolveCacheSupportLocation(),
+      throwsA(isA<CachePermissionException>()),
+    );
+  });
+
   test('a platform without owner-only caches writes without chmod', () async {
     final realPlatform = cachePlatformName;
     addTearDown(() => cachePlatformName = realPlatform);
@@ -251,8 +398,13 @@ void main() {
     // Not under the system temporary directory, which is shared on Linux.
     final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');
     final realHome = homeDirectory;
-    addTearDown(() => homeDirectory = realHome);
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
     homeDirectory = () => home;
+    cacheFallbackDirectory = defaultFallbackDirectory;
 
     final fallback = await cacheFallbackDirectory('planka');
 
@@ -261,8 +413,13 @@ void main() {
 
   test('the fallback fails without a home directory', () async {
     final realHome = homeDirectory;
-    addTearDown(() => homeDirectory = realHome);
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
     homeDirectory = () => null;
+    cacheFallbackDirectory = defaultFallbackDirectory;
 
     await expectLater(
       cacheFallbackDirectory('planka'),
@@ -272,8 +429,13 @@ void main() {
 
   test('the fallback fails when HOME is in a shared temporary directory', () async {
     final realHome = homeDirectory;
-    addTearDown(() => homeDirectory = realHome);
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
     homeDirectory = () => '/tmp/planka-home-$pid';
+    cacheFallbackDirectory = defaultFallbackDirectory;
 
     await expectLater(
       cacheFallbackDirectory('planka'),
@@ -418,6 +580,7 @@ void main() {
 
   test('a failed chmod is an error and leaves the write undone', () async {
     if (!posix) return;
+    _forceTemporaryMode(0x1A4);
     final file = File(p.join(root.path, 'unrestricted.json'))
       ..writeAsStringSync('old');
     await Process.run('chmod', ['644', file.path]);
@@ -511,8 +674,13 @@ void main() {
       final home = Directory(p.join(privateRoot.path, 'home'))..createSync();
       Link(p.join(home.path, '.local')).createSync('/tmp');
       final realHome = homeDirectory;
-      addTearDown(() => homeDirectory = realHome);
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
       homeDirectory = () => home.path;
+      cacheFallbackDirectory = defaultFallbackDirectory;
 
       await expectLater(
         cacheFallbackDirectory('planka'),
@@ -716,6 +884,139 @@ void main() {
         expect(support.path, fallback.path);
         expect(moved.readAsStringSync(), '{"board":"kept"}');
         expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'an executable-named legacy directory keeps one fallback after relaunch',
+      () async {
+        if (!Platform.isLinux) return;
+        final realPlatform = cachePlatformName;
+        final realDataHome = linuxXdgDataHomePath;
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() {
+          cachePlatformName = realPlatform;
+          linuxXdgDataHomePath = realDataHome;
+          cacheFallbackDirectory = realFallback;
+        });
+        cachePlatformName = () => 'linux';
+        linuxXdgDataHomePath = () => shared.path;
+        final executableName = p.basenameWithoutExtension(
+          Platform.resolvedExecutable,
+        );
+        final legacy = Directory(p.join(shared.path, executableName))
+          ..createSync();
+        final oldBoard = Directory(
+          p.join(legacy.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        File(p.join(oldBoard.path, 'board.json')).writeAsStringSync('offline');
+        final fallbackNames = <String>[];
+        cacheFallbackDirectory = (appName) async {
+          fallbackNames.add(appName);
+          return Directory(p.join(privateRoot.path, 'fallback', appName));
+        };
+
+        final first = await prepareCacheSupportDirectory();
+        final expected = p.join(
+          privateRoot.path,
+          'fallback',
+          'app.planka.planka_app',
+        );
+        expect(first.path, expected);
+        expect(
+          File(
+            p.join(first.path, 'envelope_cache', 'account-a', 'board.json'),
+          ).readAsStringSync(),
+          'offline',
+        );
+
+        legacy.deleteSync(recursive: true);
+        final second = await prepareCacheSupportDirectory();
+
+        expect(second.path, expected);
+        expect(fallbackNames, [
+          'app.planka.planka_app',
+          'app.planka.planka_app',
+        ]);
+      },
+    );
+
+    test(
+      'an undeletable legacy image index does not block offline reads or account removal',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const account = 'https://planka.example#image-index-migration';
+        const key = '$account-projects';
+        final supportSource = Directory(
+          p.join(shared.path, 'image-index-failure-source'),
+        )..createSync();
+        final seed = EnvelopeCache(directory: supportSource);
+        await seed.put(
+          key,
+          Envelope.parse({
+            'item': {'id': 'board-1', 'name': 'offline board'},
+          }),
+        );
+        expect((await seed.get(key))?.item['name'], 'offline board');
+        final imageHash = List.filled(64, 'b').join();
+        final imageIndex = File(
+          p.join(supportSource.path, 'planka-images-$imageHash.json'),
+        )..writeAsStringSync('[]');
+        final realDelete = legacySharedCacheEntryDelete;
+        addTearDown(() => legacySharedCacheEntryDelete = realDelete);
+        legacySharedCacheEntryDelete = (path) async {
+          if (path == imageIndex.path) {
+            throw FileSystemException('delete denied', path);
+          }
+          await realDelete(path);
+        };
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-image-index'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => supportSource.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        addTearDown(() => debugPrint = realDebugPrint);
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        final cache = EnvelopeCache();
+
+        final offline = await cache.get(key);
+
+        expect(offline?.item['name'], 'offline board');
+        expect(imageIndex.existsSync(), isTrue);
+        expect(
+          messages,
+          contains(startsWith('legacy image cache entry not removed')),
+        );
+
+        await cache.purgeAccount(account);
+
+        expect(
+          Directory(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              'account-${sha256.convert(utf8.encode(account))}',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(imageIndex.existsSync(), isTrue);
       },
     );
 

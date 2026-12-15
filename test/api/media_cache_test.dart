@@ -706,6 +706,35 @@ class _FailingCacheInfoRepository extends CacheInfoRepository {
 }
 
 void main() {
+  final pathFixtures = Directory(
+    p.join(Directory.current.path, '.dart_tool', 'media-cache-paths-$pid'),
+  );
+  final originalXdgDataHomePath = linuxXdgDataHomePath;
+  final originalSharedRoots = cacheSharedTemporaryRoots;
+  final originalFallbackDirectory = cacheFallbackDirectory;
+  final originalLegacyImageRoots = legacyLinuxImageCacheRoots;
+  setUpAll(() {
+    pathFixtures.createSync(recursive: true);
+    linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
+    cacheSharedTemporaryRoots = () => [
+      '/tmp',
+      '/var/tmp',
+      p.join(pathFixtures.path, 'shared-root'),
+    ];
+    cacheFallbackDirectory = (appName) async =>
+        Directory(p.join(pathFixtures.path, 'fallback', appName));
+    legacyLinuxImageCacheRoots = () => [
+      Directory(p.join(pathFixtures.path, 'legacy-image-root')),
+    ];
+  });
+  tearDownAll(() {
+    linuxXdgDataHomePath = originalXdgDataHomePath;
+    cacheSharedTemporaryRoots = originalSharedRoots;
+    cacheFallbackDirectory = originalFallbackDirectory;
+    legacyLinuxImageCacheRoots = originalLegacyImageRoots;
+    if (pathFixtures.existsSync()) pathFixtures.deleteSync(recursive: true);
+  });
+
   test('purging an account evicts its tracked decoded image keys', () async {
     final lifecycle = AccountCacheLifecycle();
     final cache = _ControlledMediaCache();
@@ -2082,6 +2111,81 @@ void main() {
   );
 
   test(
+    'a failed support lookup defers the active temporary path until offline relaunch',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#failed-support-lookup';
+      const imageUrl = 'https://planka.example/media/failed-support-lookup.png';
+      final support = await createCacheTestRoot('media_failed_support_lookup');
+      addTearDown(() => support.delete(recursive: true));
+      final legacyRoot = await Directory.systemTemp.createTemp(
+        'media_failed_support_legacy',
+      );
+      addTearDown(() => legacyRoot.delete(recursive: true));
+      _useLegacyImageCacheRoots([legacyRoot]);
+      final oldNamespace = Directory(
+        p.join(
+          legacyRoot.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      )..createSync();
+      File(p.join(oldNamespace.path, 'image.bin')).writeAsStringSync('old');
+      _mockPathProvider(support, support);
+      final firstService = _RecordingFileService();
+      final firstCache = AccountImageCacheManager(fileService: firstService);
+      var firstDisposed = false;
+      addTearDown(() async {
+        if (!firstDisposed) await firstCache.dispose();
+      });
+      final key = plankaImageCacheKey(account, imageUrl);
+      final cached = await firstCache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      expect(firstService.requests, 1);
+      await firstCache.dispose();
+      firstDisposed = true;
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' =>
+            throw StateError('support lookup failed'),
+          'getTemporaryDirectory' => support.path,
+          _ => null,
+        };
+      });
+      await purgeLegacyLinuxImageCache();
+
+      expect(oldNamespace.existsSync(), isFalse);
+      expect(File(cached.path).existsSync(), isTrue);
+
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => support.path,
+          _ => null,
+        };
+      });
+      await purgeLegacyLinuxImageCache();
+      final offlineService = _RecordingFileService();
+      final offlineCache = AccountImageCacheManager(
+        fileService: offlineService,
+      );
+      addTearDown(offlineCache.dispose);
+      final offline = await offlineCache.forAccount(account).getSingleFile(
+        imageUrl,
+        key: key,
+      );
+
+      expect(offlineService.requests, 0);
+      expect(offline.readAsStringSync(), 'media');
+    },
+  );
+
+  test(
     'the default metadata index is owner-only in the application support directory',
     () async {
       if (!Platform.isLinux) return;
@@ -2954,7 +3058,7 @@ void main() {
 
       final namespace = p.join(
         fallbackRoot.path,
-        p.basename(shared.path),
+        'app.planka.planka_app',
         'planka-images-${sha256.convert(utf8.encode(account))}',
       );
       expect(p.isWithin(fallbackRoot.path, cached.path), isTrue);

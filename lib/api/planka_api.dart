@@ -449,19 +449,22 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
 /// launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
-  final locations = <String>[];
+  final sharedLocations = <String>[];
   try {
-    locations.addAll(
+    sharedLocations.addAll(
       legacyLinuxImageCacheRoots().map((directory) => directory.path),
     );
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
+  String? temporaryPath;
   try {
     final temporary = await getTemporaryDirectory();
-    final temporaryPath = await resolveCacheLocationPath(temporary.path);
-    if (!locations.any((location) => p.equals(location, temporaryPath))) {
-      locations.add(temporaryPath);
+    final resolvedTemporary = await resolveCacheLocationPath(temporary.path);
+    if (!sharedLocations.any(
+      (location) => p.equals(location, resolvedTemporary),
+    )) {
+      temporaryPath = resolvedTemporary;
     }
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
@@ -472,7 +475,7 @@ Future<void> purgeLegacyLinuxImageCache() async {
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
-  for (final path in locations) {
+  for (final path in sharedLocations) {
     try {
       final resolved = await resolveCacheLocationPath(path);
       if (activeSupport != null && await activeSupport.matchesPath(resolved)) {
@@ -482,6 +485,18 @@ Future<void> purgeLegacyLinuxImageCache() async {
     } catch (e, stackTrace) {
       _logLegacyImageCachePurgeFailure(e, stackTrace);
     }
+  }
+  // A custom temporary path may also be the active image cache base. If the
+  // support lookup failed, its role is ambiguous, so leave it for a later
+  // launch while still sweeping the known shared roots above.
+  if (temporaryPath == null || activeSupport == null) return;
+  try {
+    final resolved = await resolveCacheLocationPath(temporaryPath);
+    if (!await activeSupport.matchesPath(resolved)) {
+      await removeLegacyImageCache(Directory(resolved));
+    }
+  } catch (e, stackTrace) {
+    _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
 }
 

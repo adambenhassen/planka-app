@@ -73,11 +73,19 @@ class CacheSupportLocation {
 Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   final support = await _applicationSupportDirectoryWithoutSharedCreation();
   final resolvedSupport = Directory(await _resolveLinks(support.path));
-  if (!await isSharedTemporaryLocation(resolvedSupport.path)) {
+  final supportOriginIsShared = isSharedTemporaryPath(support.path) ||
+      (cachePlatformName() == 'linux' &&
+          await _directoryIsWritableByOthers(p.dirname(support.path)));
+  final supportTargetIsShared = await _isSharedOrWritableCacheDirectory(
+    resolvedSupport.path,
+  );
+  if (!supportOriginIsShared && !supportTargetIsShared) {
     return CacheSupportLocation(resolvedSupport);
   }
-  _legacySharedSupportDirectories.add(resolvedSupport.path);
-  final fallback = await cacheFallbackDirectory(p.basename(support.path));
+  if (supportTargetIsShared) {
+    _legacySharedSupportDirectories.add(resolvedSupport.path);
+  }
+  final fallback = await cacheFallbackDirectory(_linuxApplicationId);
   final resolvedFallback = Directory(await _resolveLinks(fallback.path));
   if (await isSharedTemporaryLocation(resolvedFallback.path)) {
     throw CachePermissionException(
@@ -85,15 +93,24 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
       'temporary directory',
     );
   }
+  if (cachePlatformName() == 'linux' &&
+      await _directoryIsWritableByOthers(p.dirname(resolvedFallback.path))) {
+    throw CachePermissionException(
+      'Cache fallback parent ${redactDiagnostic(p.dirname(resolvedFallback.path))} '
+      'is writable by other users',
+    );
+  }
   _privateCacheSupportDirectories.add(resolvedFallback.path);
   return CacheSupportLocation._withPreparation(
     resolvedFallback,
     () async {
       debugPrint(
-        'Cache directory is in a shared temporary directory; using '
+        'Cache support location is not private; using '
         '${redactDiagnostic(resolvedFallback.path)}',
       );
-      await _migrateSharedSupportOnce(support, resolvedFallback);
+      if (supportTargetIsShared) {
+        await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
+      }
     },
   );
 }
@@ -112,7 +129,9 @@ String? Function() linuxXdgDataHomePath = () {
 Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
   if (cachePlatformName() != 'linux') return getApplicationSupportDirectory();
   final dataHome = linuxXdgDataHomePath();
-  if (dataHome == null || !await isSharedTemporaryLocation(dataHome)) {
+  if (dataHome == null ||
+      (!await isSharedTemporaryLocation(dataHome) &&
+          !await _directoryIsWritableByOthers(dataHome))) {
     return getApplicationSupportDirectory();
   }
 
@@ -161,6 +180,13 @@ Future<Directory> _userDataDirectory(String appName) async {
       'temporary directory',
     );
   }
+  if (cachePlatformName() == 'linux' &&
+      await _directoryIsWritableByOthers(p.dirname(directory.path))) {
+    throw CachePermissionException(
+      'Cache fallback parent ${redactDiagnostic(p.dirname(directory.path))} '
+      'is writable by other users',
+    );
+  }
   return directory;
 }
 
@@ -195,6 +221,36 @@ Future<bool> isSharedTemporaryLocation(String path) async {
     }
   }
   return false;
+}
+
+Future<bool> _isSharedOrWritableCacheDirectory(String path) async =>
+    await isSharedTemporaryLocation(path) ||
+    (cachePlatformName() == 'linux' &&
+        await _directoryIsWritableByOthers(p.dirname(path)));
+
+/// Checks each existing ancestor, so a not-yet-created cache path inherits its
+/// nearest directory's permissions.
+Future<bool> _directoryIsWritableByOthers(String path) async {
+  var existing = p.normalize(path);
+  while (await FileSystemEntity.type(existing, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    final parent = p.dirname(existing);
+    if (parent == existing) break;
+    existing = parent;
+  }
+  existing = await _resolveLinks(existing);
+  while (true) {
+    final stat = await FileStat.stat(existing);
+    if (stat.type != FileSystemEntityType.directory ||
+        (stat.mode & 0x12) != 0) {
+      // Group- and other-writable ancestors let another local user replace a
+      // cache directory before it is restricted, so neither base is suitable.
+      return true;
+    }
+    final parent = p.dirname(existing);
+    if (parent == existing) return false;
+    existing = parent;
+  }
 }
 
 /// [path] with its symbolic links resolved. A part that does not exist yet is
@@ -274,12 +330,16 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
 /// before their source roots are removed. Only valid image cache names are
 /// deleted, and links are never followed.
 ///
-/// An incomplete migration is logged and fails cache preparation closed. A
-/// later call retries it.
+/// A board migration failure is logged and fails cache preparation closed. A
+/// later call retries it. Image cleanup failures are logged independently, so
+/// they do not block board-cache use and are retried on the next launch.
 Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
-    if (!await isSharedTemporaryLocation(resolvedFrom) ||
+    final sourceIsShared = await _isSharedOrWritableCacheDirectory(
+      resolvedFrom,
+    );
+    if (!sourceIsShared ||
         await _isSharedTemporaryRoot(resolvedFrom)) {
       return true;
     }
@@ -329,7 +389,15 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
           followLinks: false,
         );
         if (_isLegacyImageCacheEntry(name, entryType)) {
-          await _removeWithoutFollowing(entry.path);
+          try {
+            await legacySharedCacheEntryDelete(entry.path);
+          } catch (error, stackTrace) {
+            logCacheFailure(
+              'legacy image cache entry not removed',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          }
         } else if (name == _envelopeBoardRoot &&
             entryType == FileSystemEntityType.directory) {
           if (markersComplete) {
@@ -393,6 +461,10 @@ bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
         _legacyImageIndex.hasMatch(name)) ||
     (type == FileSystemEntityType.link &&
         _legacyImageNamespace.hasMatch(name));
+
+/// Replaced in tests to model a legacy image entry that cannot be removed.
+Future<void> Function(String path) legacySharedCacheEntryDelete =
+    _removeWithoutFollowing;
 
 Future<bool> _moveBoardRoot(
   String rootPath,
