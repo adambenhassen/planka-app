@@ -113,6 +113,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.';
 
   @override
+  String get noticeCorruptProfileData =>
+      'Saved profile data is corrupt. No saved account was opened. Sign in again to continue.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override
@@ -678,7 +682,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String accountRemoveMessage(String name) {
-    return 'Remove "$name"? Its local data will be deleted from this device.';
+    return 'Remove \"$name\"? Its local data will be deleted from this device.';
   }
 
   @override

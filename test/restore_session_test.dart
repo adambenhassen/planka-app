@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:planka_app/auth/profile_lock.dart';
+import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/main.dart';
 import 'package:planka_app/ui/error_handling.dart';
 
@@ -17,6 +17,14 @@ void main() {
     );
 
     expect(error, isA<AppAlreadyOpenException>());
+  });
+
+  test('corrupt profile data starts the app so the user can sign in', () async {
+    final error = await restoreSession(
+      () async => throw const CorruptProfileStateException(),
+    );
+
+    expect(error, isNull);
   });
 
   test('restore errors are logged and hidden from UI', () async {

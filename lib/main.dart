@@ -4,8 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
+import 'auth/accounts.dart';
 import 'auth/auth_providers.dart';
-import 'auth/profile_lock.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
 import 'security_redaction.dart';
@@ -34,17 +34,21 @@ Future<void> main() async {
 }
 
 /// Runs [restore] and returns the error that keeps the app on the startup error
-/// screen, or null when the session is restored. Only [AppAlreadyOpenException]
-/// is returned directly: another instance holds this profile. Any other
-/// failure is logged with a redacted error and stack, then returned as a safe
-/// generic startup error so filesystem paths and exception details stay in the
-/// log.
+/// screen, or null when the session is restored or the user should sign in.
+/// Corrupt profile data fails closed and starts the app without a session.
+/// [AppAlreadyOpenException] is returned directly because another instance
+/// holds this profile. Other failures are logged with a redacted error and
+/// stack, then returned as a safe generic startup error.
 Future<Object?> restoreSession(Future<void> Function() restore) async {
   try {
     await restore();
     return null;
   } on AppAlreadyOpenException catch (error) {
     return error;
+  } on CorruptProfileStateException {
+    // No saved account is safe to open. Start normally with no current account
+    // so the router takes the user to sign-in for recovery.
+    return null;
   } on Object catch (error, stack) {
     final path = error is FileSystemException ? error.path : null;
     final file = path == null || path.isEmpty ? 'unknown' : p.basename(path);

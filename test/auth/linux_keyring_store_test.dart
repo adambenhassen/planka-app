@@ -149,6 +149,11 @@ class _BrokenProfileLock implements ProfileLock {
   Future<bool> acquire() async => throw StateError('lock unavailable');
 }
 
+class _UnlockedProfileLock implements ProfileLock {
+  @override
+  Future<bool> acquire() async => true;
+}
+
 Account _account(String token) => Account(
   serverUrl: 'https://keyring.example',
   token: token,
@@ -166,6 +171,13 @@ AccountStore _launch(
     keyring: keyring,
     files: FileKeyValueStore(dir),
     onFallback: onFallback,
+  ),
+);
+
+AccountStore _launchLocked(_FakeKeyring keyring, Directory dir) => AccountStore(
+  ProfileLockedStore(
+    LinuxKeyringStore(keyring: keyring, files: FileKeyValueStore(dir)),
+    _UnlockedProfileLock(),
   ),
 );
 
@@ -314,6 +326,33 @@ class _FaultyFiles implements SecureKeyValueStore {
     }
     await _inner.delete(key);
   }
+}
+
+/// File store whose marker publication fails and whose second account write
+/// fails while trying to restore the previous value.
+class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
+  _FailMarkerAndRestoreFiles(this._inner, this._marker);
+
+  final SecureKeyValueStore _inner;
+  final String _marker;
+  var _accountWrites = 0;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == _marker) {
+      throw FileSystemException('marker write failed', key);
+    }
+    if (key == 'accounts' && ++_accountWrites == 2) {
+      throw FileSystemException('restore write failed', key);
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
 }
 
 /// Leaves an unmarked stale current ID during startup, then fails publishing
@@ -513,10 +552,17 @@ void main() {
         final original = keyring.data['accounts'];
         await FileKeyValueStore(dir).write('accounts', '[]');
         await FileKeyValueStore(dir).write(_markerKey('accounts'), 'corrupt');
+        final notices = <KeyringFallbackNotice>[];
+        final store = _launch(keyring, dir, onFallback: notices.add);
 
-        await expectLater(_launch(keyring, dir).load(), throwsFormatException);
+        await expectLater(
+          store.load(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
 
         expect(keyring.data['accounts'], original);
+        expect(notices, contains(KeyringFallbackNotice.corruptProfileData));
+        expect(notices, isNot(contains(KeyringFallbackNotice.usingFileStorage)));
         expect(await FileKeyValueStore(dir).read('accounts'), '[]');
         expect(
           await FileKeyValueStore(dir).read(_markerKey('accounts')),
@@ -524,6 +570,41 @@ void main() {
         );
       },
     );
+
+    test('a corrupt current-ID marker returns startup to sign-in', () async {
+      final keyring = _FakeKeyring();
+      final account = _userAccount('a', 'a-token');
+      final seed = _launch(keyring, dir);
+      await seed.save([account]);
+      await seed.writeCurrentId(account.id);
+      await FileKeyValueStore(dir).write(
+        _markerKey('currentAccountId'),
+        'corrupt',
+      );
+
+      late ProviderContainer container;
+      final store = AccountStore(
+        LinuxKeyringStore(
+          keyring: keyring,
+          files: FileKeyValueStore(dir),
+          onFallback: (notice) => container
+              .read(keyringFallbackNoticeProvider.notifier)
+              .report(notice),
+        ),
+      );
+      container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(currentAccountProvider.notifier).restore();
+
+      expect(container.read(currentAccountProvider), isNull);
+      expect(
+        container.read(keyringFallbackNoticeProvider),
+        KeyringFallbackNotice.corruptProfileData,
+      );
+    });
 
     test('uses the file store when no Secret Service is reachable', () async {
       final keyring = _FakeKeyring(reachable: false);
@@ -586,6 +667,29 @@ void main() {
       },
       skip: Platform.isWindows,
     );
+
+    test('a failed chmod is logged and stays non-fatal', () async {
+      final logged = _captureDebugPrint();
+      final files = FileKeyValueStore(
+        dir,
+        runProcess: (executable, arguments) async =>
+            ProcessResult(0, 1, '', 'permission denied'),
+      );
+      final store = AccountStore(
+        LinuxKeyringStore(
+          keyring: _FakeKeyring(reachable: false),
+          files: files,
+        ),
+      );
+
+      await store.save([_userAccount('a', 'a-token')]);
+
+      expect(_fileExists(dir, 'accounts'), isTrue);
+      expect(
+        logged.join('\n'),
+        contains('FileKeyValueStore chmod failed: ProcessException(1)'),
+      );
+    }, skip: Platform.isWindows);
 
     test('moves file values into the keyring on the first launch', () async {
       final files = FileKeyValueStore(dir);
@@ -1192,7 +1296,7 @@ void main() {
     );
 
     test(
-      'a malformed staged account merge reports file storage fallback',
+      'a malformed staged account merge reports corrupt profile data',
       () async {
         final keyring = _FakeKeyring();
         await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
@@ -1207,8 +1311,52 @@ void main() {
         final recovering = _launch(keyring, dir, onFallback: notices.add);
 
         expect(_tokens(await recovering.load()), ['c-token']);
-        expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
+        expect(notices, contains(KeyringFallbackNotice.corruptProfileData));
+        expect(notices, isNot(contains(KeyringFallbackNotice.usingFileStorage)));
         expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+      },
+    );
+
+    test(
+      'a stale staged removal record that cannot be cleared keeps a replace-marked account closed',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.markRemovalFailed(account.id);
+        await seed.writeCurrentId(account.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accounts', jsonEncode([account.toJson()]));
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write(
+          'staged.accountRemovalFailures',
+          'accountRemovalFailures',
+        );
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              files,
+              failDelete: {'staged.accountRemovalFailures'},
+            ),
+          ),
+        );
+        final container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+        await expectLater(
+          container.read(accountsProvider.future),
+          throwsStateError,
+        );
+
+        expect(container.read(currentAccountProvider), isNull);
+        expect(_fileExists(dir, 'staged.accountRemovalFailures'), isTrue);
+        expect(await files.read(_markerKey('accounts')), 'replace');
       },
     );
 
@@ -2031,7 +2179,10 @@ void main() {
         );
 
         keyring.reachable = true;
-        await expectLater(_launch(keyring, dir).load(), throwsFormatException);
+        await expectLater(
+          _launch(keyring, dir).load(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
         expect(keyring.data['accounts'], contains('a-token'));
         expect(await FileKeyValueStore(dir).read(_markerKey('accounts')), '');
       },
@@ -2320,6 +2471,35 @@ void main() {
           'a-token',
           'c-token',
         ]);
+      },
+    );
+
+    test(
+      'a failed marker write and failed file rollback serve the previous value this launch',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        final oldAccount = _userAccount('a', 'old-token');
+        await inner.write('accounts', jsonEncode([oldAccount.toJson()]));
+        await inner.write(_markerKey('accounts'), 'replace');
+        final notices = <KeyringFallbackNotice>[];
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(reachable: false),
+            files: _FailMarkerAndRestoreFiles(inner, _markerKey('accounts')),
+            onFallback: notices.add,
+          ),
+        );
+
+        await expectLater(
+          store.save([_userAccount('a', 'new-token')]),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        expect(_tokens(await store.load()), ['old-token']);
+        expect(
+          notices,
+          contains(KeyringFallbackNotice.profileStorageUnavailable),
+        );
       },
     );
 
@@ -2621,7 +2801,7 @@ void main() {
         final keyring = _FakeKeyring();
         final original = _userAccount('a', 'a-token');
         final expired = _userAccount('c', 'c-token');
-        final seed = _launch(keyring, dir);
+        final seed = _launchLocked(keyring, dir);
         await seed.save([original]);
         await seed.writeCurrentId(original.id);
 
@@ -2629,7 +2809,7 @@ void main() {
         final lifecycle = AccountCacheLifecycle();
         final outage = ProviderContainer(
           overrides: [
-            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            accountStoreProvider.overrideWithValue(_launchLocked(keyring, dir)),
             cacheLifecycleProvider.overrideWithValue(lifecycle),
           ],
         );
@@ -2645,7 +2825,7 @@ void main() {
         keyring.reachable = true;
         final recovered = ProviderContainer(
           overrides: [
-            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            accountStoreProvider.overrideWithValue(_launchLocked(keyring, dir)),
           ],
         );
         addTearDown(recovered.dispose);

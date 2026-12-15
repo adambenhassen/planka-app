@@ -22,6 +22,7 @@ class KeyringFallbackBanner extends ConsumerWidget {
         l10n.noticeProfileStorageUnavailable,
       KeyringFallbackNotice.savedAccountsUnavailable =>
         l10n.noticeSavedAccountsUnavailable,
+      KeyringFallbackNotice.corruptProfileData => l10n.noticeCorruptProfileData,
     };
 
     return Column(

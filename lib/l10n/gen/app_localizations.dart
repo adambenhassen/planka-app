@@ -292,6 +292,12 @@ abstract class AppLocalizations {
   /// **'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.'**
   String get noticeSavedAccountsUnavailable;
 
+  /// Persistent banner explaining that corrupted profile data prevented saved accounts from opening and directs the user to sign in
+  ///
+  /// In en, this message translates to:
+  /// **'Saved profile data is corrupt. No saved account was opened. Sign in again to continue.'**
+  String get noticeCorruptProfileData;
+
   /// Subtitle under the app name on the login screen
   ///
   /// In en, this message translates to:
@@ -1345,11 +1351,10 @@ abstract class AppLocalizations {
   /// Body of the saved-account removal confirmation
   ///
   /// In en, this message translates to:
-  /// **'Remove "{name}"? Its local data will be deleted from this device.'**
+  /// **'Remove \"{name}\"? Its local data will be deleted from this device.'**
   String accountRemoveMessage(String name);
 
-  /// Fixed warning shown when local account removal succeeds but remote
-  /// revocation fails
+  /// Fixed warning shown when local account removal succeeds but remote revocation fails
   ///
   /// In en, this message translates to:
   /// **'The account was removed locally, but its remote session may remain usable until server expiry or administrator revocation.'**

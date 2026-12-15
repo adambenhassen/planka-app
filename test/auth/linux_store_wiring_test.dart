@@ -101,6 +101,26 @@ void main() {
   });
 
   test(
+    'the provider platform selector keeps the Linux keyring branch',
+    () async {
+      final home = await Directory.systemTemp.createTemp('planka_wiring_home');
+      addTearDown(() => home.deleteSync(recursive: true));
+      final keyring = _RecordingKeyring();
+      final storage = accountKeyValueStoreForPlatform(
+        isMobile: false,
+        isLinux: true,
+        environment: {'HOME': home.path},
+        keyring: keyring,
+      );
+
+      await AccountStore(storage).save([_account()]);
+
+      expect(storage, isA<ProfileLockedStore>());
+      expect(keyring.data['accounts'], contains('wiring-token'));
+    },
+  );
+
+  test(
     'with no HOME, Linux uses the no-home store and refuses to save',
     () async {
       expect(linuxKeyValueStoreFor({}), isA<NoHomeKeyValueStore>());

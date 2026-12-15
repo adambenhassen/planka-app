@@ -77,6 +77,32 @@ void main() {
     expect(find.text(l10n.noticeSavedAccountsUnavailable), findsOneWidget);
   });
 
+  testWidgets(
+    'corrupt profile state explains that the user can sign in again',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.corruptProfileData);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: KeyringFallbackBanner(child: const Scaffold()),
+          ),
+        ),
+      );
+
+      final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+      expect(find.text(l10n.noticeCorruptProfileData), findsOneWidget);
+      expect(find.textContaining('Sign in again'), findsOneWidget);
+    },
+  );
+
   testWidgets('profile and saved account failures explain how to recover', (
     tester,
   ) async {

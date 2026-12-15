@@ -136,6 +136,10 @@
   "@noticeSavedAccountsUnavailable": {
     "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts"
   },
+  "noticeCorruptProfileData": "Saved profile data is corrupt. No saved account was opened. Sign in again to continue.",
+  "@noticeCorruptProfileData": {
+    "description": "Persistent banner explaining that corrupted profile data prevented saved accounts from opening and directs the user to sign in"
+  },
 
   "loginSubtitle": "Sign in to your server",
   "@loginSubtitle": {

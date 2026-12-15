@@ -17,17 +17,35 @@ final accountStoreProvider = Provider<AccountStore>((ref) {
   // unsigned locally, so the keychain is unavailable there (errSecMissingEntitlement);
   // fall back to an owner-only file under the app's home dir instead. Linux
   // uses the Secret Service keyring whenever one is reachable.
-  final SecureKeyValueStore store = (Platform.isAndroid || Platform.isIOS)
-      ? const FlutterSecureKeyValueStore()
-      : Platform.isLinux
-      ? linuxKeyValueStoreFor(
-          Platform.environment,
-          onFallback: (notice) =>
-              ref.read(keyringFallbackNoticeProvider.notifier).report(notice),
-        )
-      : desktopKeyValueStoreFor(Platform.environment);
+  final SecureKeyValueStore store = accountKeyValueStoreForPlatform(
+    isMobile: Platform.isAndroid || Platform.isIOS,
+    isLinux: Platform.isLinux,
+    environment: Platform.environment,
+    onFallback: (notice) =>
+        ref.read(keyringFallbackNoticeProvider.notifier).report(notice),
+  );
   return AccountStore(store);
 });
+
+/// Selects the account store for the current platform. Platform flags are
+/// parameters so the Linux wiring can be verified without changing the host.
+SecureKeyValueStore accountKeyValueStoreForPlatform({
+  required bool isMobile,
+  required bool isLinux,
+  required Map<String, String> environment,
+  SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
+  KeyringFallbackCallback? onFallback,
+}) {
+  if (isMobile) return keyring;
+  if (isLinux) {
+    return linuxKeyValueStoreFor(
+      environment,
+      keyring: keyring,
+      onFallback: onFallback,
+    );
+  }
+  return desktopKeyValueStoreFor(environment);
+}
 
 final keyringFallbackNoticeProvider =
     NotifierProvider<KeyringFallbackNoticeNotifier, KeyringFallbackNotice?>(
@@ -39,6 +57,11 @@ class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
   KeyringFallbackNotice? build() => null;
 
   void report(KeyringFallbackNotice notice) {
+    if (state == KeyringFallbackNotice.corruptProfileData) return;
+    if (notice == KeyringFallbackNotice.corruptProfileData) {
+      state = notice;
+      return;
+    }
     if (state == KeyringFallbackNotice.savedAccountsUnavailable) return;
     if (state == KeyringFallbackNotice.profileStorageUnavailable &&
         notice == KeyringFallbackNotice.usingFileStorage) {
@@ -141,8 +164,24 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   @override
   Future<List<Account>> build() async {
     final store = ref.read(accountStoreProvider);
-    final accounts = await store.load();
-    final removalIntents = await store.loadRemovalFailures();
+    final List<Account> accounts;
+    try {
+      accounts = await store.load();
+    } on CorruptProfileStateException {
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.corruptProfileData);
+      return [];
+    }
+    final Set<String> removalIntents;
+    try {
+      removalIntents = await store.loadRemovalFailures();
+    } on CorruptProfileStateException {
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.corruptProfileData);
+      return [];
+    }
     final lifecycle = ref.read(cacheLifecycleProvider);
     for (final accountId in removalIntents) {
       lifecycle.restoreRemovalFailure(accountId);
@@ -167,6 +206,8 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   Future<void> removeExpired(Account expected) =>
       _serializeMutation(() async {
+        final store = ref.read(accountStoreProvider);
+        if (!store.shouldPruneExpiredAccounts) return;
         final current = await future;
         final list = current
             .where(
@@ -175,7 +216,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
             )
             .toList();
         if (list.length == current.length) return;
-        await ref.read(accountStoreProvider).save(list);
+        await store.save(list);
         state = AsyncData(list);
       });
 
@@ -315,7 +356,15 @@ class CurrentAccountNotifier extends Notifier<Account?> {
 
   Future<void> restore() async {
     final store = ref.read(accountStoreProvider);
-    final id = await store.readCurrentId();
+    final String? id;
+    try {
+      id = await store.readCurrentId();
+    } on CorruptProfileStateException {
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.corruptProfileData);
+      return;
+    }
     if (id == null) return;
     final accounts = await ref.read(accountsProvider.future);
     final restored = accounts.where((a) => a.id == id).firstOrNull;

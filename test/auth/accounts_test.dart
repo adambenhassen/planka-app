@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file/file.dart' as file;
 import 'package:file/memory.dart' as file_memory;
+import 'package:flutter/foundation.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -396,6 +396,7 @@ void main() {
     expect(container.read(authExpiredProvider)?.id, account.id);
     expect(container.read(accountStateEpochProvider), epoch + 1);
     expect(evicted, [same(imageKey)]);
+    expect((await store.load()).single.token, account.token);
   });
 
   test('session expiry is visible before delayed current-id deletion', () async {
@@ -906,6 +907,57 @@ void main() {
 
   test('AccountStore load empty', () async {
     expect(await AccountStore(FakeStorage()).load(), isEmpty);
+  });
+
+  test('AccountStore logs corrupt JSON offsets without source text', () async {
+    final storage = FakeStorage()..data['accounts'] = '["raw-account-token"x';
+    final logged = <String>[];
+    final previous = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+    addTearDown(() => debugPrint = previous);
+
+    expect(await AccountStore(storage).load(), isEmpty);
+
+    final output = logged.join('\n');
+    expect(output, contains('FormatException at offset'));
+    expect(output, isNot(contains('raw-account-token')));
+  });
+
+  test('corrupt removal state closes restored sessions and allows sign-in', () async {
+    final saved = Account(
+      serverUrl: 'https://corrupt-removal.example',
+      token: 'saved-token',
+      userId: 'saved-user',
+      displayName: 'Saved',
+    );
+    final storage = FakeStorage()
+      ..data['accounts'] = jsonEncode([saved.toJson()])
+      ..data['accountRemovalFailures'] = '{corrupt-removal-state';
+    final store = AccountStore(storage);
+    final container = ProviderContainer(
+      overrides: [accountStoreProvider.overrideWithValue(store)],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(currentAccountProvider.notifier).restore();
+
+    expect(container.read(currentAccountProvider), isNull);
+    expect(await container.read(accountsProvider.future), isEmpty);
+    expect(
+      container.read(keyringFallbackNoticeProvider),
+      KeyringFallbackNotice.corruptProfileData,
+    );
+
+    final signedIn = Account(
+      serverUrl: saved.serverUrl,
+      token: 'new-token',
+      userId: 'new-user',
+      displayName: 'New',
+    );
+    await container.read(accountsProvider.notifier).upsert(signedIn);
+    await container.read(currentAccountProvider.notifier).select(signedIn);
+
+    expect(container.read(currentAccountProvider)?.id, signedIn.id);
   });
 
   test('failed removal-intent persistence leaves the account open', () async {
