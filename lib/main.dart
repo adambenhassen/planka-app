@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
+import 'attachment_copies.dart';
 import 'auth/accounts.dart';
 import 'auth/auth_providers.dart';
 import 'l10n/gen/app_localizations.dart';
@@ -17,6 +19,10 @@ import 'ui/theme/app_theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final container = ProviderContainer();
+  // Copies from earlier runs are removed in the background, so the first frame
+  // does not wait for them. prepare waits for this cleanup, so no attachment
+  // is downloaded before it finishes.
+  unawaited(purgeStaleCopiesAtLaunch(container));
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.
   final startupError = await restoreSession(
@@ -27,10 +33,9 @@ Future<void> main() async {
     runApp(StartupErrorApp(error: startupError));
     return;
   }
-  runApp(UncontrolledProviderScope(
-    container: container,
-    child: const PlankaApp(),
-  ));
+  runApp(
+    UncontrolledProviderScope(container: container, child: const PlankaApp()),
+  );
 }
 
 /// Runs [restore] and returns the error that keeps the app on the startup error
