@@ -966,7 +966,10 @@ void main() {
         final realDelete = legacySharedCacheEntryDelete;
         addTearDown(() => legacySharedCacheEntryDelete = realDelete);
         legacySharedCacheEntryDelete = (path) async {
-          if (path == imageIndex.path) {
+          if (p.equals(
+            await File(path).resolveSymbolicLinks(),
+            await imageIndex.resolveSymbolicLinks(),
+          )) {
             throw FileSystemException('delete denied', path);
           }
           await realDelete(path);
