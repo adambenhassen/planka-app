@@ -44,6 +44,7 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter test test/attachment_copies_test.dart
+      - run: flutter test test/ui/card_sheet_download_location_test.dart
 
   test-windows:
     runs-on: windows-latest

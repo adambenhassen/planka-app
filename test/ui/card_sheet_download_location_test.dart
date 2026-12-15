@@ -90,9 +90,11 @@ void main() {
     final tool = Directory(p.join(Directory.current.path, '.dart_tool'))
       ..createSync(recursive: true);
     final support = tool.createTempSync('planka-card-download-support');
+    final cache = tool.createTempSync('planka-card-download-cache');
     final tmp = Directory.systemTemp.createTempSync('planka-card-download-tmp');
     addTearDown(() {
       support.deleteSync(recursive: true);
+      cache.deleteSync(recursive: true);
       tmp.deleteSync(recursive: true);
     });
     final messenger =
@@ -102,7 +104,7 @@ void main() {
         'getTemporaryDirectory' => tmp.path,
         'getApplicationSupportDirectory' => support.path,
         // macOS keeps copies in the caches directory.
-        'getApplicationCacheDirectory' => support.path,
+        'getApplicationCacheDirectory' => cache.path,
         _ => null,
       };
     });
@@ -129,6 +131,7 @@ void main() {
           apiProvider.overrideWithValue(api),
         ],
         child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
@@ -159,6 +162,10 @@ void main() {
     final savedTo = api.savedTo;
     expect(savedTo, isNotNull);
     expect(p.isWithin(tmp.path, savedTo!), isFalse);
+    final expectedBase = Platform.isMacOS ? cache.path : support.path;
+    final rejectedBase = Platform.isMacOS ? support.path : cache.path;
+    expect(p.isWithin(expectedBase, savedTo), isTrue);
+    expect(p.isWithin(rejectedBase, savedTo), isFalse);
     expect(File(savedTo).readAsBytesSync(), [0x25, 0x50, 0x44, 0x46]);
     expect(FileStat.statSync(savedTo).mode & 0x1ff, 0x180); // 0o600
   }, skip: Platform.isWindows); // POSIX modes do not apply on Windows

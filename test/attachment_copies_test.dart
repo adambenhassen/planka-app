@@ -10,15 +10,31 @@ import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/attachment_copies.dart';
 
-// The lock holders below are child processes that take a POSIX fcntl lock.
-// Without python3 they cannot run, so those tests skip rather than error.
-final bool _python3Available = () {
-  try {
-    return Process.runSync('python3', ['--version']).exitCode == 0;
-  } on ProcessException {
-    return false;
+// The lock holders below are child Dart processes that take the same OS file
+// locks as the app, so the cross-process tests also run on Windows.
+String dartExecutable() {
+  final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  if (flutterRoot != null) {
+    final bundled = p.join(
+      flutterRoot,
+      'bin',
+      'cache',
+      'dart-sdk',
+      'bin',
+      Platform.isWindows ? 'dart.exe' : 'dart',
+    );
+    if (File(bundled).existsSync()) return bundled;
   }
-}();
+  return 'dart';
+}
+
+Future<Process> startLockHolder(String path) => Process.start(
+  dartExecutable(),
+  [
+    p.join(Directory.current.path, 'test', 'support', 'file_lock_holder.dart'),
+    path,
+  ],
+);
 
 // Simulates a concurrent launch. The first mkdir of [racedPath] is preceded by
 // another launch's mkdir of the same path, made with [mode], so this launch's
@@ -181,6 +197,43 @@ void main() {
     expect(File(path).existsSync(), isFalse);
     expect(Directory(p.dirname(path)).existsSync(), isFalse);
   });
+
+  test(
+    'purge reports failures from both support and fallback roots',
+    () async {
+      final primaryRoot = runRoot();
+      final primaryTarget = Directory(p.join(support.path, 'primary-target'))
+        ..createSync();
+      Link(primaryRoot.path).createSync(primaryTarget.path);
+      final fallback = Directory(p.join(support.path, 'fallback'))
+        ..createSync();
+      final fallbackRoot = Directory(
+        p.join(fallback.path, 'opened_attachments'),
+      );
+      final fallbackTarget = Directory(p.join(support.path, 'fallback-target'))
+        ..createSync();
+      Link(fallbackRoot.path).createSync(fallbackTarget.path);
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => fallback,
+      );
+
+      await expectLater(
+        copy.purgeStale(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains(primaryRoot.path), contains(fallbackRoot.path)),
+          ),
+        ),
+      );
+    },
+    skip: Platform.isWindows
+        ? 'symbolic link permissions vary on Windows'
+        : false,
+  );
 
   test('purge keeps copies of a run that is still alive', () async {
     final live = copies();
@@ -914,7 +967,13 @@ void main() {
           temporaryDirectory: () async => temp,
           fallbackSupportDirectory: (_) async => s.home,
         ).purgeRuns(),
-        throwsA(isA<FileSystemException>()),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains(s.parent.path),
+          ),
+        ),
       );
 
       expect(File(s.path).existsSync(), isTrue);
@@ -959,6 +1018,41 @@ void main() {
         fallbackSupportDirectory: (_) async =>
             Directory(p.join(support.path, 'home')),
       ).purgeStale();
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
+
+  test(
+    'creating a copies directory names a parent that became shared',
+    () async {
+      final parent = Directory(p.join(support.path, 'raced-parent'))
+        ..createSync();
+      final base = Directory(p.join(parent.path, 'data'));
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      var shared = false;
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => base,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => base,
+        ownerUid: (path) async {
+          if (path == parent.path && !shared) {
+            shared = true;
+            Process.runSync('chmod', ['777', parent.path]);
+          }
+          return me;
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(
+          isA<FileSystemException>()
+              .having((e) => e.message, 'message', contains(parent.path))
+              .having((e) => e.path, 'path', parent.path),
+        ),
+      );
     },
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
@@ -1116,6 +1210,36 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
+  test('a missing iOS backup plugin is reported as a file refusal', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final originalPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = originalPlatform);
+    const channel = MethodChannel('app.planka/envelope_cache_backup');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw MissingPluginException('plugin is unavailable'),
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+    );
+
+    await expectLater(
+      copy.prepare('a1', 'report.pdf'),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => e.message,
+          'message',
+          contains('could not be excluded from backup'),
+        ),
+      ),
+    );
+  });
+
   test(
     'a run whose chmod fails at creation leaves no partial run behind',
     () async {
@@ -1164,6 +1288,33 @@ void main() {
     }
     return logs;
   }
+
+  test(
+    'fallback selection logs the rejected support and selected base',
+    () async {
+      final shared = otherWritable('logged-shared');
+      final fallback = Directory(p.join(support.path, 'logged-fallback'))
+        ..createSync();
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => Directory(p.join(shared.path, 'data')),
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => fallback,
+      );
+      late String path;
+
+      final logs = await captureLogs(() async {
+        path = await copy.prepare('a1', 'report.pdf');
+        await copy.close();
+      });
+
+      expect(p.isWithin(fallback.path, path), isTrue);
+      expect(logs.join('\n'), contains('support base rejected'));
+      expect(logs.join('\n'), contains(shared.path));
+      expect(logs.join('\n'), contains('fallback base selected'));
+      expect(logs.join('\n'), contains(fallback.path));
+    },
+    skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
+  );
 
   test(
     'a partial run whose removal also fails still raises the creation error',
@@ -1373,7 +1524,13 @@ void main() {
 
       await expectLater(
         copy.prepare('a1', 'report.pdf'),
-        throwsA(isA<FileSystemException>()),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains(shared.path),
+          ),
+        ),
       );
       expect(shared.listSync(), isEmpty);
     },
@@ -1581,43 +1738,27 @@ void main() {
     expect(logs.join('\n'), contains('close failed'));
   });
 
-  test(
-    'purge skips a run whose real lock another process holds',
-    () async {
-      final stale = staleRun('locked');
-      // A child process takes the run's lock the way a live app does, and keeps
-      // it until stdin closes.
-      final holder = await Process.start('python3', [
-        '-c',
-        'import fcntl, sys\n'
-            'f = open(sys.argv[1], "w")\n'
-            'fcntl.lockf(f, fcntl.LOCK_EX)\n'
-            'print("locked", flush=True)\n'
-            'sys.stdin.read()\n',
-        p.join(stale.path, '.lock'),
-      ]);
-      addTearDown(holder.kill);
-      final locked = await holder.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .first;
-      expect(locked, 'locked');
+  test('purge skips a run whose real lock another process holds', () async {
+    final stale = staleRun('locked');
+    // A child process takes the run's lock the way a live app does, and keeps
+    // it until stdin closes.
+    final holder = await startLockHolder(p.join(stale.path, '.lock'));
+    addTearDown(holder.kill);
+    final locked = await holder.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .first;
+    expect(locked, 'locked');
 
-      await copies().purgeStale();
-      expect(stale.existsSync(), isTrue);
+    await copies().purgeStale();
+    expect(stale.existsSync(), isTrue);
 
-      await holder.stdin.close();
-      expect(await holder.exitCode, 0);
+    await holder.stdin.close();
+    expect(await holder.exitCode, 0);
 
-      await copies().purgeStale();
-      expect(stale.existsSync(), isFalse);
-    },
-    skip: Platform.isWindows
-        ? 'the child uses a POSIX fcntl lock'
-        : !_python3Available
-        ? 'needs python3 for the child process'
-        : false,
-  );
+    await copies().purgeStale();
+    expect(stale.existsSync(), isFalse);
+  });
 
   // A run another process has not finished publishing for a day is abandoned.
   // The mtime is set with touch -t, which GNU and BSD both accept.
@@ -1874,56 +2015,42 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
-  test(
-    'purge waits for a purge another process is running',
-    () async {
-      // A real file lock held by another process: the child takes an fcntl
-      // lock, the same kind the app takes, and releases it when stdin closes.
-      // The run purge takes the lock inside the copies root, so the holder must
-      // hold that one, not the one in the support directory.
-      runRoot().createSync(recursive: true);
-      final holder = await Process.start('python3', [
-        '-c',
-        'import fcntl, sys\n'
-            'f = open(sys.argv[1], "w")\n'
-            'fcntl.lockf(f, fcntl.LOCK_EX)\n'
-            'print("locked", flush=True)\n'
-            'sys.stdin.read()\n',
-        p.join(runRoot().path, '.attachment_purge.lock'),
-      ]);
-      addTearDown(holder.kill);
-      final locked = await holder.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .first;
-      expect(locked, 'locked');
+  test('purge waits for a purge another process is running', () async {
+    // A real file lock held by another process: the child takes the same kind
+    // of lock as the app and releases it when stdin closes.
+    // The run purge takes the lock inside the copies root, so the holder must
+    // hold that one, not the one in the support directory.
+    runRoot().createSync(recursive: true);
+    final holder = await startLockHolder(
+      p.join(runRoot().path, '.attachment_purge.lock'),
+    );
+    addTearDown(holder.kill);
+    final locked = await holder.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .first;
+    expect(locked, 'locked');
 
-      final stale = staleRun('contended');
-      final copy = copies();
-      var finished = false;
-      final purge = copy.purgeStale().then((_) => finished = true);
+    final stale = staleRun('contended');
+    final copy = copies();
+    var finished = false;
+    final purge = copy.purgeStale().then((_) => finished = true);
 
-      // Long enough that a purge which ignored the lock would have finished.
-      await Future<void>.delayed(const Duration(seconds: 2));
-      expect(finished, isFalse);
-      // The run is still there while another process holds the root's lock.
-      expect(stale.existsSync(), isTrue);
+    // Long enough that a purge which ignored the lock would have finished.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    expect(finished, isFalse);
+    // The run is still there while another process holds the root's lock.
+    expect(stale.existsSync(), isTrue);
 
-      await holder.stdin.close();
-      expect(await holder.exitCode, 0);
-      await purge;
+    await holder.stdin.close();
+    expect(await holder.exitCode, 0);
+    await purge;
 
-      expect(stale.existsSync(), isFalse);
-      final path = await copy.prepare('a1', 'report.pdf');
-      expect(File(path).existsSync(), isTrue);
-      await copy.close();
-    },
-    skip: Platform.isWindows
-        ? 'the child uses a POSIX fcntl lock'
-        : !_python3Available
-        ? 'needs python3 for the child process'
-        : false,
-  );
+    expect(stale.existsSync(), isFalse);
+    final path = await copy.prepare('a1', 'report.pdf');
+    expect(File(path).existsSync(), isTrue);
+    await copy.close();
+  });
 
   test(
     'two purges of the same stale run in one process do not fail each other',

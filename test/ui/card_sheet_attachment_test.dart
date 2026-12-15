@@ -128,6 +128,7 @@ void main() {
           apiProvider.overrideWithValue(api),
         ],
         child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
@@ -192,6 +193,7 @@ void main() {
           apiProvider.overrideWithValue(api),
         ],
         child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
@@ -206,15 +208,22 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.runAsync(() => tester.tap(find.text('report.pdf')));
+    FileSystemException? purgeFailure;
     await tester.runAsync(() async {
       try {
         await copies.purgeStale();
-      } on FileSystemException {
-        // Wait for the real filesystem refusal that the tap surfaces.
+      } on FileSystemException catch (error) {
+        purgeFailure = error;
       }
     });
     await tester.pumpAndSettle();
 
+    expect(purgeFailure, isNotNull);
+    expect(purgeFailure!.path, copiesFolder.path);
+    expect(
+      purgeFailure!.message,
+      contains('no private directory outside shared directories'),
+    );
     expect(find.textContaining(copiesFolder.path), findsOneWidget);
     expect(find.textContaining('owner-only'), findsOneWidget);
     expect(find.textContaining('restart the app'), findsOneWidget);
@@ -265,6 +274,7 @@ void main() {
           }),
         ],
         child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
@@ -329,6 +339,7 @@ void main() {
           }),
         ],
         child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Builder(

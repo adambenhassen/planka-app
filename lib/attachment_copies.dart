@@ -167,8 +167,12 @@ class AttachmentCopies {
       if (await FileSystemEntity.isLink(root.path)) {
         throw FileSystemException('copies root is a symbolic link', root.path);
       }
-      if (!await _isPrivate(root.path)) {
-        throw FileSystemException('copies root is not private', root.path);
+      final sharedPath = await _privateFailurePath(root.path);
+      if (sharedPath != null) {
+        throw FileSystemException(
+          'copies root is not private: $sharedPath',
+          sharedPath,
+        );
       }
     }
     return root;
@@ -183,13 +187,13 @@ class AttachmentCopies {
   /// there, so the purge fails with it, and [prepare] refuses until HOME is set,
   /// even when the support directory is private. Copy creation also names it
   /// when no private directory is left.
-  Future<({List<Directory> bases, Object? fallbackError})>
+  Future<({List<Directory> bases, FileSystemException? fallbackError})>
   _candidateBases() async {
     final support = await _supportDirectory();
     if (!_usesPosixModes()) return (bases: [support], fallbackError: null);
     final primary = Directory(await _resolvedPath(support.path));
     final bases = [primary];
-    Object? fallbackError;
+    FileSystemException? fallbackError;
     try {
       final fallback = await _fallbackSupportDirectory(support);
       final resolved = await _resolvedPath(fallback.path);
@@ -205,23 +209,52 @@ class AttachmentCopies {
   Future<List<Directory>> _requirePrivateBases() async {
     final candidates = await _candidateBases();
     final bases = <Directory>[];
-    for (final base in candidates.bases) {
-      if (!_usesPosixModes() || await _isPrivate(base.path)) bases.add(base);
+    final rejectedPaths = <String>[];
+    for (var index = 0; index < candidates.bases.length; index++) {
+      final base = candidates.bases[index];
+      final issuePath = _usesPosixModes()
+          ? await _privateFailurePath(base.path)
+          : null;
+      if (issuePath == null) {
+        bases.add(base);
+      } else {
+        rejectedPaths.add(issuePath);
+        if (index == 0) {
+          debugPrint(
+            'attachment copies support base rejected: '
+            '${redactDiagnostic(base.path)}; shared path: '
+            '${redactDiagnostic(issuePath)}',
+          );
+        }
+      }
     }
     if (bases.isEmpty) {
       final cause = candidates.fallbackError;
       // With a fallback failure, the cause is the thing to fix, not the support
       // folder: the message names it and carries no path to the support folder.
       if (cause != null) {
-        final reason = cause is FileSystemException ? cause.message : '$cause';
+        final namedPaths = rejectedPaths
+            .toSet()
+            .map(redactDiagnostic)
+            .join(', ');
+        final location = namedPaths.isEmpty ? '' : ' at $namedPaths';
         throw FileSystemException(
-          'The support folder is not private, and no fallback is available: '
-          '$reason',
+          'The support folder is not private$location, and no fallback is '
+          'available: '
+          '${cause.message}',
         );
       }
+      final paths = rejectedPaths.toSet().toList();
+      final namedPaths = paths.map(redactDiagnostic).join(', ');
       throw FileSystemException(
-        'no private directory outside shared directories',
-        (await _supportDirectory()).path,
+        'no private directory outside shared directories: $namedPaths',
+        paths.isEmpty ? null : paths.first,
+      );
+    }
+    if (bases.first.path != candidates.bases.first.path) {
+      debugPrint(
+        'attachment copies fallback base selected: '
+        '${redactDiagnostic(bases.first.path)}',
       );
     }
     return bases;
@@ -235,14 +268,15 @@ class AttachmentCopies {
   /// directory on its path is writable by other users, their group, or a user
   /// other than the owner and root. The temp directory itself is shared unless
   /// it is owner-only, as the per-user temp directory on macOS is.
-  Future<bool> _isPrivate(String path) async {
+  /// The first path that makes [path] unsafe, or null when it is private.
+  Future<String?> _privateFailurePath(String path) async {
     final resolved = await _resolvedPath(path);
-    if (await _isInAny(resolved, ['/tmp'])) return false;
+    if (await _isInAny(resolved, ['/tmp'])) return await _resolvedPath('/tmp');
     final temp = await _resolvedPath((await _temporaryDirectory()).path);
     if (p.equals(resolved, temp) || p.isWithin(temp, resolved)) {
-      if (!await _isOwnerOnly(temp)) return false;
+      if (!await _isOwnerOnly(temp)) return temp;
     }
-    return !await _hasOtherWritableAncestor(resolved);
+    return _otherWritableAncestor(resolved);
   }
 
   /// Whether [path] or one of its ancestors is writable by other users or their
@@ -251,16 +285,16 @@ class AttachmentCopies {
   /// read-only directory at any time. The sticky bit does not help: anyone can
   /// still create an entry in a sticky directory such as /var/tmp, so a path
   /// under it can be pre-created.
-  Future<bool> _hasOtherWritableAncestor(String path) async {
+  Future<String?> _otherWritableAncestor(String path) async {
     var dir = p.normalize(path);
     while (true) {
       final stat = await FileStat.stat(dir);
       if (stat.type != FileSystemEntityType.notFound) {
-        if ((stat.mode & (_otherWrite | _groupWrite)) != 0) return true;
-        if (!await _isTrustedOwner(dir)) return true;
+        if ((stat.mode & (_otherWrite | _groupWrite)) != 0) return dir;
+        if (!await _isTrustedOwner(dir)) return dir;
       }
       final parent = p.dirname(dir);
-      if (parent == dir) return false;
+      if (parent == dir) return null;
       dir = parent;
     }
   }
@@ -369,14 +403,24 @@ class AttachmentCopies {
     // an earlier launch cannot be seen, so they are not reported as removed.
     final candidates = await _candidateBases();
     Object? failure = candidates.fallbackError;
+    StackTrace? failureStackTrace;
     for (final base in candidates.bases) {
       try {
         await _purgeRoot(base);
-      } catch (e) {
-        failure ??= e;
+      } catch (e, stackTrace) {
+        if (failure == null) {
+          failure = e;
+          failureStackTrace = stackTrace;
+        } else {
+          _recordPurgeFailure(e, stackTrace);
+        }
       }
     }
-    if (failure != null) throw failure;
+    if (failure != null) {
+      final stackTrace = failureStackTrace;
+      if (stackTrace != null) Error.throwWithStackTrace(failure, stackTrace);
+      throw failure;
+    }
   });
 
   /// Purges the runs under the copies root in [base], if one exists. A root that
@@ -420,10 +464,11 @@ class AttachmentCopies {
   /// [base] itself. [base] is resolved again afterwards, and a different result
   /// fails the purge.
   Future<void> _makeBasePrivate(Directory base) async {
-    if (await _hasOtherWritableAncestor(p.dirname(base.path))) {
+    final sharedAncestor = await _otherWritableAncestor(p.dirname(base.path));
+    if (sharedAncestor != null) {
       throw FileSystemException(
-        'copies directory is under a shared directory',
-        base.path,
+        'copies directory is under a shared directory: $sharedAncestor',
+        sharedAncestor,
       );
     }
     if (!await _isOwnedByUser(base.path)) {
@@ -440,10 +485,11 @@ class AttachmentCopies {
         base.path,
       );
     }
-    if (!await _isPrivate(base.path)) {
+    final sharedPath = await _privateFailurePath(base.path);
+    if (sharedPath != null) {
       throw FileSystemException(
-        'copies directory is shared and cannot be made private',
-        base.path,
+        'copies directory is shared and cannot be made private: $sharedPath',
+        sharedPath,
       );
     }
   }
@@ -512,13 +558,13 @@ class AttachmentCopies {
   Future<void> purgeStale() => _staleScan ??= () async {
     try {
       await purgeRuns();
-    } catch (_) {
-      // Recorded in _purgeErrors by _queuePurge.
+    } catch (error, stackTrace) {
+      _recordPurgeFailure(error, stackTrace);
     }
     try {
       await purgeLegacy();
-    } catch (_) {
-      // Recorded in _purgeErrors by _queuePurge.
+    } catch (error, stackTrace) {
+      _recordPurgeFailure(error, stackTrace);
     }
     _throwIfPurgeFailed();
   }();
@@ -534,7 +580,7 @@ class AttachmentCopies {
     try {
       await purge();
     } catch (e, stackTrace) {
-      _purgeErrors.add((error: e, stackTrace: stackTrace));
+      _recordPurgeFailure(e, stackTrace);
       debugPrint(
         'attachment copies purge failed: ${redactDiagnostic(e)}\n'
         '${redactDiagnostic(stackTrace)}',
@@ -543,6 +589,11 @@ class AttachmentCopies {
     } finally {
       done.complete();
     }
+  }
+
+  void _recordPurgeFailure(Object error, StackTrace stackTrace) {
+    if (_purgeErrors.any((failure) => identical(failure.error, error))) return;
+    _purgeErrors.add((error: error, stackTrace: stackTrace));
   }
 
   /// Creates [dir] and any missing parent. On Linux and macOS each new directory
@@ -562,10 +613,11 @@ class AttachmentCopies {
       existing = Directory(p.dirname(existing.path));
     }
     if (missing.isEmpty) return;
-    if (await _hasOtherWritableAncestor(existing.path)) {
+    final sharedAncestor = await _otherWritableAncestor(existing.path);
+    if (sharedAncestor != null) {
       throw FileSystemException(
-        'copies directory is under a shared directory',
-        dir.path,
+        'copies directory is under a shared directory: $sharedAncestor',
+        sharedAncestor,
       );
     }
     for (final created in missing) {
@@ -867,6 +919,7 @@ class AttachmentCopies {
 
   /// Ends this run's hold on its copies, so a later purge may remove them. The
   /// process does the same on exit.
+  @visibleForTesting
   Future<void> close() async {
     final run = _run;
     _run = null;
@@ -910,7 +963,16 @@ class AttachmentCopies {
     final causes = _purgeErrors
         .map((failure) {
           final error = failure.error;
-          return error is FileSystemException ? error.message : '$error';
+          final message = error is FileSystemException
+              ? error.message
+              : '$error';
+          if (error is FileSystemException &&
+              error.path != null &&
+              error.path!.isNotEmpty &&
+              !message.contains(error.path!)) {
+            return '$message: ${error.path}';
+          }
+          return message;
         })
         .toSet()
         .join('; ');
@@ -939,9 +1001,9 @@ class AttachmentCopies {
   static String _oneComponent(String s) => s.replaceAll(RegExp(r'[/\\]'), '_');
 
   Future<Directory> _runDir() {
-    return _run ??= _createRun().catchError((Object e) {
+    return _run ??= _createRun().catchError((Object e, StackTrace stackTrace) {
       _run = null;
-      throw e;
+      Error.throwWithStackTrace(e, stackTrace);
     });
   }
 
@@ -974,8 +1036,8 @@ class AttachmentCopies {
       // this marker exists.
       await File(p.join(run.path, _readyName)).create();
     } catch (_) {
-      // A run without its marker is never purged, so a failed launch must not
-      // leave one behind. Removed here, before the error is raised.
+      // An unpublished run is not immediately eligible for purge, so a failed
+      // launch must not leave one behind. Remove it here before raising.
       _liveRuns.remove(run.path);
       try {
         if (lock != null) await _closeLock(lock);
@@ -985,8 +1047,8 @@ class AttachmentCopies {
       try {
         await _deleteEntry(run);
       } catch (deleteError) {
-        // The original error is the one to raise. A run left here is named in
-        // the log, since nothing would purge it.
+        // The original error is the one to raise. A leftover unpublished run is
+        // also named in the log; a later purge removes it once it is a day old.
         _logCleanupFailure(deleteError);
       }
       rethrow;
@@ -1011,16 +1073,25 @@ class AttachmentCopies {
         directory.path,
       );
     } on PlatformException catch (e) {
-      // The owner sees this message, so it names the step, not the raw error.
-      debugPrint(
-        'attachment copies backup exclusion failed: ${redactDiagnostic(e)}',
-      );
-      throw FileSystemException(
-        'Attachment copies could not be excluded from backup, so the attachment '
-        'was not opened',
-        directory.path,
-      );
+      throw _backupExclusionFailure(directory, e);
+    } on MissingPluginException catch (e) {
+      throw _backupExclusionFailure(directory, e);
     }
+  }
+
+  static FileSystemException _backupExclusionFailure(
+    Directory directory,
+    Object error,
+  ) {
+    // The owner sees this message, so it names the step, not the raw error.
+    debugPrint(
+      'attachment copies backup exclusion failed: ${redactDiagnostic(error)}',
+    );
+    return FileSystemException(
+      'Attachment copies could not be excluded from backup, so the attachment '
+      'was not opened',
+      directory.path,
+    );
   }
 
   /// The owner of [path] by its numeric user id. Dart's FileStat has no owner, so
