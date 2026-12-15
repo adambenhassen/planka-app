@@ -726,6 +726,29 @@ void main() {
     },
   );
 
+  test('purge continues through exited runs after one delete fails', () async {
+    staleRun('delete-first');
+    staleRun('delete-second');
+    final attempted = <String>[];
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (entry) async {
+        attempted.add(entry.path);
+        if (attempted.length == 1) {
+          throw FileSystemException('delete denied', entry.path);
+        }
+        await entry.delete(recursive: entry is Directory);
+      },
+    );
+
+    await expectLater(copy.purgeRuns(), throwsA(isA<FileSystemException>()));
+
+    expect(attempted, hasLength(2));
+    expect(Directory(attempted.first).existsSync(), isTrue);
+    expect(Directory(attempted.last).existsSync(), isFalse);
+  });
+
   test(
     'a support directory redirected into the shared temp dir is not used',
     () async {
@@ -1782,21 +1805,69 @@ void main() {
       ..writeAsStringSync('first');
     final second = File(p.join(temp.path, 'planka-8176-second.pdf'))
       ..writeAsStringSync('second');
-    final failure = FileSystemException('delete denied', first.path);
+    String? failedPath;
     final copy = AttachmentCopies.forTesting(
       supportDirectory: () async => support,
       temporaryDirectory: () async => temp,
       deleteEntry: (entry) async {
-        if (entry.path == first.path) throw failure;
+        if (failedPath == null) {
+          failedPath = entry.path;
+          throw FileSystemException('delete denied', entry.path);
+        }
         await entry.delete();
       },
     );
 
-    await expectLater(copy.purgeLegacy(), throwsA(same(failure)));
+    await expectLater(copy.purgeLegacy(), throwsA(isA<FileSystemException>()));
 
-    expect(first.existsSync(), isTrue);
-    expect(second.existsSync(), isFalse);
+    expect(failedPath, isNotNull);
+    expect(File(failedPath!).existsSync(), isTrue);
+    final other = failedPath == first.path ? second : first;
+    expect(other.existsSync(), isFalse);
   });
+
+  test(
+    'legacy purge continues after an owner lookup failure',
+    () async {
+      final first = File(p.join(temp.path, 'planka-8177-first.pdf'))
+        ..writeAsStringSync('first');
+      final second = File(p.join(temp.path, 'planka-8178-second.pdf'))
+        ..writeAsStringSync('second');
+      final me = int.parse(
+        Process.runSync('id', ['-u']).stdout.toString().trim(),
+      );
+      String? failedPath;
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        ownerUid: (path) async {
+          if (failedPath == null &&
+              (path == first.path || path == second.path)) {
+            failedPath = path;
+            throw FileSystemException('could not read owner', path);
+          }
+          return me;
+        },
+      );
+
+      await expectLater(
+        copy.purgeLegacy(),
+        throwsA(
+          isA<FileSystemException>().having(
+            (error) => error.message,
+            'message',
+            'could not read owner',
+          ),
+        ),
+      );
+
+      expect(failedPath, isNotNull);
+      expect(File(failedPath!).existsSync(), isTrue);
+      final other = failedPath == first.path ? second : first;
+      expect(other.existsSync(), isFalse);
+    },
+    skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
+  );
 
   test(
     'copies are refused when neither support nor fallback directory is private',
@@ -2617,10 +2688,12 @@ void main() {
   });
 
   test(
-    'a missing mkdir executable is reported as a file error',
+    'legacy copies are removed when the mkdir executable is missing',
     () async {
       final sharedSupport = Directory(p.join(support.path, 'shared'))
         ..createSync();
+      final legacy = File(p.join(temp.path, 'planka-8179-report.pdf'))
+        ..writeAsStringSync('pdf');
       Process.runSync('chmod', ['770', sharedSupport.path]);
       final copy = AttachmentCopies.forTesting(
         supportDirectory: () async => sharedSupport,
@@ -2645,6 +2718,7 @@ void main() {
           ),
         ),
       );
+      expect(legacy.existsSync(), isFalse);
     },
     skip: Platform.isLinux || Platform.isMacOS
         ? false

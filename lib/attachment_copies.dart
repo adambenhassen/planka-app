@@ -33,6 +33,11 @@ class AttachmentCopiesRefusal extends FileSystemException {
   final AttachmentCopiesRefusalReason reason;
 }
 
+class _AttachmentCopiesRootChanged extends FileSystemException {
+  _AttachmentCopiesRootChanged(String path)
+    : super('copies root changed during the purge', path);
+}
+
 final _attachmentPathPattern = RegExp(
   r"""(?<![:\w])(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/]|~/|/)[^\s'"()<>]+""",
 );
@@ -664,28 +669,32 @@ class AttachmentCopies {
   /// it is touched.
   Future<void> _assertUnchanged(Directory root, String expected) async {
     if (await Directory(root.path).resolveSymbolicLinks() != expected) {
-      throw FileSystemException(
-        'copies root changed during the purge',
-        root.path,
-      );
+      throw _AttachmentCopiesRootChanged(root.path);
     }
   }
 
   /// Removes the legacy copies in the temp directory. The scan runs once per
   /// instance; [prepare] waits for it, and starts it if no caller has, so no
   /// copy is created before it finishes. If no private destination can be
-  /// selected, the ownership-checked scan still runs before that failure is
-  /// reported. A failed scan blocks new copies, as a failed [purgeRuns] does.
+  /// selected or its purge lock cannot be set up, the ownership-checked scan
+  /// still runs before that failure is reported. A failed scan blocks new
+  /// copies, as a failed [purgeRuns] does.
   Future<void> purgeLegacy() => _legacyScan ??= _queuePurge(() async {
-    final Directory base;
+    var scanStarted = false;
+    Future<void> scan() {
+      scanStarted = true;
+      return _purgeLegacy();
+    }
+
     try {
-      base = await _baseDirectory();
+      final base = await _baseDirectory();
+      await _underLock(base, scan);
     } catch (error, stackTrace) {
+      if (scanStarted) rethrow;
       _recordPurgeFailure(error, stackTrace);
       await _purgeLegacy();
       Error.throwWithStackTrace(error, stackTrace);
     }
-    await _underLock(base, _purgeLegacy);
   });
 
   /// Both purges, in order: the run copies, then the legacy copies. Started
@@ -835,122 +844,153 @@ class AttachmentCopies {
   /// regular file this user owns, cannot be removed safely. Those are counted
   /// and reported after the rest are purged, so they are never left without a
   /// notice. A run still being created, or held by a live instance, is expected
-  /// and is left alone.
+  /// and is left alone. A failed check or removal is reported after the other
+  /// runs are checked under this verified root lock.
   Future<void> _purgeRunsIn(Directory root, String expected) async {
     final unremovable = <String>[];
+    Object? failure;
+    StackTrace? failureStackTrace;
+    void recordFailure(Object error, StackTrace stackTrace) {
+      _recordPurgeFailure(error, stackTrace);
+      failure ??= error;
+      failureStackTrace ??= stackTrace;
+    }
+
     // Listed without following links: a link is never taken for a run.
     final entries = await root.list(followLinks: false).toList();
     for (final entry in entries) {
       await _assertUnchanged(root, expected);
-      // A link in the root is never followed, and it is reported, not ignored.
-      if (entry is Link) {
-        _logSkipped('run entry is a symbolic link', entry.path);
-        unremovable.add(entry.path);
-        continue;
-      }
-      if (entry is! Directory) continue;
-      // Only names this app gives its runs are touched. An unrelated folder under
-      // the copies root is left alone, whatever its age or contents.
-      final name = p.basename(entry.path);
-      final removing = _removingRunName.hasMatch(name);
-      if (!removing && !_runName.hasMatch(name)) continue;
-      // A run another user created is not ours to remove. A run that vanished
-      // since the listing is skipped; a failed lookup on one still there is not.
-      if (_usesPosixModes()) {
-        final owned = await _unlessGone(
-          entry.path,
-          () => _isOwnedByUser(entry.path),
-        );
-        if (owned == null) continue;
-        if (!owned) {
-          _logSkipped('run is not owned', entry.path);
+      try {
+        // A link in the root is never followed, and it is reported, not ignored.
+        if (entry is Link) {
+          _logSkipped('run entry is a symbolic link', entry.path);
           unremovable.add(entry.path);
           continue;
         }
-        final restricted = await _unlessGone(entry.path, () async {
-          await _restrictOwnedDirectory(entry.path);
-          return true;
-        });
-        if (restricted == null) continue;
-      }
-      // A run renamed by an earlier purge, whose delete was cut short. It was
-      // unlocked when it was renamed, and nothing else is created under this
-      // name, so it is removed as it is.
-      if (removing) {
-        if (await _isOwnTree(entry)) {
-          await _deleteRun(entry);
-        } else {
-          _logSkipped('run is not owned or contains a link', entry.path);
-          unremovable.add(entry.path);
+        if (entry is! Directory) continue;
+        // Only names this app gives its runs are touched. An unrelated folder under
+        // the copies root is left alone, whatever its age or contents.
+        final name = p.basename(entry.path);
+        final removing = _removingRunName.hasMatch(name);
+        if (!removing && !_runName.hasMatch(name)) continue;
+        // A run another user created is not ours to remove. A run that vanished
+        // since the listing is skipped; a failed lookup on one still there is not.
+        if (_usesPosixModes()) {
+          final owned = await _unlessGone(
+            entry.path,
+            () => _isOwnedByUser(entry.path),
+          );
+          if (owned == null) continue;
+          if (!owned) {
+            _logSkipped('run is not owned', entry.path);
+            unremovable.add(entry.path);
+            continue;
+          }
+          final restricted = await _unlessGone(entry.path, () async {
+            await _restrictOwnedDirectory(entry.path);
+            return true;
+          });
+          if (restricted == null) continue;
         }
-        continue;
-      }
-      // Checked before the live set: a run registers itself in that set before
-      // it is published, so a published run is always in one of them. No marker
-      // means the run is being created now, or a launch stopped before it could
-      // publish it. Creating a run takes moments, so a run unchanged for a day
-      // is the second case: it is removed rather than left to pile up.
-      final readyPath = p.join(entry.path, _readyName);
-      if (await _typeOf(readyPath) == FileSystemEntityType.notFound) {
-        // A run that vanished since the listing is not an old run, so it is
-        // skipped; a run that is old but holds a link is reported.
-        if (await entry.exists() &&
-            await _unchangedFor(entry.path, _unpublishedRunAge)) {
+        // A run renamed by an earlier purge, whose delete was cut short. It was
+        // unlocked when it was renamed, and nothing else is created under this
+        // name, so it is removed as it is.
+        if (removing) {
           if (await _isOwnTree(entry)) {
-            await _removeRun(entry, root, expected);
+            await _deleteRun(entry);
           } else {
             _logSkipped('run is not owned or contains a link', entry.path);
             unremovable.add(entry.path);
           }
-        }
-        continue;
-      }
-      if (!await _isOwnRegularFile(readyPath)) {
-        _logSkipped('run marker is not owned', entry.path);
-        unremovable.add(entry.path);
-        continue;
-      }
-      if (_liveRuns.containsKey(entry.path)) continue;
-      if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) {
-        _logSkipped('run lock is not owned', entry.path);
-        unremovable.add(entry.path);
-        continue;
-      }
-      if (!await _isOwnTree(entry)) {
-        _logSkipped('run is not owned or contains a link', entry.path);
-        unremovable.add(entry.path);
-        continue;
-      }
-      final lock = await File(
-        p.join(entry.path, _lockName),
-      ).open(mode: FileMode.append);
-      try {
-        await _lockExclusive(lock);
-      } catch (e) {
-        try {
-          await _closeLock(lock);
-        } catch (closeError) {
-          _logCleanupFailure(closeError);
-        }
-        // Another running instance holds the lock, so its copies stay. Any
-        // other failure stops the purge, so stale copies are never left behind
-        // without a notice.
-        if (e is FileSystemException && _isLockContention(e)) {
-          _logSkipped('run is still locked', entry.path);
           continue;
         }
+        // Checked before the live set: a run registers itself in that set before
+        // it is published, so a published run is always in one of them. No marker
+        // means the run is being created now, or a launch stopped before it could
+        // publish it. Creating a run takes moments, so a run unchanged for a day
+        // is the second case: it is removed rather than left to pile up.
+        final readyPath = p.join(entry.path, _readyName);
+        if (await _typeOf(readyPath) == FileSystemEntityType.notFound) {
+          // A run that vanished since the listing is not an old run, so it is
+          // skipped; a run that is old but holds a link is reported.
+          if (await entry.exists() &&
+              await _unchangedFor(entry.path, _unpublishedRunAge)) {
+            if (await _isOwnTree(entry)) {
+              await _removeRun(entry, root, expected);
+            } else {
+              _logSkipped('run is not owned or contains a link', entry.path);
+              unremovable.add(entry.path);
+            }
+          }
+          continue;
+        }
+        if (!await _isOwnRegularFile(readyPath)) {
+          _logSkipped('run marker is not owned', entry.path);
+          unremovable.add(entry.path);
+          continue;
+        }
+        if (_liveRuns.containsKey(entry.path)) continue;
+        if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) {
+          _logSkipped('run lock is not owned', entry.path);
+          unremovable.add(entry.path);
+          continue;
+        }
+        if (!await _isOwnTree(entry)) {
+          _logSkipped('run is not owned or contains a link', entry.path);
+          unremovable.add(entry.path);
+          continue;
+        }
+        final lock = await File(
+          p.join(entry.path, _lockName),
+        ).open(mode: FileMode.append);
+        try {
+          await _lockExclusive(lock);
+        } catch (e) {
+          try {
+            await _closeLock(lock);
+          } catch (closeError) {
+            _logCleanupFailure(closeError);
+          }
+          // Another running instance holds the lock, so its copies stay. Other
+          // lock errors leave this run untouched and are reported after the
+          // remaining runs are checked.
+          if (e is FileSystemException && _isLockContention(e)) {
+            _logSkipped('run is still locked', entry.path);
+            continue;
+          }
+          rethrow;
+        }
+        await lock.close();
+        if (!await entry.exists()) continue;
+        await _removeRun(entry, root, expected);
+      } on _AttachmentCopiesRootChanged {
         rethrow;
+      } catch (error, stackTrace) {
+        await _assertUnchanged(root, expected);
+        if (error is FileSystemException) {
+          final failedPath = error.path == null || error.path!.isEmpty
+              ? entry.path
+              : error.path!;
+          if (await _typeOf(failedPath) == FileSystemEntityType.notFound) {
+            continue;
+          }
+        }
+        recordFailure(error, stackTrace);
       }
-      await lock.close();
-      if (!await entry.exists()) continue;
-      await _removeRun(entry, root, expected);
     }
+    await _assertUnchanged(root, expected);
     if (unremovable.isNotEmpty) {
-      throw FileSystemException(
-        'runs could not be removed: not owned by this user, or holding a link '
-        '(${unremovable.join(', ')})',
-        root.path,
+      recordFailure(
+        FileSystemException(
+          'runs could not be removed: not owned by this user, or holding a link '
+          '(${unremovable.join(', ')})',
+          root.path,
+        ),
+        StackTrace.current,
       );
+    }
+    if (failure != null) {
+      Error.throwWithStackTrace(failure!, failureStackTrace!);
     }
   }
 
@@ -1022,18 +1062,18 @@ class AttachmentCopies {
       // Unlinking needs write access to the directory, not ownership of the file.
       // A shared temp dir without the sticky bit lets this user delete another
       // user's copy, so ownership is checked before anything is removed.
-      if (_usesPosixModes()) {
-        final owned = await _unlessGone(
-          entry.path,
-          () => _isOwnRegularFile(entry.path),
-        );
-        if (owned == null) continue;
-        if (!owned) {
-          _logSkipped('legacy copy is not owned', entry.path);
-          continue;
-        }
-      }
       try {
+        if (_usesPosixModes()) {
+          final owned = await _unlessGone(
+            entry.path,
+            () => _isOwnRegularFile(entry.path),
+          );
+          if (owned == null) continue;
+          if (!owned) {
+            _logSkipped('legacy copy is not owned', entry.path);
+            continue;
+          }
+        }
         await _deleteEntry(entry);
       } catch (error, stackTrace) {
         if (error is FileSystemException) {
