@@ -528,5 +528,46 @@ void main() {
       );
       expect(outside.readAsStringSync(), 'not ours');
     });
+
+    test(
+      'a leaf symlink into shared storage migrates legacy board data',
+      () async {
+        if (!posix) return;
+        final linkedSupport = Directory(p.join(shared.path, 'linked-support'))
+          ..createSync();
+        final bucket = Directory(
+          p.join(linkedSupport.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        final board = File(p.join(bucket.path, 'board.json'))
+          ..writeAsStringSync('{"board":"kept"}');
+        final supportLink = Link(p.join(privateRoot.path, 'support-link'))
+          ..createSync(linkedSupport.path);
+
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => supportLink.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(p.join(privateRoot.path, 'private'));
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        final support = await cacheSupportDirectory();
+
+        final moved = File(
+          p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
+        );
+        expect(support.path, fallback.path);
+        expect(moved.readAsStringSync(), '{"board":"kept"}');
+        expect(bucket.existsSync(), isFalse);
+      },
+    );
   });
 }

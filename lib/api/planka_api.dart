@@ -768,6 +768,7 @@ class AccountImageCacheManager {
     final namespace = _plankaImageCacheNamespace(accountId);
     final storageFileSystem = fileSystem ?? LocalFileSystem();
     final accountFileSystem = _AccountDirectoryFileSystem(
+      storageFileSystem,
       () => _accountDirectory(
         namespace,
         directory,
@@ -2423,6 +2424,7 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
 
 class _AccountDirectoryFileSystem implements FileSystem {
   _AccountDirectoryFileSystem(
+    this._fileSystem,
     this._prepare,
     this._resolve,
     this._accountId,
@@ -2430,6 +2432,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
     this._generation,
   );
 
+  final file.FileSystem _fileSystem;
   final Future<file.Directory> Function() _prepare;
   final Future<file.Directory> Function() _resolve;
   Future<file.Directory>? _prepared;
@@ -2474,13 +2477,31 @@ class _AccountDirectoryFileSystem implements FileSystem {
       // rejection inside that catch instead of leaking an async error.
       canCreateDirectory = false;
     }
-    // Cache Manager awaits this call outside its save try/catch, so a failure
-    // raised here never settles the download. Preparing the namespace is
-    // therefore started here but reported by the write that awaits it. A closed
+    // Cache Manager awaits createFile outside its save try/catch, so path errors
+    // must be reported by the returned file's write readiness. Preparing the
+    // namespace is likewise reported by the write that awaits it. A closed
     // generation only resolves the path. Preparing it would recreate a
     // namespace that removal has purged, with the owner-only marker and chmod
     // in it.
-    final directory = await this.directory;
+    final file.Directory directory;
+    try {
+      directory = await this.directory;
+    } catch (error, stackTrace) {
+      // Cache Manager awaits createFile outside its save guard. Return a handle
+      // whose readiness fails when the writer opens it, inside that guard.
+      final directoryReady = Future<void>.error(error, stackTrace);
+      unawaited(
+        directoryReady.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      return _LifecycleFile(
+        _fileSystem,
+        _fileSystem.file(safeName) as io.File,
+        _lifecycle,
+        _accountId,
+        _generation,
+        directoryReady: directoryReady,
+      );
+    }
     final directoryReady = canCreateDirectory ? _ensureDirectory() : null;
     if (directoryReady != null) {
       unawaited(

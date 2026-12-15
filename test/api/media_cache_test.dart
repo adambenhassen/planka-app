@@ -2440,6 +2440,50 @@ void main() {
     },
   );
 
+  test(
+    'a failing cache base during file creation settles the image stream',
+    () async {
+      const account = 'https://planka.example#cache-base-failure';
+      const imageUrl = 'https://planka.example/attachments/71/cover.png';
+      final root = await createCacheTestRoot('media_base_failure');
+      addTearDown(() => root.delete(recursive: true));
+      final metadata = Directory(p.join(root.path, 'metadata'))
+        ..createSync(recursive: true);
+      var baseDirectoryCalls = 0;
+      final cache = AccountImageCacheManager(
+        cacheBaseDirectory: () async {
+          baseDirectoryCalls++;
+          if (baseDirectoryCalls > 1) {
+            throw StateError('cache base unavailable');
+          }
+          return root;
+        },
+        createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$namespace.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      addTearDown(() => debugPrint = realDebugPrint);
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+
+      await expectLater(
+        cache
+            .forAccount(account)
+            .getFileStream(imageUrl)
+            .toList()
+            .timeout(const Duration(seconds: 2)),
+        throwsA(isA<CacheOperationException>()),
+      );
+      expect(baseDirectoryCalls, 2);
+      expect(messages, contains(contains('cache getFileStream failed')));
+    },
+  );
+
   test('repeated denied downloads keep no descriptor or lease', () async {
     if (!Platform.isLinux) return;
     const account = 'https://planka.example#denied-downloads';

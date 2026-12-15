@@ -136,21 +136,28 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) =>
     );
 
 /// Moves the cache an earlier build left in the shared support directory [from]
-/// into [to]. Board roots move: each regular file owned by the current user is
-/// copied owner-only, unless the same file already exists in [to], and the old
-/// root is then removed. Image entries are removed. Links are removed and never
-/// followed, and nothing that is not owned by the current user is copied.
+/// into [to]. A symlink at [from] is resolved only when its target is also in
+/// shared temporary storage. Board roots move: each regular file owned by the
+/// current user is copied owner-only, unless the same file already exists in
+/// [to], and the old root is then removed. Image entries and links within the
+/// support tree are removed without following links.
 ///
 /// This never throws. An entry that cannot be moved or removed is logged, and
 /// the next launch tries it again. Startup is not blocked by it.
 Future<void> _migrateSharedSupport(Directory from, Directory to) async {
   try {
-    final type = await FileSystemEntity.type(from.path, followLinks: false);
+    final resolvedFrom = await _resolveLinks(from.path);
+    if (!await isSharedTemporaryLocation(resolvedFrom) ||
+        await _isSharedTemporaryRoot(resolvedFrom)) {
+      return;
+    }
+    final source = Directory(resolvedFrom);
+    final type = await FileSystemEntity.type(source.path, followLinks: false);
     if (type != FileSystemEntityType.directory) return;
     // Created owner-only here, so the directories beneath it are not made under
     // a base that was left at the default mode.
     await _createRestrictedDirectory(to.path);
-    final entries = await from.list(followLinks: false).toList();
+    final entries = await source.list(followLinks: false).toList();
     for (final entry in entries) {
       final name = p.basename(entry.path);
       try {
@@ -180,6 +187,13 @@ Future<void> _migrateSharedSupport(Directory from, Directory to) async {
       stackTrace: stackTrace,
     );
   }
+}
+
+Future<bool> _isSharedTemporaryRoot(String path) async {
+  for (final root in _sharedTemporaryRoots) {
+    if (p.equals(path, await _resolveLinks(root))) return true;
+  }
+  return false;
 }
 
 /// Name prefixes of the entries an earlier build wrote into the support
