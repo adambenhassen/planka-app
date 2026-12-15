@@ -325,9 +325,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   final _keyringReadValues = <String, String?>{};
   final _keyringReadKeys = <String>{};
 
-  /// Whether this launch has returned a non-empty account list from the
-  /// keyring. The startup probe alone does not count as serving accounts.
+  /// Whether this launch has served an account id that the keyring held at
+  /// startup. Legacy file accounts adopted during this launch do not count.
   var _servedKeyringAccounts = false;
+
+  /// Account ids from the launch probe let file-backed account lists tell
+  /// whether they still include accounts that came from the keyring.
+  final _probedKeyringAccountIds = <String>{};
 
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
@@ -440,7 +444,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     _flagged = await _readFlag();
     final probeKey = _AccountStorageKey.accounts.storageKey;
     try {
-      _rememberKeyringRead(probeKey, await _keyring.read(probeKey));
+      final probeValue = await _keyring.read(probeKey);
+      _rememberKeyringRead(probeKey, probeValue);
+      _rememberProbedKeyringAccounts(probeValue);
     } on PlatformException catch (e) {
       _reportKeyringFailure('probe', probeKey, e);
       return;
@@ -587,10 +593,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// verified and the marker is gone, a file that cannot be removed is left for
   /// the next launch, and this launch still reads the keyring copy.
   Future<bool> _restoreReplaced(String key, String? fileValue) async {
-    if (key == _AccountStorageKey.accounts.storageKey) {
-      // The replacement file may also carry the prior keyring list. If the
-      // preflight fails, removal-state reads must still fail closed.
-      _rememberKeyringAccounts(fileValue);
+    if (key == _AccountStorageKey.accounts.storageKey &&
+        _sharesProbedKeyringAccount(fileValue)) {
+      // Replacing a list that still contains a probed account requires the
+      // full removal state before startup can serve that account.
       await _verifyRemovalStateBeforeAccountsChange();
     }
     if (fileValue == null) {
@@ -682,7 +688,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final staged = await _files.read(_stagedKey(key)) != null;
     if (!staged && !await _stageMerge(key)) return false;
     final keyringSide = await _keyring.read(_preMergeKey(key));
-    if (storageKey == _AccountStorageKey.accounts) {
+    if (storageKey == _AccountStorageKey.accounts &&
+        _accountIds(keyringSide).isNotEmpty) {
       await _verifyRemovalStateBeforeAccountsChange();
     }
     final combined = _combine(storageKey, fileValue, keyringSide);
@@ -703,7 +710,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     _rememberKeyringRead(key, combined);
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
-    await _deleteQuietly(_keyring, _preMergeKey(key));
+    if (!await _deleteQuietly(_keyring, _preMergeKey(key))) {
+      // The main value is committed. Keep its verified read for this launch;
+      // the failed cleanup disables keyring use and the next launch retries it.
+      return true;
+    }
     await _deleteQuietly(_files, _stagedKey(key));
     return true;
   }
@@ -827,7 +838,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (_launchValues.containsKey(key)) return _launchValues[key];
     if (await _keyringReady()) {
       try {
-        final value = await _keyring.read(key);
+        final value = _keyringReadKeys.contains(key)
+            ? _keyringReadValues[key]
+            : await _keyring.read(key);
         _rememberKeyringRead(key, value);
         if (key == _AccountStorageKey.accounts.storageKey) {
           _rememberKeyringAccounts(value);
@@ -858,7 +871,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         kind != _replaceKind) {
       throw StateError('Account removal state unavailable');
     }
-    if (kind != null) return _files.read(key);
+    if (kind != null) {
+      final value = await _files.read(key);
+      if (key == _AccountStorageKey.accounts.storageKey) {
+        _rememberSharedKeyringAccounts(value);
+      }
+      return value;
+    }
     if (readThisLaunch) {
       final value = _keyringReadValues[key];
       if (key == _AccountStorageKey.accounts.storageKey) {
@@ -1005,20 +1024,46 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }
 
   void _rememberKeyringAccounts(String? value) {
-    if (value == null) {
-      _servedKeyringAccounts = false;
-      return;
-    }
     try {
-      final entries = jsonDecode(value) as List;
-      for (final entry in entries) {
-        Account.fromJson((entry as Map).cast<String, dynamic>());
-      }
-      _servedKeyringAccounts = entries.isNotEmpty;
+      _servedKeyringAccounts = _accountIds(
+        value,
+      ).any(_probedKeyringAccountIds.contains);
     } on Object catch (error) {
       _logFailure('account list read', 'accounts', error);
       _servedKeyringAccounts = false;
     }
+  }
+
+  void _rememberProbedKeyringAccounts(String? value) {
+    try {
+      _probedKeyringAccountIds
+        ..clear()
+        ..addAll(_accountIds(value));
+    } on Object catch (error) {
+      _probedKeyringAccountIds.clear();
+      _logFailure('account list read', 'accounts', error);
+    }
+  }
+
+  bool _sharesProbedKeyringAccount(String? value) =>
+      _accountIds(value).any(_probedKeyringAccountIds.contains);
+
+  void _rememberSharedKeyringAccounts(String? value) {
+    try {
+      if (_sharesProbedKeyringAccount(value)) _servedKeyringAccounts = true;
+    } on Object catch (error) {
+      _logFailure('account list read', 'accounts', error);
+    }
+  }
+
+  static Set<String> _accountIds(String? value) {
+    if (value == null) return {};
+    final decoded = jsonDecode(value);
+    if (decoded is! List) throw const FormatException('malformed account list');
+    return decoded.map((entry) {
+      if (entry is! Map) throw const FormatException('malformed account entry');
+      return Account.fromJson(entry.cast<String, dynamic>()).id;
+    }).toSet();
   }
 
   /// A marker created where none existed means no merge is in progress. A
@@ -1046,6 +1091,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<bool> _deleteQuietly(SecureKeyValueStore store, String key) async {
     try {
       await store.delete(key);
+      if (identical(store, _keyring) && await store.read(key) != null) {
+        _unverified('cleanup', key, 'value-still-present');
+        _keyringUnavailable = true;
+        _keyringActive = false;
+        onFallback?.call(KeyringFallbackNotice.usingFileStorage);
+        return false;
+      }
     } on PlatformException catch (e) {
       if (identical(store, _keyring)) {
         _reportKeyringFailure('cleanup', key, e);

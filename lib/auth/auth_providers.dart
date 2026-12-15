@@ -305,7 +305,15 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     if (id == null) return;
     final accounts = await ref.read(accountsProvider.future);
     final restored = accounts.where((a) => a.id == id).firstOrNull;
-    if (restored != null) await select(restored);
+    if (restored != null) {
+      await _enqueueSelection(
+        () => _selectNow(
+          restored,
+          invalidateState: true,
+          persistCurrentId: false,
+        ),
+      );
+    }
   }
 
   Future<void> select(Account? account, {bool invalidateState = true}) {
@@ -364,6 +372,7 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   Future<void> _selectNow(
     Account? account, {
     required bool invalidateState,
+    bool persistCurrentId = true,
     void Function()? beforePublish,
   }) async {
     final previous = state;
@@ -387,7 +396,7 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     beforePublish?.call();
     state = account;
     final store = ref.read(accountStoreProvider);
-    await store.writeCurrentId(account?.id);
+    if (persistCurrentId) await store.writeCurrentId(account?.id);
   }
 
   /// Completes login for an already-authenticated [api]: fetches the profile,

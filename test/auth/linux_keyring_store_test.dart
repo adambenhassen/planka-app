@@ -389,20 +389,44 @@ void main() {
       },
     );
 
-    test('a clean keyring launch performs no keyring mutations', () async {
-      final keyring = _FakeKeyring();
-      await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+    test(
+      'a clean keyring restore reuses reads and performs no mutations',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.writeCurrentId(account.id);
 
-      keyring.touched.clear();
-      expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        keyring.touched.clear();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(container.dispose);
+        await container.read(currentAccountProvider.notifier).restore();
 
-      expect(
-        keyring.touched.where(
-          (call) => call.startsWith('write ') || call.startsWith('delete '),
-        ),
-        isEmpty,
-      );
-    });
+        expect(container.read(currentAccountProvider)?.id, account.id);
+        for (final key in [
+          'accounts',
+          'accountRemovalFailures',
+          'currentAccountId',
+        ]) {
+          expect(
+            keyring.touched.where((call) => call == 'read $key'),
+            hasLength(1),
+            reason: '$key is read once after reconciliation',
+          );
+        }
+        expect(
+          keyring.touched.where(
+            (call) => call.startsWith('write ') || call.startsWith('delete '),
+          ),
+          isEmpty,
+        );
+      },
+    );
 
     test('a plugin failure reports when file storage takes over', () async {
       final notices = <KeyringFallbackNotice>[];
@@ -462,7 +486,7 @@ void main() {
         await store.read('accounts');
 
         keyring.failReads = true;
-        await expectLater(store.read('currentAccountId'), throwsStateError);
+        await expectLater(store.read('untracked'), throwsStateError);
         keyring.failReads = false;
 
         keyring.failWrites = true;
@@ -1785,6 +1809,56 @@ void main() {
     );
 
     test(
+      'a no-op pre-merge delete falls back until a restart removes the snapshot',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([_userAccount('c', 'c-token')]);
+        keyring.reachable = true;
+        keyring.noOpDeletes.add('accounts.premerge');
+
+        final firstNotices = <KeyringFallbackNotice>[];
+        expect(
+          _tokens(
+            await _launch(keyring, dir, onFallback: firstNotices.add).load(),
+          ),
+          ['a-token', 'c-token'],
+        );
+        expect(firstNotices, contains(KeyringFallbackNotice.usingFileStorage));
+        expect(keyring.data.containsKey('accounts.premerge'), isTrue);
+
+        final retryNotices = <KeyringFallbackNotice>[];
+        expect(
+          _tokens(
+            await _launch(keyring, dir, onFallback: retryNotices.add).load(),
+          ),
+          ['a-token', 'c-token'],
+        );
+        expect(retryNotices, contains(KeyringFallbackNotice.usingFileStorage));
+
+        keyring.noOpDeletes.clear();
+        final recoveredNotices = <KeyringFallbackNotice>[];
+        expect(
+          _tokens(
+            await _launch(
+              keyring,
+              dir,
+              onFallback: recoveredNotices.add,
+            ).load(),
+          ),
+          ['a-token', 'c-token'],
+        );
+        expect(keyring.data.containsKey('accounts.premerge'), isFalse);
+        expect(
+          recoveredNotices,
+          isNot(contains(KeyringFallbackNotice.usingFileStorage)),
+        );
+      },
+    );
+
+    test(
       'a failed leftover cleanup keeps the keyring inactive for the launch',
       () async {
         final keyring = _FakeKeyring();
@@ -2000,6 +2074,66 @@ void main() {
         expect(await _launch(keyring, dir).loadRemovalFailures(), {
           'https://keyring.example#u1',
         });
+      },
+    );
+
+    test(
+      'restore fails closed when leftover cleanup stops after probing a pending removal',
+      () async {
+        final keyring = _FakeKeyring();
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA]);
+        await seed.markRemovalFailed(accountA.id);
+        await seed.writeCurrentId(accountA.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write(
+          'accounts',
+          jsonEncode([accountA.toJson(), accountC.toJson()]),
+        );
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write('currentAccountId', accountA.id);
+        await files.write(_markerKey('currentAccountId'), 'replace');
+        await keyring.write('accounts.premerge', 'stale snapshot');
+        keyring.readsLeft = 1;
+
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await expectLater(
+          container.read(currentAccountProvider.notifier).restore(),
+          throwsStateError,
+        );
+        expect(container.read(currentAccountProvider), isNull);
+      },
+    );
+
+    test(
+      'restore keeps a legacy file session open when keyring removal state is unreadable',
+      () async {
+        final files = FileKeyValueStore(dir);
+        final account = _userAccount('legacy', 'legacy-token');
+        await AccountStore(files).save([account]);
+        await files.write('currentAccountId', account.id);
+        final keyring = _FakeKeyring()
+          ..unreadableKeys.add('accountRemovalFailures');
+
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, account.id);
       },
     );
 
