@@ -206,10 +206,17 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     try {
       path = await copies.prepare(a.id, a.name);
     } on FileSystemException catch (e) {
-      // The message is for the owner and names what to fix. The raw error, with
-      // its path, goes to the log only.
+      // The owner needs the location and the step that makes opening available.
       debugPrint('attachment copies refused: ${redactDiagnostic(e)}');
-      throw ApiException(null, e.message);
+      final refusedPath = e.path;
+      final location = refusedPath == null || refusedPath.isEmpty
+          ? ''
+          : '\nPath: $refusedPath';
+      final nextStep = refusedPath == null || refusedPath.isEmpty
+          ? 'Fix the cause above, then restart the app.'
+          : 'Check the named path and permissions, make the attachment copies '
+                'folder owner-only, then restart the app.';
+      throw ApiException(null, '${e.message}$location\n$nextStep');
     }
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',

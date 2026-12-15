@@ -1527,6 +1527,50 @@ void main() {
   });
 
   test(
+    'Windows lock violation is treated as contention',
+    () async {
+      final stale = staleRun('windows-held');
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        lockExclusive: (_) async => throw FileSystemException(
+          'lock failed',
+          '',
+          OSError('The file is locked', 33),
+        ),
+      );
+
+      await copy.purgeStale();
+
+      expect(stale.existsSync(), isTrue);
+    },
+    skip: Platform.isWindows ? false : 'Windows lock errno applies on Windows',
+  );
+
+  test('a close error does not replace a contended run lock error', () async {
+    final stale = staleRun('held-close-error');
+    var closeCalls = 0;
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      lockExclusive: (_) async => throw FileSystemException(
+        'lock failed',
+        '',
+        OSError('Resource temporarily unavailable', contendedErrno()),
+      ),
+      closeLock: (lock) async {
+        await lock.close();
+        closeCalls++;
+        if (closeCalls == 2) throw FileSystemException('close failed');
+      },
+    );
+    final logs = await captureLogs(copy.purgeStale);
+
+    expect(stale.existsSync(), isTrue);
+    expect(logs.join('\n'), contains('close failed'));
+  });
+
+  test(
     'purge skips a run whose real lock another process holds',
     () async {
       final stale = staleRun('locked');
@@ -2014,6 +2058,52 @@ void main() {
 
     final root = Directory(p.join(support.path, 'opened_attachments'));
     expect(root.existsSync() ? root.listSync() : <FileSystemEntity>[], isEmpty);
+  });
+
+  test(
+    'a missing mkdir executable is reported as a file error',
+    () async {
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        runProcess: (executable, arguments) async {
+          if (executable == 'mkdir') {
+            throw ProcessException(executable, arguments, 'no such program');
+          }
+          return Process.run(executable, arguments);
+        },
+      );
+
+      await expectLater(
+        copy.prepare('a1', 'report.pdf'),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('mkdir 700 failed'),
+          ),
+        ),
+      );
+    },
+    skip: Platform.isLinux || Platform.isMacOS
+        ? false
+        : 'POSIX modes apply only on Linux and macOS',
+  );
+
+  test('purge logs an unexpected cause with its stack trace', () async {
+    File(p.join(temp.path, 'planka-1-report.pdf')).writeAsStringSync('pdf');
+    final copy = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      deleteEntry: (_) async => throw StateError('unexpected purge failure'),
+    );
+
+    final logs = await captureLogs(() async {
+      await expectLater(copy.purgeStale(), throwsA(isA<FileSystemException>()));
+    });
+
+    expect(logs.join('\n'), contains('unexpected purge failure'));
+    expect(logs.join('\n'), contains('#0'));
   });
 
   test(

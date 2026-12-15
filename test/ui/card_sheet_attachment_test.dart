@@ -61,18 +61,6 @@ class _RecordingCopies extends AttachmentCopies {
   }
 }
 
-/// Refuses every copy, as when the earlier copies could not be removed.
-class _UnavailableCopies extends AttachmentCopies {
-  @override
-  Future<String> prepare(String id, String name) async {
-    throw const FileSystemException(
-      'Attachment copies could not be removed (x). Opening attachments '
-      'stays unavailable until the attachment copies folder is fixed and the '
-      'app is restarted.',
-    );
-  }
-}
-
 /// Records where the download was asked to write. By default it then fails, so
 /// the test never reaches the platform's default app. With [writeBytes] it writes
 /// a PDF header to the copy and succeeds, as a real download would.
@@ -168,6 +156,21 @@ void main() {
     addTearDown(tester.view.reset);
 
     final api = _DownloadRecorder();
+    final toolDirectory = Directory(
+      p.join(Directory.current.path, '.dart_tool'),
+    )..createSync(recursive: true);
+    final copiesFolder = toolDirectory.createTempSync('card-sheet-shared-');
+    final temp = Directory.systemTemp.createTempSync('card-sheet-temp');
+    Process.runSync('chmod', ['770', copiesFolder.path]);
+    addTearDown(() {
+      copiesFolder.deleteSync(recursive: true);
+      temp.deleteSync(recursive: true);
+    });
+    final copies = AttachmentCopies.forTesting(
+      supportDirectory: () async => copiesFolder,
+      temporaryDirectory: () async => temp,
+      fallbackSupportDirectory: (_) async => copiesFolder,
+    );
     final attachment = PlankaAttachment(
       id: 'att-1',
       cardId: cardIdFixture.cardId,
@@ -185,7 +188,7 @@ void main() {
               (state) => state.copyWith(attachments: [attachment]),
             ),
           ),
-          attachmentCopiesProvider.overrideWithValue(_UnavailableCopies()),
+          attachmentCopiesProvider.overrideWithValue(copies),
           apiProvider.overrideWithValue(api),
         ],
         child: MaterialApp(
@@ -205,14 +208,13 @@ void main() {
     await tester.tap(find.text('report.pdf'));
     await tester.pumpAndSettle();
 
-    expect(
-      find.textContaining('Opening attachments stays unavailable'),
-      findsOneWidget,
-    );
-    // The owner sees the message, not the exception's own text and path.
+    expect(find.textContaining(copiesFolder.path), findsOneWidget);
+    expect(find.textContaining('owner-only'), findsOneWidget);
+    expect(find.textContaining('restart the app'), findsOneWidget);
+    // The owner sees the next step, not the exception's type.
     expect(find.textContaining('FileSystemException'), findsNothing);
     expect(api.savePaths, isEmpty);
-  });
+  }, skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false);
 
   testWidgets('a copy the default app cannot open shows the open error', (
     tester,

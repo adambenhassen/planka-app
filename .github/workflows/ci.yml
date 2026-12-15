@@ -45,6 +45,18 @@ jobs:
       - run: flutter pub get
       - run: flutter test test/attachment_copies_test.dart
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/attachment_copies_test.dart
+
   # Analysis and widget tests never compile the real app, so a breakage that
   # only shows up at build time (assets, manifest, platform config, codegen)
   # used to reach a release tag unnoticed. Both flavors are built: only the

@@ -154,8 +154,8 @@ class AttachmentCopies {
   int _opened = 0;
   Future<int>? _myUid;
 
-  /// Every error that stopped a purge, in order. [prepare] reports all of them.
-  final List<Object> _purgeErrors = [];
+  /// Every error and stack trace that stopped a purge, in order.
+  final List<({Object error, StackTrace stackTrace})> _purgeErrors = [];
 
   /// The copies root under [base], a canonical private directory. The root
   /// itself must not be a link and must be private.
@@ -533,8 +533,12 @@ class AttachmentCopies {
     await earlier;
     try {
       await purge();
-    } catch (e) {
-      _purgeErrors.add(e);
+    } catch (e, stackTrace) {
+      _purgeErrors.add((error: e, stackTrace: stackTrace));
+      debugPrint(
+        'attachment copies purge failed: ${redactDiagnostic(e)}\n'
+        '${redactDiagnostic(stackTrace)}',
+      );
       rethrow;
     } finally {
       done.complete();
@@ -565,7 +569,15 @@ class AttachmentCopies {
       );
     }
     for (final created in missing) {
-      final result = await _runProcess('mkdir', ['-m', '700', created.path]);
+      final ProcessResult result;
+      try {
+        result = await _runProcess('mkdir', ['-m', '700', created.path]);
+      } on ProcessException catch (e) {
+        throw FileSystemException(
+          'mkdir 700 failed: ${e.message}',
+          created.path,
+        );
+      }
       if (result.exitCode == 0) continue;
       // Another launch may have created this component after the check above,
       // so mkdir reports it exists. That is fine only if what it made is still a
@@ -631,6 +643,7 @@ class AttachmentCopies {
       await _assertUnchanged(root, expected);
       // A link in the root is never followed, and it is reported, not ignored.
       if (entry is Link) {
+        _logSkipped('run entry is a symbolic link', entry.path);
         unremovable.add(entry.path);
         continue;
       }
@@ -649,6 +662,7 @@ class AttachmentCopies {
         );
         if (owned == null) continue;
         if (!owned) {
+          _logSkipped('run is not owned', entry.path);
           unremovable.add(entry.path);
           continue;
         }
@@ -665,6 +679,7 @@ class AttachmentCopies {
         if (await _isOwnTree(entry)) {
           await _deleteRun(entry);
         } else {
+          _logSkipped('run is not owned or contains a link', entry.path);
           unremovable.add(entry.path);
         }
         continue;
@@ -683,21 +698,25 @@ class AttachmentCopies {
           if (await _isOwnTree(entry)) {
             await _removeRun(entry, root, expected);
           } else {
+            _logSkipped('run is not owned or contains a link', entry.path);
             unremovable.add(entry.path);
           }
         }
         continue;
       }
       if (!await _isOwnRegularFile(readyPath)) {
+        _logSkipped('run marker is not owned', entry.path);
         unremovable.add(entry.path);
         continue;
       }
       if (_liveRuns.containsKey(entry.path)) continue;
       if (!await _isOwnRegularFile(p.join(entry.path, _lockName))) {
+        _logSkipped('run lock is not owned', entry.path);
         unremovable.add(entry.path);
         continue;
       }
       if (!await _isOwnTree(entry)) {
+        _logSkipped('run is not owned or contains a link', entry.path);
         unremovable.add(entry.path);
         continue;
       }
@@ -707,11 +726,18 @@ class AttachmentCopies {
       try {
         await _lockExclusive(lock);
       } catch (e) {
-        await lock.close();
+        try {
+          await _closeLock(lock);
+        } catch (closeError) {
+          _logCleanupFailure(closeError);
+        }
         // Another running instance holds the lock, so its copies stay. Any
         // other failure stops the purge, so stale copies are never left behind
         // without a notice.
-        if (e is FileSystemException && _isLockContention(e)) continue;
+        if (e is FileSystemException && _isLockContention(e)) {
+          _logSkipped('run is still locked', entry.path);
+          continue;
+        }
         rethrow;
       }
       await lock.close();
@@ -746,7 +772,10 @@ class AttachmentCopies {
       await entry.rename(removing.path);
     } on FileSystemException catch (e) {
       // The default app still has a copy open. It is removed at a later launch.
-      if (_isSharingViolation(e)) return;
+      if (_isSharingViolation(e)) {
+        _logSkipped('run is still open', entry.path);
+        return;
+      }
       rethrow;
     }
     await _deleteRun(removing);
@@ -767,7 +796,10 @@ class AttachmentCopies {
     try {
       await _deleteEntry(run);
     } on FileSystemException catch (e) {
-      if (_isSharingViolation(e)) return;
+      if (_isSharingViolation(e)) {
+        _logSkipped('run is still open', run.path);
+        return;
+      }
       rethrow;
     }
   }
@@ -793,15 +825,28 @@ class AttachmentCopies {
           entry.path,
           () => _isOwnRegularFile(entry.path),
         );
-        if (owned != true) continue;
+        if (owned == null) continue;
+        if (!owned) {
+          _logSkipped('legacy copy is not owned', entry.path);
+          continue;
+        }
       }
       try {
         await _deleteEntry(entry);
       } on FileSystemException catch (e) {
-        if (_isSharingViolation(e)) continue;
+        if (_isSharingViolation(e)) {
+          _logSkipped('legacy copy is still open', entry.path);
+          continue;
+        }
         rethrow;
       }
     }
+  }
+
+  static void _logSkipped(String reason, String path) {
+    debugPrint(
+      'attachment copies purge skipped $reason: ${redactDiagnostic(path)}',
+    );
   }
 
   /// Whether [e] is a sharing violation from deleting a file or run directory
@@ -839,8 +884,7 @@ class AttachmentCopies {
     _throwIfPurgeFailed();
     // Earlier copies are removed before this launch creates its first copy. A
     // failed scan adds to _purgeErrors, which the check below reports.
-    await purgeStale().catchError((Object _) {});
-    _throwIfPurgeFailed();
+    await purgeStale();
     final run = await _runDir();
     // Each open gets a new directory, so reopening an attachment never
     // truncates a copy that a viewer from an earlier open may still be reading.
@@ -864,10 +908,15 @@ class AttachmentCopies {
     if (_purgeErrors.isEmpty) return;
     // Each cause is named once, however many times it was recorded.
     final causes = _purgeErrors
-        .map((e) => e is FileSystemException ? e.message : '$e')
+        .map((failure) {
+          final error = failure.error;
+          return error is FileSystemException ? error.message : '$error';
+        })
         .toSet()
         .join('; ');
-    final failures = _purgeErrors.whereType<FileSystemException>();
+    final failures = _purgeErrors
+        .map((failure) => failure.error)
+        .whereType<FileSystemException>();
     // FileSystemException defaults its path to '', which is no path at all.
     final paths = {
       for (final e in failures)
@@ -977,10 +1026,15 @@ class AttachmentCopies {
   /// The owner of [path] by its numeric user id. Dart's FileStat has no owner, so
   /// `stat` reports it. A failed lookup throws with its exit code and stderr.
   static Future<int> _defaultOwnerUid(String path) async {
-    final result = await Process.run(
-      'stat',
-      Platform.isMacOS ? ['-f', '%u', path] : ['-c', '%u', path],
-    );
+    final ProcessResult result;
+    try {
+      result = await Process.run(
+        'stat',
+        Platform.isMacOS ? ['-f', '%u', path] : ['-c', '%u', path],
+      );
+    } on ProcessException catch (e) {
+      throw FileSystemException('could not read the owner: ${e.message}', path);
+    }
     final uid = result.exitCode == 0
         ? int.tryParse(result.stdout.toString().trim())
         : null;
@@ -997,7 +1051,12 @@ class AttachmentCopies {
   /// The numeric user id this process runs as. A failed lookup throws with its
   /// exit code and stderr.
   static Future<int> _defaultCurrentUid() async {
-    final result = await Process.run('id', ['-u']);
+    final ProcessResult result;
+    try {
+      result = await Process.run('id', ['-u']);
+    } on ProcessException catch (e) {
+      throw FileSystemException('could not read this user id: ${e.message}');
+    }
     final uid = result.exitCode == 0
         ? int.tryParse(result.stdout.toString().trim())
         : null;
