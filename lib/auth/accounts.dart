@@ -587,6 +587,12 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// verified and the marker is gone, a file that cannot be removed is left for
   /// the next launch, and this launch still reads the keyring copy.
   Future<bool> _restoreReplaced(String key, String? fileValue) async {
+    if (key == _AccountStorageKey.accounts.storageKey) {
+      // The replacement file may also carry the prior keyring list. If the
+      // preflight fails, removal-state reads must still fail closed.
+      _rememberKeyringAccounts(fileValue);
+      await _verifyRemovalStateBeforeAccountsChange();
+    }
     if (fileValue == null) {
       await _keyring.delete(key);
       if (await _keyring.read(key) != null) {
@@ -676,12 +682,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final staged = await _files.read(_stagedKey(key)) != null;
     if (!staged && !await _stageMerge(key)) return false;
     final keyringSide = await _keyring.read(_preMergeKey(key));
-    final combined = _combine(storageKey, fileValue, keyringSide);
-    if (storageKey == _AccountStorageKey.accounts &&
-        keyringSide != null &&
-        _decodeAccounts(keyringSide).isNotEmpty) {
-      await _verifyRemovalStateBeforeAccountMerge();
+    if (storageKey == _AccountStorageKey.accounts) {
+      await _verifyRemovalStateBeforeAccountsChange();
     }
+    final combined = _combine(storageKey, fileValue, keyringSide);
     if (combined != null) {
       await _ensureFlag();
       await _keyring.write(key, combined);
@@ -704,9 +708,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     return true;
   }
 
-  /// Confirms the full removal state before a merge can add keyring accounts
-  /// to the account list that startup will serve.
-  Future<void> _verifyRemovalStateBeforeAccountMerge() async {
+  /// Confirms the full removal state before reconciliation changes the account
+  /// list that startup will serve.
+  Future<void> _verifyRemovalStateBeforeAccountsChange() async {
     final key = _removalKey.storageKey;
     final marker = await _markerKind(key);
     final fileValue = await _files.read(key);

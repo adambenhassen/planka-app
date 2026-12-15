@@ -1191,6 +1191,73 @@ void main() {
     );
 
     test(
+      'restore leaves replacement accounts unchanged when keyring removal state is unreadable',
+      () async {
+        final keyring = _FakeKeyring();
+        final removed = _userAccount('a', 'a-token');
+        final other = _userAccount('b', 'b-token');
+        final added = _userAccount('c', 'c-token');
+        final first = _launch(keyring, dir);
+        await first.save([removed, other]);
+        await first.markRemovalFailed(removed.id);
+        await first.writeCurrentId(removed.id);
+        final originalAccounts = keyring.data['accounts'];
+
+        keyring.reachable = false;
+        await first.save([removed, other, added]);
+        await first.writeCurrentId(added.id);
+        expect(
+          await FileKeyValueStore(dir).read(_markerKey('accounts')),
+          'replace',
+        );
+        expect(_fileExists(dir, _markerKey('accountRemovalFailures')), isFalse);
+
+        keyring.reachable = true;
+        keyring.unreadableKeys.add('accountRemovalFailures');
+        final lifecycle = AccountCacheLifecycle();
+        final failing = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(failing.dispose);
+        final failingAccounts = failing.listen(accountsProvider, (_, _) {});
+        addTearDown(failingAccounts.close);
+
+        await expectLater(
+          failing.read(currentAccountProvider.notifier).restore(),
+          throwsStateError,
+        );
+        expect(failing.read(currentAccountProvider), isNull);
+        expect(keyring.data['accounts'], originalAccounts);
+        expect(_fileExists(dir, 'accounts'), isTrue);
+        expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+
+        keyring.unreadableKeys.clear();
+        final recoveredLifecycle = AccountCacheLifecycle();
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(recoveredLifecycle),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+
+        expect(_tokens(await recovered.read(accountsProvider.future)), [
+          'a-token',
+          'b-token',
+          'c-token',
+        ]);
+        expect(recoveredLifecycle.isUsable(removed.id), isFalse);
+        expect(recovered.read(currentAccountProvider)?.id, added.id);
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
       'a launch whose flag cannot be written uses the file store for its saves',
       () async {
         final keyring = _FakeKeyring();
