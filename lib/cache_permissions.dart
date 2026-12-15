@@ -56,6 +56,11 @@ class CacheSupportLocation {
     }
   }
 
+  /// Checks whether [path] resolves to this support location without preparing
+  /// it or running its migration.
+  Future<bool> matchesPath(String path) async =>
+      p.equals(await _resolveLinks(path), _directory.path);
+
   Future<Directory> _prepareLocation() async {
     await _prepare?.call();
     return _directory;

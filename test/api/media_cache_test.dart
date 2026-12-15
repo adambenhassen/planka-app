@@ -1866,6 +1866,88 @@ void main() {
   );
 
   test(
+    'startup legacy image purge runs after a failed shared board migration',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_failed_board_migration');
+      addTearDown(() => root.delete(recursive: true));
+      final sharedDataHome = Directory(p.join(root.path, 'shared'))
+        ..createSync();
+      final support = Directory(
+        p.join(sharedDataHome.path, 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      final board = Directory(
+        p.join(support.path, 'envelope_cache', 'account-a'),
+      )..createSync(recursive: true);
+      File(p.join(board.path, 'board.json')).writeAsStringSync('legacy board');
+      final fallback = Directory(p.join(root.path, 'private-fallback'));
+      final legacyRoot = Directory(p.join(root.path, 'legacy-root'))
+        ..createSync();
+      final temporary = Directory(p.join(root.path, 'temporary'))
+        ..createSync();
+      _useLegacyImageCacheRoots([legacyRoot]);
+      const oldAccount = 'https://planka.example#failed-board-migration';
+      final oldNamespace = Directory(
+        p.join(
+          legacyRoot.path,
+          'planka-images-${sha256.convert(utf8.encode(oldAccount))}',
+        ),
+      )..createSync();
+      final oldImage = File(p.join(oldNamespace.path, 'image.bin'))
+        ..writeAsStringSync('old image');
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realSharedRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      final realOwnershipProcess = cacheOwnershipProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realSharedRoots;
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnershipProcess;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => [sharedDataHome.path];
+      cacheFallbackDirectory = (appName) async => fallback;
+      final uid = (await Process.run('id', ['-u'])).stdout as String;
+      var statCalls = 0;
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, uid, '');
+        statCalls++;
+        return ProcessResult(0, 1, '', 'stat denied');
+      };
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await expectLater(
+        prepareCacheSupportDirectory(),
+        throwsA(isA<CachePermissionException>()),
+      );
+      expect(statCalls, 1);
+      expect(oldImage.existsSync(), isTrue);
+
+      await purgeLegacyLinuxImageCache();
+
+      expect(statCalls, 1);
+      expect(oldImage.existsSync(), isFalse);
+      expect(oldNamespace.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'startup purge removes old shared cache after TMPDIR changes',
     () async {
       if (!Platform.isLinux) return;

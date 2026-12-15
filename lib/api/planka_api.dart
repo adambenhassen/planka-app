@@ -449,15 +449,15 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
 /// launch.
 Future<void> purgeLegacyLinuxImageCache() async {
   if (!Platform.isLinux) return;
-  final List<String> locations;
-  final String activeBase;
+  final locations = <String>[];
   try {
-    activeBase = await resolveCacheLocationPath(
-      (await cacheSupportDirectory()).path,
+    locations.addAll(
+      legacyLinuxImageCacheRoots().map((directory) => directory.path),
     );
-    locations = legacyLinuxImageCacheRoots()
-        .map((directory) => directory.path)
-        .toList();
+  } catch (e, stackTrace) {
+    _logLegacyImageCachePurgeFailure(e, stackTrace);
+  }
+  try {
     final temporary = await getTemporaryDirectory();
     final temporaryPath = await resolveCacheLocationPath(temporary.path);
     if (!locations.any((location) => p.equals(location, temporaryPath))) {
@@ -465,12 +465,19 @@ Future<void> purgeLegacyLinuxImageCache() async {
     }
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
-    return;
+  }
+  CacheSupportLocation? activeSupport;
+  try {
+    activeSupport = await resolveCacheSupportLocation();
+  } catch (e, stackTrace) {
+    _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
   for (final path in locations) {
     try {
       final resolved = await resolveCacheLocationPath(path);
-      if (p.equals(resolved, activeBase)) continue;
+      if (activeSupport != null && await activeSupport.matchesPath(resolved)) {
+        continue;
+      }
       await removeLegacyImageCache(Directory(resolved));
     } catch (e, stackTrace) {
       _logLegacyImageCachePurgeFailure(e, stackTrace);
