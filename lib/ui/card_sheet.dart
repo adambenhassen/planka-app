@@ -251,11 +251,27 @@ class _CardSheetState extends ConsumerState<CardSheet> {
               ? l10n.cardAttachmentCopyRefused
               : l10n.cardAttachmentCopyRefusedPath(refusedPath),
       };
+      final refusalDetails = switch (e) {
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.homeUnavailable,
+        ) =>
+          '',
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.backupExclusion,
+        ) =>
+          '',
+        AttachmentCopiesRefusal(:final diagnostic) =>
+          attachmentCopiesDiagnostic(diagnostic, paths: diagnosticPaths),
+        _ => attachmentCopiesDiagnostic(e.message, paths: diagnosticPaths),
+      };
+      final dialogMessage = refusalDetails.isEmpty
+          ? refusalMessage
+          : '$refusalMessage\n\n$refusalDetails';
       if (!context.mounted) return;
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          content: SingleChildScrollView(child: SelectableText(refusalMessage)),
+          content: SingleChildScrollView(child: SelectableText(dialogMessage)),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),

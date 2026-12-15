@@ -1000,8 +1000,8 @@ class AttachmentCopies {
   /// Removes copies that earlier versions wrote to the temp directory, which on
   /// Linux is the shared `/tmp`. Only regular files with the legacy name are
   /// touched, never an update APK, and links are never followed. Files another
-  /// user owns and copies another app still has open are skipped; only a failed
-  /// removal of this user's own copy refuses new copies.
+  /// user owns and copies another app still has open are skipped. A failed
+  /// directory listing or removal of this user's own copy refuses new copies.
   Future<void> _purgeLegacy() async {
     final temp = await _temporaryDirectory();
     if (!await temp.exists()) return;

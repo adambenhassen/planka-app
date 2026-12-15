@@ -115,6 +115,46 @@ void main() {
     );
   }();
 
+  Future<void> pumpAttachmentCard(
+    WidgetTester tester, {
+    required AttachmentCopies copies,
+    required PlankaApi api,
+  }) async {
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(api),
+        ],
+        child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: CardSheet(
+              boardId: cardIdFixture.boardId,
+              cardId: cardIdFixture.cardId,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('opening an attachment downloads to the copy it prepared', (
     tester,
   ) async {
@@ -392,6 +432,119 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets(
+    'a purge dialog names HOME when the fallback cannot resolve',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final toolDirectory = Directory(
+        p.join(Directory.current.path, '.dart_tool'),
+      )..createSync(recursive: true);
+      final support = toolDirectory.createTempSync('card-sheet-home-');
+      final temp = Directory.systemTemp.createTempSync('card-sheet-home-temp');
+      addTearDown(() {
+        support.deleteSync(recursive: true);
+        temp.deleteSync(recursive: true);
+      });
+      final copies = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        homeDirectory: () => null,
+      );
+      addTearDown(copies.close);
+      final api = _DownloadRecorder();
+      await pumpAttachmentCard(tester, copies: copies, api: api);
+
+      await tester.runAsync(() => tester.tap(find.text('report.pdf')));
+      FileSystemException? purgeFailure;
+      await tester.runAsync(() async {
+        try {
+          await copies.purgeStale();
+        } on FileSystemException catch (error) {
+          purgeFailure = error;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      final refusalDialog = find.byType(AlertDialog);
+      expect(refusalDialog, findsOneWidget);
+      expect(
+        find.descendant(
+          of: refusalDialog,
+          matching: find.textContaining('HOME environment variable is not set'),
+        ),
+        findsOneWidget,
+      );
+      expect(purgeFailure, isNotNull);
+      expect(
+        purgeFailure!.message,
+        contains('HOME environment variable is not set'),
+      );
+      expect(api.savePaths, isEmpty);
+    },
+    skip: Platform.isWindows,
+  );
+
+  testWidgets('a purge dialog names a symbolic copies root', (tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final toolDirectory = Directory(
+      p.join(Directory.current.path, '.dart_tool'),
+    )..createSync(recursive: true);
+    final support = toolDirectory.createTempSync('card-sheet-root-link-');
+    final temp = Directory.systemTemp.createTempSync('card-sheet-root-temp');
+    final target = Directory(p.join(temp.path, 'target'))..createSync();
+    addTearDown(() {
+      support.deleteSync(recursive: true);
+      temp.deleteSync(recursive: true);
+    });
+    final root = Directory(p.join(support.path, 'opened_attachments'));
+    Link(root.path).createSync(target.path);
+    final copies = AttachmentCopies.forTesting(
+      supportDirectory: () async => support,
+      temporaryDirectory: () async => temp,
+      fallbackSupportDirectory: (_) async => support,
+    );
+    addTearDown(copies.close);
+    final api = _DownloadRecorder();
+    await pumpAttachmentCard(tester, copies: copies, api: api);
+
+    await tester.runAsync(() => tester.tap(find.text('report.pdf')));
+    FileSystemException? purgeFailure;
+    await tester.runAsync(() async {
+      try {
+        await copies.purgeStale();
+      } on FileSystemException catch (error) {
+        purgeFailure = error;
+      }
+    });
+    await tester.pumpAndSettle();
+
+    final refusalDialog = find.byType(AlertDialog);
+    expect(refusalDialog, findsOneWidget);
+    expect(
+      find.descendant(
+        of: refusalDialog,
+        matching: find.textContaining('copies root is a link or a file'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: refusalDialog,
+        matching: find.textContaining(root.path),
+      ),
+      findsOneWidget,
+    );
+    expect(purgeFailure, isNotNull);
+    expect(purgeFailure!.message, contains('copies root is a link or a file'));
+    expect(api.savePaths, isEmpty);
+  }, skip: Platform.isWindows);
+
   testWidgets('a filesystem refusal logs its redacted cause and OS error', (
     tester,
   ) async {
@@ -457,6 +610,10 @@ void main() {
     expect(diagnostic, contains('errno = 13'));
     expect(diagnostic, contains('[PATH]'));
     expect(diagnostic, isNot(contains(privatePath)));
+    expect(
+      find.textContaining('chmod failed: Operation not permitted for [PATH]'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('a copy the default app cannot open shows the open error', (
