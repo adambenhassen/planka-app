@@ -234,7 +234,10 @@ Future<Set<String>> _filesOwnedByCurrentUser(List<String> paths) async {
   if (id.exitCode != 0) return owned;
   final uid = (id.stdout as String).trim();
   for (final path in paths) {
-    final stat = await Process.run('stat', ['-c', '%u', '--', path]);
+    final arguments = cachePlatformName() == 'macos'
+        ? ['-f', '%u', path]
+        : ['-c', '%u', '--', path];
+    final stat = await Process.run('stat', arguments);
     if (stat.exitCode == 0 && (stat.stdout as String).trim() == uid) {
       owned.add(path);
     }
