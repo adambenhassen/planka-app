@@ -7,6 +7,7 @@ import 'package:file/memory.dart' as file_memory;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/api/envelope.dart';
@@ -39,6 +40,48 @@ class _FailingStorage extends FakeStorage {
     if (failNextWrite) {
       failNextWrite = false;
       throw StateError('durable account save failed');
+    }
+    await super.write(key, value);
+  }
+}
+
+class _UnavailableKeyring extends FakeStorage {
+  var reachable = false;
+
+  void _checkReachable() {
+    if (!reachable) throw PlatformException(code: 'keyring-unavailable');
+  }
+
+  @override
+  Future<String?> read(String key) async {
+    _checkReachable();
+    return super.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    _checkReachable();
+    await super.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    _checkReachable();
+    await super.delete(key);
+  }
+}
+
+class _GatedRemovalIntentStorage extends FakeStorage {
+  final removalIntentWriteStarted = Completer<void>();
+  final releaseRemovalIntentWrite = Completer<void>();
+  var _gateFirstWrite = true;
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == 'accountRemovalFailures' && _gateFirstWrite) {
+      _gateFirstWrite = false;
+      removalIntentWriteStarted.complete();
+      await releaseRemovalIntentWrite.future;
     }
     await super.write(key, value);
   }
@@ -535,7 +578,7 @@ void main() {
   });
 
   test(
-    'a stale 401 does not remove a replacement persisted before selection',
+    'a stale 401 preserves a replacement through cold-outage reconciliation',
     () async {
       final oldAccount = Account(
         serverUrl: 'https://replacement-race.example',
@@ -549,8 +592,15 @@ void main() {
         userId: oldAccount.userId,
         displayName: 'Replacement session',
       );
-      final store = AccountStore(FakeStorage());
-      await store.save([oldAccount]);
+      final keyring = _UnavailableKeyring()
+        ..data['accounts'] = jsonEncode([oldAccount.toJson()]);
+      final files = FakeStorage()
+        ..data['keyringHeld'] = 'true'
+        ..data['accounts'] = jsonEncode([oldAccount.toJson()])
+        ..data['fallback.accounts'] = 'merge';
+      final store = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
       final container = ProviderContainer(
         overrides: [accountStoreProvider.overrideWithValue(store)],
       );
@@ -570,6 +620,11 @@ void main() {
 
       expect(container.read(currentAccountProvider), same(replacement));
       expect((await store.load()).single.token, replacement.token);
+      keyring.reachable = true;
+      final restarted = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
+      expect((await restarted.load()).single.token, replacement.token);
     },
   );
 
@@ -923,42 +978,71 @@ void main() {
     expect(output, isNot(contains('raw-account-token')));
   });
 
-  test('corrupt removal state closes restored sessions and allows sign-in', () async {
-    final saved = Account(
-      serverUrl: 'https://corrupt-removal.example',
-      token: 'saved-token',
-      userId: 'saved-user',
-      displayName: 'Saved',
-    );
-    final storage = FakeStorage()
-      ..data['accounts'] = jsonEncode([saved.toJson()])
-      ..data['accountRemovalFailures'] = '{corrupt-removal-state';
-    final store = AccountStore(storage);
-    final container = ProviderContainer(
-      overrides: [accountStoreProvider.overrideWithValue(store)],
-    );
-    addTearDown(container.dispose);
+  test(
+    'corrupt keyring removal state blocks sign-in from replacing saved accounts',
+    () async {
+      final savedA = Account(
+        serverUrl: 'https://corrupt-removal.example',
+        token: 'saved-a-token',
+        userId: 'saved-a',
+        displayName: 'Saved A',
+      );
+      final savedB = Account(
+        serverUrl: 'https://corrupt-removal.example',
+        token: 'saved-b-token',
+        userId: 'saved-b',
+        displayName: 'Saved B',
+      );
+      final keyring = FakeStorage()
+        ..data['accounts'] = jsonEncode([savedA.toJson(), savedB.toJson()])
+        ..data['accountRemovalFailures'] = '{corrupt-removal-state'
+        ..data['currentAccountId'] = savedA.id;
+      final files = FakeStorage()..data['keyringHeld'] = 'true';
+      final signedIn = Account(
+        serverUrl: savedA.serverUrl,
+        token: 'new-token',
+        userId: 'new-user',
+        displayName: 'New',
+      );
 
-    await container.read(currentAccountProvider.notifier).restore();
+      AccountStore newStore() =>
+          AccountStore(LinuxKeyringStore(keyring: keyring, files: files));
 
-    expect(container.read(currentAccountProvider), isNull);
-    expect(await container.read(accountsProvider.future), isEmpty);
-    expect(
-      container.read(keyringFallbackNoticeProvider),
-      KeyringFallbackNotice.corruptProfileData,
-    );
+      final firstStore = newStore();
+      final first = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(firstStore)],
+      );
+      addTearDown(first.dispose);
 
-    final signedIn = Account(
-      serverUrl: saved.serverUrl,
-      token: 'new-token',
-      userId: 'new-user',
-      displayName: 'New',
-    );
-    await container.read(accountsProvider.notifier).upsert(signedIn);
-    await container.read(currentAccountProvider.notifier).select(signedIn);
+      await first.read(currentAccountProvider.notifier).restore();
+      expect(first.read(currentAccountProvider), isNull);
+      expect(await first.read(accountsProvider.future), isEmpty);
+      await expectLater(
+        first.read(accountsProvider.notifier).upsert(signedIn),
+        throwsA(isA<CorruptProfileStateException>()),
+      );
+      expect((await firstStore.load()).map((account) => account.token), [
+        'saved-a-token',
+        'saved-b-token',
+      ]);
+      expect(
+        first.read(keyringFallbackNoticeProvider),
+        KeyringFallbackNotice.corruptProfileData,
+      );
 
-    expect(container.read(currentAccountProvider)?.id, signedIn.id);
-  });
+      final restartedStore = newStore();
+      final restarted = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(restartedStore)],
+      );
+      addTearDown(restarted.dispose);
+      await restarted.read(currentAccountProvider.notifier).restore();
+      expect(restarted.read(currentAccountProvider), isNull);
+      expect((await restartedStore.load()).map((account) => account.token), [
+        'saved-a-token',
+        'saved-b-token',
+      ]);
+    },
+  );
 
   test('failed removal-intent persistence leaves the account open', () async {
     final storage = _FailingStorage();
@@ -997,6 +1081,55 @@ void main() {
     expect(await store.loadRemovalFailures(), isEmpty);
     expect(images.forAccount(account.id), isNotNull);
   });
+
+  test(
+    'expiry and removal both finish when expiry starts during intent persistence',
+    () async {
+      final storage = _GatedRemovalIntentStorage();
+      final store = AccountStore(storage);
+      final account = Account(
+        serverUrl: 'https://removal-expiry-race.example',
+        token: 'removal-expiry-token',
+        userId: 'u1',
+        displayName: 'Removal expiry race',
+      );
+      await store.save([account]);
+      final lifecycle = AccountCacheLifecycle();
+      final images = _RecordingImageCache(lifecycle: lifecycle);
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          cacheLifecycleProvider.overrideWithValue(lifecycle),
+          envelopeCacheProvider.overrideWithValue(_RecordingEnvelopeCache()),
+          imageCacheProvider.overrideWithValue(images),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+      addTearDown(() {
+        if (!storage.releaseRemovalIntentWrite.isCompleted) {
+          storage.releaseRemovalIntentWrite.complete();
+        }
+      });
+
+      await container.read(accountsProvider.future);
+      await container.read(currentAccountProvider.notifier).select(account);
+      final removal = container.read(accountsProvider.notifier).remove(account.id);
+      await storage.removalIntentWriteStarted.future;
+      final expiry = container
+          .read(currentAccountProvider.notifier)
+          .expireIfCurrent(account);
+      await pumpEventQueue();
+
+      storage.releaseRemovalIntentWrite.complete();
+      await Future.wait<void>([removal, expiry]).timeout(
+        const Duration(seconds: 3),
+      );
+
+      expect(container.read(currentAccountProvider), isNull);
+      expect(await store.load(), isEmpty);
+    },
+  );
 
   test(
     'durable removal intent closes a reconstructed lifecycle before purge',

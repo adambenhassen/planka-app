@@ -153,6 +153,9 @@ final cacheLifecycleProvider = Provider<AccountCacheLifecycle>(
 
 class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> _mutationTail = Future<void>.value();
+  // An empty list caused by corrupt removal state must not authorize replacing
+  // the saved account list during sign-in.
+  var _removalStateUnavailable = false;
 
   Future<T> _serializeMutation<T>(Future<T> Function() mutation) {
     final previous = _mutationTail;
@@ -169,6 +172,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   @override
   Future<List<Account>> build() async {
+    _removalStateUnavailable = false;
     final store = ref.read(accountStoreProvider);
     final List<Account> accounts;
     try {
@@ -186,6 +190,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
           .report(KeyringFallbackNotice.corruptProfileData);
+      _removalStateUnavailable = true;
       return [];
     }
     final lifecycle = ref.read(cacheLifecycleProvider);
@@ -200,7 +205,11 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   Future<void> upsert(Account account) => _serializeMutation(() async {
     // Await the loaded list so a call during loading can't drop stored accounts.
-    final list = <Account>[...await future]
+    final current = await future;
+    if (_removalStateUnavailable) {
+      throw const CorruptProfileStateException();
+    }
+    final list = <Account>[...current]
       ..removeWhere((a) => a.id == account.id)
       ..add(account);
     await ref.read(accountStoreProvider).save(list);
@@ -210,123 +219,127 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
     state = AsyncData(list);
   });
 
-  Future<void> removeExpired(Account expected) =>
-      _serializeMutation(() async {
-        final store = ref.read(accountStoreProvider);
-        if (!store.shouldPruneExpiredAccounts) return;
-        final current = await future;
-        final list = current
-            .where(
-              (account) =>
-                  account.id != expected.id || account.token != expected.token,
-            )
-            .toList();
-        if (list.length == current.length) return;
-        await store.save(list);
-        state = AsyncData(list);
-      });
-
-  Future<void> remove(String accountId) => _serializeMutation(() async {
-    final lifecycle = ref.read(cacheLifecycleProvider);
+  Future<void> removeExpired(Account expected) => _serializeMutation(() async {
     final store = ref.read(accountStoreProvider);
-    Object? firstFailure;
-    StackTrace? firstFailureStack;
-    // Persist the removal intent before closing the shared cache barrier. This
-    // makes a crash between barrier establishment and purge fail closed on
-    // restart.
-    try {
-      // The durable intent must precede the in-memory barrier. A process crash
-      // after the barrier and before this write must not reopen the account.
-      await store.markRemovalFailed(accountId);
-    } catch (e, s) {
-      throw CachePurgeException('account', e, s);
-    }
-    // The barrier covers every cache family and every caller that retained a
-    // handle before removal began.
-    final removalBarrier = lifecycle.beginRemoval(accountId);
-    // Keep the target selected until local cleanup commits so the user can
-    // switch to another saved account while remote revocation is in flight.
-    // The epoch and lifecycle barrier make the target's state and transports
-    // unavailable during that window without routing the user through login.
-    ref.read(accountStateEpochProvider.notifier).invalidate();
-    try {
-      await removalBarrier;
-    } catch (e, s) {
-      firstFailure ??= e;
-      firstFailureStack ??= s;
-    }
-    final list = <Account>[...await future]
-      ..removeWhere((a) => a.id == accountId);
+    if (!store.shouldPruneExpiredAccounts) return;
+    final current = await future;
+    final list = current
+        .where(
+          (account) =>
+              account.id != expected.id || account.token != expected.token,
+        )
+        .toList();
+    if (list.length == current.length) return;
+    await store.save(list);
+    state = AsyncData(list);
+  });
 
-    // Both cache families are account-owned. Attempt both even when the first
-    // purge fails, and keep the account record until every target is gone so a
-    // caller cannot mistake a partial purge for successful removal.
-    try {
-      await ref.read(envelopeCacheProvider).purgeAccount(accountId);
-    } catch (e, s) {
-      firstFailure = e;
-      firstFailureStack = s;
-    }
-    try {
-      await ref.read(imageCacheProvider).purgeAccount(accountId);
-    } catch (e, s) {
-      firstFailure ??= e;
-      firstFailureStack ??= s;
-    }
-    if (firstFailure != null) {
-      Object? markerFailure;
-      StackTrace? markerFailureStack;
+  Future<void> remove(String accountId) async {
+    final accountToDeselect = await _serializeMutation<Account?>(() async {
+      final lifecycle = ref.read(cacheLifecycleProvider);
+      final store = ref.read(accountStoreProvider);
+      Object? firstFailure;
+      StackTrace? firstFailureStack;
+      // Persist the removal intent before closing the shared cache barrier. This
+      // makes a crash between barrier establishment and purge fail closed on
+      // restart.
       try {
+        // The durable intent must precede the in-memory barrier. A process crash
+        // after the barrier and before this write must not reopen the account.
         await store.markRemovalFailed(accountId);
       } catch (e, s) {
-        markerFailure = e;
-        markerFailureStack = s;
+        throw CachePurgeException('account', e, s);
       }
-      throw CachePurgeException(
-        'account',
-        markerFailure ?? firstFailure,
-        markerFailureStack ?? firstFailureStack ?? StackTrace.current,
-      );
-    }
-
-    final accountsBeforeRemoval = <Account>[...await future];
-    var accountListSaved = false;
-    try {
-      await store.save(list);
-      accountListSaved = true;
-      await store.clearRemovalFailed(accountId);
-    } catch (e, s) {
-      Object? persistenceFailure = e;
-      StackTrace persistenceFailureStack = s;
+      // The barrier covers every cache family and every caller that retained a
+      // handle before removal began.
+      final removalBarrier = lifecycle.beginRemoval(accountId);
+      // Keep the target selected until local cleanup commits so the user can
+      // switch to another saved account while remote revocation is in flight.
+      // The epoch and lifecycle barrier make the target's state and transports
+      // unavailable during that window without routing the user through login.
+      ref.read(accountStateEpochProvider.notifier).invalidate();
       try {
-        await store.markRemovalFailed(accountId);
-      } catch (markerError, markerStack) {
-        persistenceFailure = markerError;
-        persistenceFailureStack = markerStack;
+        await removalBarrier;
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
       }
-      if (accountListSaved) {
+      final list = <Account>[...await future]
+        ..removeWhere((a) => a.id == accountId);
+
+      // Both cache families are account-owned. Attempt both even when the first
+      // purge fails, and keep the account record until every target is gone so a
+      // caller cannot mistake a partial purge for successful removal.
+      try {
+        await ref.read(envelopeCacheProvider).purgeAccount(accountId);
+      } catch (e, s) {
+        firstFailure = e;
+        firstFailureStack = s;
+      }
+      try {
+        await ref.read(imageCacheProvider).purgeAccount(accountId);
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
+      }
+      if (firstFailure != null) {
+        Object? markerFailure;
+        StackTrace? markerFailureStack;
         try {
-          await store.save(accountsBeforeRemoval);
-        } catch (restoreError, restoreStack) {
-          persistenceFailure = restoreError;
-          persistenceFailureStack = restoreStack;
+          await store.markRemovalFailed(accountId);
+        } catch (e, s) {
+          markerFailure = e;
+          markerFailureStack = s;
         }
+        throw CachePurgeException(
+          'account',
+          markerFailure ?? firstFailure,
+          markerFailureStack ?? firstFailureStack ?? StackTrace.current,
+        );
       }
-      throw CachePurgeException(
-        'account',
-        persistenceFailure,
-        persistenceFailureStack,
-      );
-    }
-    state = AsyncData(list);
-    lifecycle.completeRemoval(accountId);
-    final current = ref.read(currentAccountProvider);
-    if (current != null && current.id == accountId) {
+
+      final accountsBeforeRemoval = <Account>[...await future];
+      var accountListSaved = false;
+      try {
+        await store.save(list);
+        accountListSaved = true;
+        await store.clearRemovalFailed(accountId);
+      } catch (e, s) {
+        Object? persistenceFailure = e;
+        StackTrace persistenceFailureStack = s;
+        try {
+          await store.markRemovalFailed(accountId);
+        } catch (markerError, markerStack) {
+          persistenceFailure = markerError;
+          persistenceFailureStack = markerStack;
+        }
+        if (accountListSaved) {
+          try {
+            await store.save(accountsBeforeRemoval);
+          } catch (restoreError, restoreStack) {
+            persistenceFailure = restoreError;
+            persistenceFailureStack = restoreStack;
+          }
+        }
+        throw CachePurgeException(
+          'account',
+          persistenceFailure,
+          persistenceFailureStack,
+        );
+      }
+      state = AsyncData(list);
+      lifecycle.completeRemoval(accountId);
+      final current = ref.read(currentAccountProvider);
+      return current != null && current.id == accountId ? current : null;
+    });
+    // Expiry takes the selection queue before the mutation queue. Release the
+    // mutation queue before entering selection so the queues cannot deadlock.
+    if (accountToDeselect != null) {
       await ref
           .read(currentAccountProvider.notifier)
-          .selectIfCurrent(current, null, invalidateState: false);
+          .selectIfCurrent(accountToDeselect, null, invalidateState: false);
     }
-  });
+  }
 }
 
 final currentAccountProvider =

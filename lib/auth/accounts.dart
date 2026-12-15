@@ -365,11 +365,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// startup. Legacy file accounts adopted during this launch do not count.
   var _servedKeyringAccounts = false;
 
-  /// True when this launch never read the authoritative account list from the
-  /// unavailable keyring, so the file list may contain only recent sign-ins.
+  /// Whether the account list served to the app omits accounts from the
+  /// unavailable keyring, including when a successful probe returned only a
+  /// keyring subset of a merge-marked file list.
+  var _servedPartialAccountList = false;
+
   bool get isUsingPartialAccountList =>
-      _keyringUnavailable &&
-      !_keyringReadKeys.contains(_AccountStorageKey.accounts.storageKey);
+      _keyringUnavailable && _servedPartialAccountList;
 
   /// Account ids from the launch probe or pre-merge snapshot let file-backed
   /// account lists tell whether they still include accounts from the keyring.
@@ -531,10 +533,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     _flagged = true;
   }
 
-  /// Reconciles every key. A key that fails keeps its file and marker, and drops
-  /// its keyring read, so the file store answers it. The other keys still
-  /// reconcile. Returns false if any key failed, and the launch then uses the
-  /// file store.
+  /// Reconciles every key. A key that fails before its value is committed drops
+  /// its keyring read, so the file store answers it. A committed read stays
+  /// authoritative if only cleanup fails. The other keys still reconcile.
+  /// Returns false if any key failed, and the launch then uses the file store.
   Future<bool> _reconcile() async {
     if (!await _removeStaleTemporaryFiles()) return false;
     if (!await _clearLeftovers()) return false;
@@ -543,7 +545,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     for (final storageKey in _storedKeys) {
       final key = storageKey.storageKey;
       if (await _reconcileKey(key)) continue;
-      _forgetKeyringRead(key);
+      if (!_launchValues.containsKey(key)) _forgetKeyringRead(key);
       allReconciled = false;
     }
     return allReconciled;
@@ -927,6 +929,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _reportKeyringFailure('read', key, e);
       }
     }
+    if (_launchValues.containsKey(key)) return _launchValues[key];
     return _readFromFiles(key);
   }
 
@@ -956,6 +959,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       final value = await _files.read(key);
       if (key == _AccountStorageKey.accounts.storageKey) {
         _rememberSharedKeyringAccounts(value);
+        _rememberFileAccountList(value, kind);
       }
       return value;
     }
@@ -1041,6 +1045,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _rememberKeyringRead(key, null);
         if (key == _AccountStorageKey.accounts.storageKey) {
           _servedKeyringAccounts = false;
+          _servedPartialAccountList = false;
         }
         return;
       }
@@ -1069,18 +1074,23 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// be written, the previous file value is restored and the call fails, so
   /// reads in this launch still see the old value.
   Future<void> _writeToFiles(String key, String value) async {
+    final previousAuthoritative = await _previousAuthoritativeValue(key);
+    _launchValues[key] = previousAuthoritative;
     final kind = await _fallbackKind(key);
     await _forgetStaleStage(key);
-    final previous = await _files.read(key);
+    final previousFile = await _files.read(key);
     await _files.write(key, value);
     try {
       await _files.write(_markerKey(key), kind.name);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
-      if (!await _restoreFile(key, previous)) _launchValues[key] = previous;
+      await _restoreFile(key, previousFile);
       rethrow;
     }
     _launchValues[key] = value;
+    if (key == _AccountStorageKey.accounts.storageKey) {
+      _rememberFileAccountList(value, kind);
+    }
   }
 
   /// A fallback delete: the file change, then its marker. The keyring copy
@@ -1091,6 +1101,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     String? previous, {
     bool restorePreviousOnFailure = true,
   }) async {
+    final previousAuthoritative = await _previousAuthoritativeValue(key);
+    _launchValues[key] = previousAuthoritative;
     final kind = await _fallbackKind(key);
     await _forgetStaleStage(key);
     await _files.delete(key);
@@ -1098,12 +1110,21 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       await _files.write(_markerKey(key), kind.name);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
-      if (restorePreviousOnFailure && !await _restoreFile(key, previous)) {
-        _launchValues[key] = previous;
+      if (restorePreviousOnFailure) {
+        await _restoreFile(key, previous);
       }
       rethrow;
     }
     _launchValues[key] = null;
+    if (key == _AccountStorageKey.accounts.storageKey) {
+      _rememberFileAccountList(null, kind);
+    }
+  }
+
+  Future<String?> _previousAuthoritativeValue(String key) async {
+    // Preserve what a read can serve; an unmarked file can be stale and read null.
+    if (_launchValues.containsKey(key)) return _launchValues[key];
+    return _readFromFiles(key);
   }
 
   void _rememberKeyringAccounts(String? value) {
@@ -1111,9 +1132,27 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _servedKeyringAccounts = _accountIds(
         value,
       ).any(_knownKeyringAccountIds.contains);
+      _servedPartialAccountList = false;
     } on Object catch (error) {
       _logFailure('account list read', 'accounts', error);
       _servedKeyringAccounts = false;
+      _servedPartialAccountList = false;
+    }
+  }
+
+  void _rememberFileAccountList(String? value, _FallbackMarkerKind marker) {
+    if (marker != _mergeKind) {
+      _servedPartialAccountList = false;
+      return;
+    }
+    try {
+      final accountIds = _accountIds(value);
+      _servedPartialAccountList =
+          !_keyringReadKeys.contains(_AccountStorageKey.accounts.storageKey) ||
+          !_knownKeyringAccountIds.every(accountIds.contains);
+    } on Object catch (error) {
+      _logFailure('account list read', 'accounts', error);
+      _servedPartialAccountList = false;
     }
   }
 

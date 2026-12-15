@@ -331,10 +331,15 @@ class _FaultyFiles implements SecureKeyValueStore {
 /// File store whose marker publication fails and whose second account write
 /// fails while trying to restore the previous value.
 class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
-  _FailMarkerAndRestoreFiles(this._inner, this._marker);
+  _FailMarkerAndRestoreFiles(
+    this._inner,
+    this._marker, {
+    this.failAccountWriteNumber = 2,
+  });
 
   final SecureKeyValueStore _inner;
   final String _marker;
+  final int failAccountWriteNumber;
   var _accountWrites = 0;
 
   @override
@@ -345,7 +350,7 @@ class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
     if (key == _marker) {
       throw FileSystemException('marker write failed', key);
     }
-    if (key == 'accounts' && ++_accountWrites == 2) {
+    if (key == 'accounts' && ++_accountWrites == failAccountWriteNumber) {
       throw FileSystemException('restore write failed', key);
     }
     await _inner.write(key, value);
@@ -353,6 +358,30 @@ class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) => _inner.delete(key);
+}
+
+/// File store whose first delete of one key fails and later deletes succeed.
+class _FailFirstFileDelete implements SecureKeyValueStore {
+  _FailFirstFileDelete(this._inner, this._key);
+
+  final SecureKeyValueStore _inner;
+  final String _key;
+  var _failed = false;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) => _inner.write(key, value);
+
+  @override
+  Future<void> delete(String key) async {
+    if (key == _key && !_failed) {
+      _failed = true;
+      throw FileSystemException('file delete failed once', key);
+    }
+    await _inner.delete(key);
+  }
 }
 
 /// Leaves an unmarked stale current ID during startup, then fails publishing
@@ -1967,6 +1996,36 @@ void main() {
     );
 
     test(
+      'a committed merge with failed stage cleanup makes later removal replace the keyring list',
+      () async {
+        final keyring = _FakeKeyring();
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        await _launch(keyring, dir).save([accountA]);
+
+        keyring.reachable = false;
+        await _launch(keyring, dir).save([accountC]);
+        keyring.reachable = true;
+
+        final files = _FailFirstFileDelete(
+          FileKeyValueStore(dir),
+          'staged.accounts',
+        );
+        final failing = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        expect(_tokens(await failing.load()), ['a-token', 'c-token']);
+
+        await failing.save([accountA]);
+        expect(await files.read(_markerKey('accounts')), 'replace');
+
+        final next = _launch(keyring, dir);
+        expect(_tokens(await next.load()), ['a-token']);
+        expect(keyring.data['accounts'], isNot(contains('c-token')));
+      },
+    );
+
+    test(
       'a merge of the current account whose marker clear fails keeps the keyring account current',
       () async {
         final keyring = _FakeKeyring();
@@ -1994,6 +2053,42 @@ void main() {
           await _launch(keyring, dir).readCurrentId(),
           'https://keyring.example#a',
         );
+      },
+    );
+
+    test(
+      'expiry prunes a file-only account when the accounts probe is the last keyring read',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..readsLeft = 1;
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        await files.write('accounts', jsonEncode([accountC.toJson()]));
+        await files.write(_markerKey('accounts'), 'merge');
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        expect(_tokens(await container.read(accountsProvider.future)), [
+          'c-token',
+        ]);
+        expect(store.shouldPruneExpiredAccounts, isTrue);
+        await container.read(currentAccountProvider.notifier).select(accountC);
+        await container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(accountC);
+        expect(await container.read(accountsProvider.future), isEmpty);
+
+        keyring.readsLeft = -1;
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        expect(keyring.data['accounts'], isNot(contains('c-token')));
       },
     );
 
@@ -2500,6 +2595,61 @@ void main() {
           notices,
           contains(KeyringFallbackNotice.profileStorageUnavailable),
         );
+      },
+    );
+
+    test(
+      'failed cold-outage write and rollback keep an unmarked stale account invisible',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        await inner.write(_flagFile, 'true');
+        await inner.write(
+          'accounts',
+          jsonEncode([_userAccount('stale', 'stale-token').toJson()]),
+        );
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailMarkerAndRestoreFiles(inner, _markerKey('accounts')),
+          ),
+        );
+        expect(await store.load(), isEmpty);
+
+        await expectLater(
+          store.save([_userAccount('new', 'new-token')]),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        expect(await store.load(), isEmpty);
+        expect(_tokens(await _launch(keyring, dir).load()), isEmpty);
+      },
+    );
+
+    test(
+      'failed cold-outage delete and rollback keep an unmarked stale account invisible',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        await inner.write(_flagFile, 'true');
+        await inner.write(
+          'accounts',
+          jsonEncode([_userAccount('stale', 'stale-token').toJson()]),
+        );
+        final keyring = _FakeKeyring(reachable: false);
+        final store = LinuxKeyringStore(
+          keyring: keyring,
+          files: _FailMarkerAndRestoreFiles(
+            inner,
+            _markerKey('accounts'),
+            failAccountWriteNumber: 1,
+          ),
+        );
+        expect(await store.read('accounts'), isNull);
+
+        await expectLater(store.delete('accounts'), throwsException);
+
+        expect(await store.read('accounts'), isNull);
+        expect(_tokens(await _launch(keyring, dir).load()), isEmpty);
       },
     );
 
