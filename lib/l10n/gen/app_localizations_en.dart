@@ -97,6 +97,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errorAppAlreadyOpen => 'Planka is already open for this profile.';
 
   @override
+  String get errorStartupRestore =>
+      'Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.';
+
+  @override
+  String get noticeKeyringFileFallback =>
+      'The system keyring is unavailable. Planka is using local file storage until it can reconnect.';
+
+  @override
+  String get noticeSavedAccountsUnavailable =>
+      'Saved accounts are unavailable until the system keyring is unlocked or reachable.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override

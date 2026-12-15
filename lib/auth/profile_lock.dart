@@ -25,13 +25,20 @@ class FileProfileLock implements ProfileLock {
 
   /// The handles stay open, since closing one releases its lock.
   static final _held = <RandomAccessFile>[];
+  static final _heldPaths = <String>{};
 
   @override
   Future<bool> acquire() async {
-    await _dir.create(recursive: true);
-    final handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
+    final path = File(
+      '${_dir.path}/.lock',
+    ).absolute.uri.normalizePath().toFilePath();
+    if (!_heldPaths.add(path)) return false;
+
+    RandomAccessFile? handle;
     var locked = false;
     try {
+      await _dir.create(recursive: true);
+      handle = await File('${_dir.path}/.lock').open(mode: FileMode.write);
       await handle.lock(FileLock.exclusive);
       locked = true;
       _held.add(handle);
@@ -41,7 +48,10 @@ class FileProfileLock implements ProfileLock {
       rethrow;
     } finally {
       // Any failure, typed or not, must not leak the handle.
-      if (!locked) await handle.close();
+      if (!locked) {
+        _heldPaths.remove(path);
+        await handle?.close();
+      }
     }
   }
 

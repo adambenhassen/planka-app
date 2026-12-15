@@ -50,15 +50,19 @@ class _FakeKeyring implements SecureKeyValueStore {
   final Map<String, String> data = {};
 
   void _check() {
-    if (!reachable) throw Exception('no Secret Service');
+    if (!reachable) throw PlatformException(code: 'keyring-unavailable');
   }
 
   @override
   Future<String?> read(String key) async {
     touched.add('read $key');
     _check();
-    if (unreadableKeys.contains(key)) throw Exception('keyring read failed');
-    if (readsLeft == 0) throw Exception('no Secret Service');
+    if (unreadableKeys.contains(key)) {
+      throw PlatformException(code: 'keyring-read-failed');
+    }
+    if (readsLeft == 0) {
+      throw PlatformException(code: 'keyring-unavailable');
+    }
     if (readsLeft > 0) readsLeft--;
     return data[key];
   }
@@ -67,10 +71,12 @@ class _FakeKeyring implements SecureKeyValueStore {
   Future<void> write(String key, String value) async {
     touched.add('write $key');
     _check();
-    if (unwritableKeys.contains(key)) throw Exception('keyring write failed');
+    if (unwritableKeys.contains(key)) {
+      throw PlatformException(code: 'keyring-write-failed');
+    }
     if (writesToFail > 0) {
       writesToFail--;
-      throw Exception('keyring write failed');
+      throw PlatformException(code: 'keyring-write-failed');
     }
     data[key] = corruptWrites || corruptKeys.contains(key)
         ? '$value-corrupt'
@@ -82,11 +88,11 @@ class _FakeKeyring implements SecureKeyValueStore {
     touched.add('delete $key');
     _check();
     if (deletesFail || undeletableKeys.contains(key)) {
-      throw Exception('keyring delete failed');
+      throw PlatformException(code: 'keyring-delete-failed');
     }
     if (!noOpDeletes.contains(key)) data.remove(key);
     if (deleteThenFailKeys.contains(key)) {
-      throw Exception('keyring delete failed after commit');
+      throw PlatformException(code: 'keyring-delete-failed-after-commit');
     }
   }
 }
@@ -157,28 +163,35 @@ List<String> _tokens(List<Account> accounts) =>
 bool _fileExists(Directory dir, String key) =>
     File('${dir.path}/$key').existsSync();
 
-void _makeFileUndeletableOrSkip(Directory dir, File file) {
+bool _makeFileUndeletable(Directory dir, File file) {
   if (!Platform.isLinux && !Platform.isMacOS) {
-    markTestSkipped('POSIX directory permissions are unavailable');
+    return false;
   }
-  final chmod = Process.runSync('chmod', ['500', dir.path]);
+  ProcessResult chmod;
+  try {
+    chmod = Process.runSync('chmod', ['500', dir.path]);
+  } on ProcessException {
+    return false;
+  }
   if (chmod.exitCode != 0) {
-    markTestSkipped('Could not set directory permissions for this test');
+    return false;
   }
   addTearDown(() => Process.runSync('chmod', ['700', dir.path]));
 
   try {
     file.deleteSync();
-    markTestSkipped('The current user can delete files from this directory');
+    return false;
   } on FileSystemException {
     // The test can exercise the denied-deletion path on this runner.
+    return true;
   }
 }
 
-void _makeDirectoryWritable(Directory dir) {
-  final chmod = Process.runSync('chmod', ['700', dir.path]);
-  if (chmod.exitCode != 0) {
-    markTestSkipped('Could not restore directory permissions for this test');
+bool _makeDirectoryWritable(Directory dir) {
+  try {
+    return Process.runSync('chmod', ['700', dir.path]).exitCode == 0;
+  } on ProcessException {
+    return false;
   }
 }
 
@@ -216,7 +229,7 @@ class _TruncatingMarkerFiles implements SecureKeyValueStore {
   Future<void> write(String key, String value) async {
     if (key == _marker) {
       File('${_dir.path}/$key').writeAsStringSync('');
-      throw Exception('marker write interrupted');
+      throw FileSystemException('marker write interrupted', _marker);
     }
     await _inner.write(key, value);
   }
@@ -241,19 +254,25 @@ class _FaultyFiles implements SecureKeyValueStore {
 
   @override
   Future<String?> read(String key) async {
-    if (failRead.contains(key)) throw Exception('file read failed');
+    if (failRead.contains(key)) {
+      throw FileSystemException('file read failed', key);
+    }
     return _inner.read(key);
   }
 
   @override
   Future<void> write(String key, String value) async {
-    if (failWrite.contains(key)) throw Exception('file write failed');
+    if (failWrite.contains(key)) {
+      throw FileSystemException('file write failed', key);
+    }
     await _inner.write(key, value);
   }
 
   @override
   Future<void> delete(String key) async {
-    if (failDelete.contains(key)) throw Exception('file delete failed');
+    if (failDelete.contains(key)) {
+      throw FileSystemException('file delete failed', key);
+    }
     await _inner.delete(key);
   }
 }
@@ -272,7 +291,7 @@ class _StaleCurrentIdRollbackFiles implements SecureKeyValueStore {
   @override
   Future<void> write(String key, String value) {
     if (key == _markerKey('currentAccountId')) {
-      throw Exception('fallback marker write failed');
+      throw FileSystemException('fallback marker write failed', key);
     }
     return _inner.write(key, value);
   }
@@ -281,7 +300,7 @@ class _StaleCurrentIdRollbackFiles implements SecureKeyValueStore {
   Future<void> delete(String key) async {
     if (key == 'currentAccountId' && _failFirstCurrentDelete) {
       _failFirstCurrentDelete = false;
-      throw Exception('stale file cleanup failed');
+      throw FileSystemException('stale file cleanup failed', key);
     }
     await _inner.delete(key);
   }
@@ -349,6 +368,99 @@ void main() {
         isEmpty,
       );
     });
+
+    test('a plugin failure reports when file storage takes over', () async {
+      final notices = <KeyringFallbackNotice>[];
+      final store = AccountStore(
+        LinuxKeyringStore(
+          keyring: _FakeKeyring(reachable: false),
+          files: FileKeyValueStore(dir),
+          onFallback: notices.add,
+        ),
+      );
+
+      expect(await store.load(), isEmpty);
+      expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
+    });
+
+    test('a missing keyring plugin uses the file store', () async {
+      final notices = <KeyringFallbackNotice>[];
+      final store = AccountStore(
+        LinuxKeyringStore(
+          keyring: const _MissingPluginKeyring(),
+          files: FileKeyValueStore(dir),
+          onFallback: notices.add,
+        ),
+      );
+
+      expect(await store.load(), isEmpty);
+      expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
+    });
+
+    test('a flagged cold outage reports saved accounts unavailable', () async {
+      final keyring = _FakeKeyring();
+      await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+      keyring.reachable = false;
+      final logged = _captureDebugPrint();
+      final notices = <KeyringFallbackNotice>[];
+      final store = AccountStore(
+        LinuxKeyringStore(
+          keyring: keyring,
+          files: FileKeyValueStore(dir),
+          onFallback: notices.add,
+        ),
+      );
+
+      expect(await store.load(), isEmpty);
+      expect(notices, contains(KeyringFallbackNotice.savedAccountsUnavailable));
+      expect(logged.join('\n'), contains('probe failed for accounts'));
+    });
+
+    test(
+      'unexpected errors from keyring reads writes and deletes propagate',
+      () async {
+        final keyring = _UnexpectedErrorKeyring();
+        final store = LinuxKeyringStore(
+          keyring: keyring,
+          files: FileKeyValueStore(dir),
+        );
+        await store.read('accounts');
+
+        keyring.failReads = true;
+        await expectLater(store.read('currentAccountId'), throwsStateError);
+        keyring.failReads = false;
+
+        keyring.failWrites = true;
+        await expectLater(
+          store.write('currentAccountId', 'https://keyring.example#u1'),
+          throwsStateError,
+        );
+        keyring.failWrites = false;
+
+        keyring.failDeletes = true;
+        await expectLater(store.delete('currentAccountId'), throwsStateError);
+      },
+    );
+
+    test(
+      'an unknown marker kind fails closed without changing keyring data',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        final original = keyring.data['accounts'];
+        await FileKeyValueStore(dir).write('accounts', '[]');
+        await FileKeyValueStore(dir).write(_markerKey('accounts'), 'corrupt');
+
+        await expectLater(_launch(keyring, dir).load(), throwsFormatException);
+
+        expect(keyring.data['accounts'], original);
+        expect(await FileKeyValueStore(dir).read('accounts'), '[]');
+        expect(
+          await FileKeyValueStore(dir).read(_markerKey('accounts')),
+          'corrupt',
+        );
+      },
+    );
 
     test('uses the file store when no Secret Service is reachable', () async {
       final keyring = _FakeKeyring(reachable: false);
@@ -665,6 +777,23 @@ void main() {
         expect(_fileExists(dir, 'accounts'), isFalse);
       },
     );
+
+    test('a failed keyring read-back logs why restore was unverified', () async {
+      final logged = _captureDebugPrint();
+      await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
+
+      expect(
+        _tokens(await _launch(_FakeKeyring(corruptWrites: true), dir).load()),
+        ['file-token'],
+      );
+
+      expect(
+        logged.join('\n'),
+        contains(
+          'LinuxKeyringStore restore did not verify for accounts: read-back-mismatch',
+        ),
+      );
+    });
 
     test(
       'a stale file left by a failed cleanup does not overwrite the keyring after an outage',
@@ -1045,7 +1174,7 @@ void main() {
     );
 
     test(
-      'a platform keyring that throws an error at launch leaves the file store in use',
+      'an unexpected error from the keyring probe propagates instead of falling back',
       () async {
         final store = AccountStore(
           LinuxKeyringStore(
@@ -1054,10 +1183,8 @@ void main() {
           ),
         );
 
-        expect(await store.load(), isEmpty);
-        await store.save([_account('file-token')]);
-        expect(_tokens(await store.load()), ['file-token']);
-        expect(_fileExists(dir, 'accounts'), isTrue);
+        await expectLater(store.load(), throwsStateError);
+        expect(_fileExists(dir, 'accounts'), isFalse);
       },
     );
 
@@ -1297,7 +1424,7 @@ void main() {
     );
 
     test(
-      'a keyring that passes the probe and then fails with an error falls back to the file store',
+      'an unexpected keyring write error propagates instead of falling back',
       () async {
         final store = AccountStore(
           LinuxKeyringStore(
@@ -1306,9 +1433,11 @@ void main() {
           ),
         );
 
-        await store.save([_account('file-token')]);
-        expect(_tokens(await store.load()), ['file-token']);
-        expect(_fileExists(dir, 'accounts'), isTrue);
+        await expectLater(
+          store.save([_account('file-token')]),
+          throwsStateError,
+        );
+        expect(_fileExists(dir, 'accounts'), isFalse);
       },
     );
 
@@ -1588,7 +1717,7 @@ void main() {
     );
 
     test(
-      'a marker write that truncates and then fails is not read as a marker, so the keyring account survives',
+      'a truncated marker fails closed and preserves the keyring account',
       () async {
         final keyring = _FakeKeyring();
         await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
@@ -1610,8 +1739,9 @@ void main() {
         );
 
         keyring.reachable = true;
-        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+        await expectLater(_launch(keyring, dir).load(), throwsFormatException);
         expect(keyring.data['accounts'], contains('a-token'));
+        expect(await FileKeyValueStore(dir).read(_markerKey('accounts')), '');
       },
     );
 
@@ -1862,7 +1992,7 @@ void main() {
         await files.write('fallback.accounts', 'merge');
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        _makeFileUndeletableOrSkip(dir, temporary);
+        if (!_makeFileUndeletable(dir, temporary)) return;
 
         expect(await FileKeyValueStore(dir).read('fallback.accounts'), 'merge');
       },
@@ -1874,7 +2004,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        _makeFileUndeletableOrSkip(dir, temporary);
+        if (!_makeFileUndeletable(dir, temporary)) return;
 
         final files = FileKeyValueStore(dir);
         await expectLater(
@@ -1883,7 +2013,7 @@ void main() {
         );
         expect(temporary.existsSync(), isTrue);
 
-        _makeDirectoryWritable(dir);
+        if (!_makeDirectoryWritable(dir)) return;
         await files.removeTemporaryFiles();
         expect(_fileExists(dir, 'fallback.accounts.tmp'), isFalse);
       },
@@ -1956,7 +2086,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        _makeFileUndeletableOrSkip(dir, temporary);
+        if (!_makeFileUndeletable(dir, temporary)) return;
 
         await FileKeyValueStore(dir).read('fallback.accounts');
 
@@ -1991,7 +2121,7 @@ void main() {
         dir.createSync(recursive: true);
         final temporary = File('${dir.path}/fallback.accounts.tmp')
           ..writeAsStringSync('stale');
-        _makeFileUndeletableOrSkip(dir, temporary);
+        if (!_makeFileUndeletable(dir, temporary)) return;
 
         await expectLater(
           FileKeyValueStore(dir).removeTemporaryFiles(),
@@ -2008,17 +2138,67 @@ void main() {
       },
     );
 
-    test('a keyring file error is logged with its errno', () async {
+    test(
+      'every undeletable temporary file is logged before the first is thrown',
+      () async {
+        final logged = _captureDebugPrint();
+        dir.createSync(recursive: true);
+        File('${dir.path}/one.tmp').writeAsStringSync('first');
+        File('${dir.path}/two.tmp').writeAsStringSync('second');
+
+        await expectLater(
+          FileKeyValueStore(
+            dir,
+            deleteTemporaryFile: (file) async {
+              throw FileSystemException('injected delete failure', file.path);
+            },
+          ).removeTemporaryFiles(),
+          throwsA(
+            isA<FileSystemException>().having(
+              (error) => error.path,
+              'path',
+              endsWith('one.tmp'),
+            ),
+          ),
+        );
+
+        final output = logged.join('\n');
+        expect(output, contains('one.tmp'));
+        expect(output, contains('two.tmp'));
+      },
+    );
+
+    test('a failed restore logs its verification failure kind', () async {
+      final logged = _captureDebugPrint();
+      await AccountStore(FileKeyValueStore(dir)).save([_account('file-token')]);
+
+      expect(
+        _tokens(await _launch(_FakeKeyring(corruptWrites: true), dir).load()),
+        ['file-token'],
+      );
+
+      expect(
+        logged.join('\n'),
+        contains(
+          'LinuxKeyringStore restore did not verify for accounts: read-back-mismatch',
+        ),
+      );
+    });
+
+    test('a file error from a keyring is rethrown', () async {
       final logged = _captureDebugPrint();
 
-      await AccountStore(
-        LinuxKeyringStore(
-          keyring: _ErrnoKeyring(),
-          files: FileKeyValueStore(dir),
-        ),
-      ).load();
+      await expectLater(
+        AccountStore(
+          LinuxKeyringStore(
+            keyring: _ErrnoKeyring(),
+            files: FileKeyValueStore(dir),
+          ),
+        ).load(),
+        throwsA(isA<FileSystemException>()),
+      );
 
-      expect(logged.join('\n'), contains('FileSystemException(13)'));
+      expect(logged, isEmpty);
     });
 
     test('a keyring PlatformException is logged by its code only', () async {
@@ -2111,4 +2291,43 @@ class _ErrorKeyring implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) async => throw StateError('no binding');
+}
+
+class _MissingPluginKeyring implements SecureKeyValueStore {
+  const _MissingPluginKeyring();
+
+  @override
+  Future<String?> read(String key) async => throw MissingPluginException();
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw MissingPluginException();
+
+  @override
+  Future<void> delete(String key) async => throw MissingPluginException();
+}
+
+class _UnexpectedErrorKeyring implements SecureKeyValueStore {
+  bool failReads = false;
+  bool failWrites = false;
+  bool failDeletes = false;
+  final data = <String, String>{};
+
+  @override
+  Future<String?> read(String key) async {
+    if (failReads) throw StateError('unexpected keyring read error');
+    return data[key];
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (failWrites) throw StateError('unexpected keyring write error');
+    data[key] = value;
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    if (failDeletes) throw StateError('unexpected keyring delete error');
+    data.remove(key);
+  }
 }

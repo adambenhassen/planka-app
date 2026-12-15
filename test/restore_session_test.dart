@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/profile_lock.dart';
 import 'package:planka_app/main.dart';
+import 'package:planka_app/ui/error_handling.dart';
 
 void main() {
   test('a successful restore starts the app with no startup error', () async {
@@ -16,7 +19,7 @@ void main() {
     expect(error, isA<AppAlreadyOpenException>());
   });
 
-  test('other restore errors are logged and returned redacted', () async {
+  test('restore errors are logged and hidden from UI', () async {
     final logged = <String>[];
     final previous = debugPrint;
     debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
@@ -26,11 +29,26 @@ void main() {
       () async => throw StateError('token raw-token-text'),
     );
 
-    expect(error, 'Bad state: [REDACTED]');
+    expect(error, isA<StartupRestoreFailure>());
     final output = logged.join('\n');
     expect(output, contains('StateError'));
     expect(output, contains('.dart'));
     expect(output, contains('[REDACTED]'));
     expect(output, isNot(contains('raw-token-text')));
+  });
+
+  test('filesystem paths stay in logs, not the UI', () async {
+    const path = '/home/sam/.planka_app/accounts';
+    final logged = <String>[];
+    final previous = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+    addTearDown(() => debugPrint = previous);
+
+    final error = await restoreSession(
+      () async => throw const FileSystemException('denied', path),
+    );
+
+    expect(error, isA<StartupRestoreFailure>());
+    expect(logged.join('\n'), contains(path));
   });
 }

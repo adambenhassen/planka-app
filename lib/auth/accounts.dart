@@ -18,6 +18,11 @@ abstract class SecureKeyValueStore {
   Future<void> delete(String key);
 }
 
+/// A user-visible explanation for keyring failures that safely use files.
+enum KeyringFallbackNotice { usingFileStorage, savedAccountsUnavailable }
+
+typedef KeyringFallbackCallback = void Function(KeyringFallbackNotice notice);
+
 /// The kind of a failure for a log line: the Secret Service code for a
 /// PlatformException, the OS errno for a FileSystemException (EACCES and EBUSY
 /// tell different causes apart), and the type otherwise. Messages and paths are
@@ -51,8 +56,12 @@ class FlutterSecureKeyValueStore implements SecureKeyValueStore {
 /// live without a keychain).
 class FileKeyValueStore implements SecureKeyValueStore {
   final Directory _dir;
+  final Future<void> Function(File file)? _deleteTemporaryFile;
   Future<void>? _tidied;
-  FileKeyValueStore(this._dir);
+  FileKeyValueStore(
+    this._dir, {
+    Future<void> Function(File file)? deleteTemporaryFile,
+  }) : _deleteTemporaryFile = deleteTemporaryFile;
 
   File _fileFor(String key) => File('${_dir.path}/$key');
 
@@ -84,9 +93,10 @@ class FileKeyValueStore implements SecureKeyValueStore {
     await for (final entry in _dir.list()) {
       if (entry is! File || !entry.path.endsWith('.tmp')) continue;
       try {
-        await entry.delete();
+        await (_deleteTemporaryFile?.call(entry) ?? entry.delete());
       } on FileSystemException catch (e) {
         if (!await entry.exists()) continue;
+        _logFileFailure('temporary cleanup', e);
         failure ??= FileSystemException(
           'temporary file cannot be removed',
           entry.path,
@@ -226,11 +236,16 @@ SecureKeyValueStore linuxKeyValueStore({
   required String? home,
   SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
   ProfileLock? lock,
+  KeyringFallbackCallback? onFallback,
 }) {
   if (home == null) return const NoHomeKeyValueStore();
   final dir = Directory('$home/.planka_app');
   return ProfileLockedStore(
-    LinuxKeyringStore(keyring: keyring, files: FileKeyValueStore(dir)),
+    LinuxKeyringStore(
+      keyring: keyring,
+      files: FileKeyValueStore(dir),
+      onFallback: onFallback,
+    ),
     lock ?? FileProfileLock(dir),
   );
 }
@@ -253,6 +268,8 @@ SecureKeyValueStore linuxKeyValueStore({
 /// file value is applied first. An unmarked file value is an upgrade when the
 /// keyring holds nothing for the key and stale otherwise. A failed step keeps
 /// the file and its marker, and the launch uses the file store.
+enum _FallbackMarkerKind { replace, merge }
+
 class LinuxKeyringStore implements SecureKeyValueStore {
   /// Every key [AccountStore] writes.
   static const _storedKeys = [
@@ -264,16 +281,19 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Marker names share the file store with data keys, so no data key may use
   /// this prefix.
   static const _markerPrefix = 'fallback.';
-  static const _replaceKind = 'replace';
-  static const _mergeKind = 'merge';
+  static const _replaceKind = _FallbackMarkerKind.replace;
+  static const _mergeKind = _FallbackMarkerKind.merge;
 
   /// Records that this profile's keyring has held account data.
   static const _flagKey = 'keyringHeld';
 
   final SecureKeyValueStore _keyring;
   final SecureKeyValueStore _files;
+  final KeyringFallbackCallback? onFallback;
   Future<void>? _migration;
   var _keyringActive = false;
+  var _keyringUnavailable = false;
+  final _keyringFailuresLogged = <String>{};
 
   /// Whether this profile is flagged. An unreadable flag counts as set.
   var _flagged = false;
@@ -287,7 +307,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// The keyring copy of each key this launch has read successfully. A read
   /// that found no value is recorded as null.
-  final _keyringRead = <String, String?>{};
+  final _keyringReadValues = <String, String?>{};
+  final _keyringReadKeys = <String>{};
 
   /// Whether this launch has returned a non-empty account list from the
   /// keyring. The startup probe alone does not count as serving accounts.
@@ -296,6 +317,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   LinuxKeyringStore({
     required SecureKeyValueStore keyring,
     required SecureKeyValueStore files,
+    this.onFallback,
   }) : assert(
          _storedKeys.every((key) => !key.startsWith(_markerPrefix)),
          'data keys must not use the marker prefix',
@@ -309,12 +331,16 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   static String _markerKey(String key) => '$_markerPrefix$key';
 
-  /// The kind of a key's fallback marker, or null when none is set. A value
-  /// that is not a valid kind, such as one left truncated by an interrupted
-  /// write, is no marker.
-  Future<String?> _markerKind(String key) async {
-    final kind = await _files.read(_markerKey(key));
-    return kind == _replaceKind || kind == _mergeKind ? kind : null;
+  /// Parses a fallback marker once. An unknown value is corrupt state, never an
+  /// absent marker, so callers fail closed instead of importing a stale file.
+  Future<_FallbackMarkerKind?> _markerKind(String key) async {
+    final value = await _files.read(_markerKey(key));
+    if (value == null) return null;
+    return switch (value) {
+      'replace' => _FallbackMarkerKind.replace,
+      'merge' => _FallbackMarkerKind.merge,
+      _ => throw const FormatException('unknown fallback marker kind'),
+    };
   }
 
   static const _removalKey = 'accountRemovalFailures';
@@ -327,9 +353,44 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// Logs that a step did not verify, naming the step and the key only, and
   /// reports the failure.
-  static bool _unverified(String step, String key) {
-    debugPrint('LinuxKeyringStore $step did not verify for $key');
+  static bool _unverified(String step, String key, String errorKind) {
+    debugPrint('LinuxKeyringStore $step did not verify for $key: $errorKind');
     return false;
+  }
+
+  void _rememberKeyringRead(String key, String? value) {
+    _keyringReadKeys.add(key);
+    _keyringReadValues[key] = value;
+  }
+
+  void _forgetKeyringRead(String key) {
+    _keyringReadKeys.remove(key);
+    _keyringReadValues.remove(key);
+  }
+
+  void _forgetEmptyKeyringReads() {
+    final emptyKeys = _keyringReadValues.entries
+        .where((entry) => entry.value == null)
+        .map((entry) => entry.key)
+        .toList();
+    _keyringReadKeys.removeAll(emptyKeys);
+    _keyringReadValues.removeWhere((_, value) => value == null);
+  }
+
+  void _reportKeyringFailure(String operation, String key, Object error) {
+    _keyringUnavailable = true;
+    _keyringActive = false;
+    if (_keyringFailuresLogged.add(key)) _logFailure(operation, key, error);
+    onFallback?.call(KeyringFallbackNotice.usingFileStorage);
+  }
+
+  void _reportSavedAccountsUnavailable() {
+    if (_keyringFailuresLogged.add('accounts')) {
+      debugPrint(
+        'LinuxKeyringStore accounts unavailable: keyring unreachable on flagged profile',
+      );
+    }
+    onFallback?.call(KeyringFallbackNotice.savedAccountsUnavailable);
   }
 
   /// Logs the operation, the key and the error kind only. An error's text can
@@ -348,15 +409,20 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// Reads the flag, then probes the keyring, so a keyring that is down does not
   /// start the launch as keyring-active. The probe's value counts as a read.
-  /// The probe catches any failure, including a platform plugin that is not
-  /// set up, because each means the keyring cannot be used for this launch.
+  /// Platform and missing-plugin failures mean the keyring cannot be used for
+  /// this launch. Unexpected errors propagate to the caller.
   Future<void> _migrate() async {
     _flagged = await _readFlag();
     try {
-      _keyringRead[_storedKeys.first] = await _keyring.read(_storedKeys.first);
-    } on Object catch (e) {
-      _logFailure('probe', _storedKeys.first, e);
-      _keyringActive = false;
+      _rememberKeyringRead(
+        _storedKeys.first,
+        await _keyring.read(_storedKeys.first),
+      );
+    } on PlatformException catch (e) {
+      _reportKeyringFailure('probe', _storedKeys.first, e);
+      return;
+    } on MissingPluginException catch (e) {
+      _reportKeyringFailure('probe', _storedKeys.first, e);
       return;
     }
     _keyringActive = await _reconcile();
@@ -366,7 +432,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     try {
       _flagStored = await _files.read(_flagKey) != null;
       return _flagStored;
-    } on Object catch (e) {
+    } on FileSystemException catch (e) {
       _logFailure('flag read', _flagKey, e);
       return true;
     }
@@ -392,7 +458,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     var allReconciled = true;
     for (final key in _storedKeys) {
       if (await _reconcileKey(key)) continue;
-      _keyringRead.remove(key);
+      _forgetKeyringRead(key);
       allReconciled = false;
     }
     return allReconciled;
@@ -407,13 +473,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     try {
       await files.removeTemporaryFiles();
       return true;
-    } on Object catch (e) {
+    } on FileSystemException catch (e) {
       debugPrint(
         'LinuxKeyringStore temporary cleanup failed: ${_failureKind(e)}',
       );
       // A cached null here would hide the unmarked file value, so drop it, as
       // the other early returns do.
-      _keyringRead.removeWhere((_, value) => value == null);
+      _forgetEmptyKeyringReads();
       return false;
     }
   }
@@ -428,13 +494,21 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         if (await _markerKind(key) != null) continue;
         if (await _files.read(key) == null) continue;
         if (await _readKeyring(key) == null) {
-          await _files.write(_markerKey(key), _replaceKind);
+          await _files.write(_markerKey(key), _FallbackMarkerKind.replace.name);
         }
-      } on Object catch (e) {
+      } on PlatformException catch (e) {
+        _reportKeyringFailure('stage', key, e);
+        _forgetEmptyKeyringReads();
+        return false;
+      } on MissingPluginException catch (e) {
+        _reportKeyringFailure('stage', key, e);
+        _forgetEmptyKeyringReads();
+        return false;
+      } on FileSystemException catch (e) {
         _logFailure('stage', key, e);
         // A cached null here would hide the unmarked file value, so drop it. A
         // value the keyring did hold is still a valid read.
-        _keyringRead.removeWhere((_, value) => value == null);
+        _forgetEmptyKeyringReads();
         return false;
       }
     }
@@ -444,9 +518,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// The keyring copy of [key] for this launch. It is read once, so the probe's
   /// read serves every later step that needs the same value.
   Future<String?> _readKeyring(String key) async {
-    if (_keyringRead.containsKey(key)) return _keyringRead[key];
+    if (_keyringReadKeys.contains(key)) return _keyringReadValues[key];
     final value = await _keyring.read(key);
-    _keyringRead[key] = value;
+    _rememberKeyringRead(key, value);
     return value;
   }
 
@@ -454,7 +528,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     try {
       final marker = await _markerKind(key);
       final fileValue = await _files.read(key);
-      if (marker == _mergeKind) {
+      if (marker == _FallbackMarkerKind.merge) {
         return await _restoreMerged(key, fileValue);
       }
       if (marker != null) {
@@ -466,7 +540,16 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       // With no file value, reading the keyring copy is this key's reconcile.
       await _readKeyring(key);
       return true;
-    } on Object catch (e) {
+    } on PlatformException catch (e) {
+      _reportKeyringFailure('reconcile', key, e);
+      return false;
+    } on MissingPluginException catch (e) {
+      _reportKeyringFailure('reconcile', key, e);
+      return false;
+    } on FormatException catch (e) {
+      _logFailure('reconcile', key, e);
+      return false;
+    } on FileSystemException catch (e) {
       _logFailure('reconcile', key, e);
       return false;
     }
@@ -479,14 +562,17 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<bool> _restoreReplaced(String key, String? fileValue) async {
     if (fileValue == null) {
       await _keyring.delete(key);
-      if (await _keyring.read(key) != null) return _unverified('restore', key);
+      if (await _keyring.read(key) != null) {
+        return _unverified('restore', key, 'value-still-present');
+      }
     } else {
       await _ensureFlag();
       await _keyring.write(key, fileValue);
-      if (await _keyring.read(key) != fileValue)
-        return _unverified('restore', key);
+      if (await _keyring.read(key) != fileValue) {
+        return _unverified('restore', key, 'read-back-mismatch');
+      }
     }
-    _keyringRead[key] = fileValue;
+    _rememberKeyringRead(key, fileValue);
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
     return true;
@@ -508,10 +594,18 @@ class LinuxKeyringStore implements SecureKeyValueStore {
           await _deleteQuietly(_keyring, preMergeKey);
         }
         if (staged) await _deleteQuietly(_files, _stagedKey(key));
-      } on Object catch (e) {
+      } on PlatformException catch (e) {
+        _reportKeyringFailure('leftover', key, e);
+        _forgetEmptyKeyringReads();
+        return false;
+      } on MissingPluginException catch (e) {
+        _reportKeyringFailure('leftover', key, e);
+        _forgetEmptyKeyringReads();
+        return false;
+      } on FileSystemException catch (e) {
         _logFailure('leftover', key, e);
         // A cached null here would hide a legacy file value, so drop it.
-        _keyringRead.removeWhere((_, value) => value == null);
+        _forgetEmptyKeyringReads();
         return false;
       }
     }
@@ -528,14 +622,15 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       if (await _keyring.read(preMerge) != null) {
         await _keyring.delete(preMerge);
         if (await _keyring.read(preMerge) != null) {
-          return _unverified('stage merge', key);
+          return _unverified('stage merge', key, 'value-still-present');
         }
       }
     } else {
       await _ensureFlag();
       await _keyring.write(preMerge, main);
-      if (await _keyring.read(preMerge) != main)
-        return _unverified('stage merge', key);
+      if (await _keyring.read(preMerge) != main) {
+        return _unverified('stage merge', key, 'read-back-mismatch');
+      }
     }
     await _files.write(_stagedKey(key), key);
     return true;
@@ -559,16 +654,17 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       await _ensureFlag();
       await _keyring.write(key, combined);
       if (await _keyring.read(key) != combined) {
-        return _unverified('merge', key);
+        return _unverified('merge', key, 'read-back-mismatch');
       }
     } else {
       // An earlier attempt may have left its value in the keyring, so it is
       // removed before the marker clears.
       await _keyring.delete(key);
-      if (await _keyring.read(key) != null)
-        return _unverified('merge clear', key);
+      if (await _keyring.read(key) != null) {
+        return _unverified('merge clear', key, 'value-still-present');
+      }
     }
-    _keyringRead[key] = combined;
+    _rememberKeyringRead(key, combined);
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
     await _deleteQuietly(_keyring, _preMergeKey(key));
@@ -604,7 +700,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<bool> _adoptUnmarked(String key, String fileValue) async {
     final keyringValue = await _readKeyring(key);
     if (keyringValue == null) {
-      await _files.write(_markerKey(key), _replaceKind);
+      await _files.write(_markerKey(key), _replaceKind.name);
       return _restoreReplaced(key, fileValue);
     }
     await _ensureFlag();
@@ -691,12 +787,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       try {
         final value = await _keyring.read(key);
-        _keyringRead[key] = value;
+        _rememberKeyringRead(key, value);
         if (key == 'accounts') _rememberKeyringAccounts(value);
         return value;
-      } on Object catch (e) {
-        _logFailure('read', key, e);
-        _keyringActive = false;
+      } on PlatformException catch (e) {
+        _reportKeyringFailure('read', key, e);
+      } on MissingPluginException catch (e) {
+        _reportKeyringFailure('read', key, e);
       }
     }
     return _readFromFiles(key);
@@ -709,7 +806,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     // The marker decides first, so a flagged profile never opens an unmarked
     // copy it will not serve.
     final kind = await _markerKind(key);
-    final readThisLaunch = _keyringRead.containsKey(key);
+    final readThisLaunch = _keyringReadKeys.contains(key);
     // A launch that serves keyring accounts must know the removal state in
     // full. Without a keyring read or a replace-marked value, it fails closed.
     if (key == _removalKey &&
@@ -720,11 +817,14 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     }
     if (kind != null) return _files.read(key);
     if (readThisLaunch) {
-      final value = _keyringRead[key];
+      final value = _keyringReadValues[key];
       if (key == 'accounts') _rememberKeyringAccounts(value);
       return value;
     }
-    if (_flagged) return null;
+    if (_flagged) {
+      if (_keyringUnavailable) _reportSavedAccountsUnavailable();
+      return null;
+    }
     return _files.read(key);
   }
 
@@ -733,21 +833,35 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (await _keyringReady()) {
       try {
         await _ensureFlag();
-        await _keyring.write(key, value);
-        // A keyring that stores other text would lose the value on the next
-        // launch, so the value counts as stored only once it reads back equal.
-        if (await _keyring.read(key) != value) {
-          throw StateError('keyring read-back differs');
-        }
-        _launchValues[key] = value;
-        if (key == 'accounts') _rememberKeyringAccounts(value);
-        // The keyring holds the value, so a stale file copy that cannot be
-        // removed here is removed by the next launch.
-        await _deleteQuietly(_files, key);
-        return;
-      } on Object catch (e) {
-        _logFailure('write', key, e);
+      } on FileSystemException catch (e) {
+        _logFailure('flag write', key, e);
         _keyringActive = false;
+        onFallback?.call(KeyringFallbackNotice.usingFileStorage);
+      }
+      if (_keyringActive) {
+        var stored = false;
+        try {
+          await _keyring.write(key, value);
+          if (await _keyring.read(key) == value) {
+            stored = true;
+          } else {
+            _unverified('write', key, 'read-back-mismatch');
+            _keyringActive = false;
+            onFallback?.call(KeyringFallbackNotice.usingFileStorage);
+          }
+        } on PlatformException catch (e) {
+          _reportKeyringFailure('write', key, e);
+        } on MissingPluginException catch (e) {
+          _reportKeyringFailure('write', key, e);
+        }
+        if (stored) {
+          _launchValues[key] = value;
+          if (key == 'accounts') _rememberKeyringAccounts(value);
+          // The keyring holds the value, so a stale file copy that cannot be
+          // removed here is removed by the next launch.
+          await _deleteQuietly(_files, key);
+          return;
+        }
       }
     }
     await _writeToFiles(key, value);
@@ -761,17 +875,26 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       final previousMarker = await _markerKind(key);
       final previous = await _files.read(key);
       await _files.delete(key);
+      var deleted = false;
       try {
         await _keyring.delete(key);
-        if (await _keyring.read(key) != null) {
-          throw StateError('keyring delete read-back differs');
+        if (await _keyring.read(key) == null) {
+          deleted = true;
+        } else {
+          _unverified('delete', key, 'value-still-present');
+          _keyringActive = false;
+          onFallback?.call(KeyringFallbackNotice.usingFileStorage);
         }
+      } on PlatformException catch (e) {
+        _reportKeyringFailure('delete', key, e);
+      } on MissingPluginException catch (e) {
+        _reportKeyringFailure('delete', key, e);
+      }
+      if (deleted) {
         _launchValues[key] = null;
+        _rememberKeyringRead(key, null);
         if (key == 'accounts') _servedKeyringAccounts = false;
         return;
-      } on Object catch (e) {
-        _logFailure('delete', key, e);
-        _keyringActive = false;
       }
       await _removeFromFiles(
         key,
@@ -786,13 +909,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// The marker kind for a fallback write or delete. An existing marker keeps
   /// its kind until reconciliation clears it. On a flagged profile, a key the
   /// launch has not read from the keyring is merged, and any other key replaces.
-  Future<String> _fallbackKind(String key) async {
+  Future<_FallbackMarkerKind> _fallbackKind(String key) async {
     final existing = await _markerKind(key);
-    if (existing != null &&
-        (existing == _replaceKind || existing == _mergeKind)) {
-      return existing;
-    }
-    return _flagged && !_keyringRead.containsKey(key)
+    if (existing != null) return existing;
+    return _flagged && !_keyringReadKeys.contains(key)
         ? _mergeKind
         : _replaceKind;
   }
@@ -806,7 +926,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final previous = await _files.read(key);
     await _files.write(key, value);
     try {
-      await _files.write(_markerKey(key), kind);
+      await _files.write(_markerKey(key), kind.name);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
       await _restoreFile(key, previous);
@@ -827,7 +947,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     await _forgetStaleStage(key);
     await _files.delete(key);
     try {
-      await _files.write(_markerKey(key), kind);
+      await _files.write(_markerKey(key), kind.name);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
       if (restorePreviousOnFailure) await _restoreFile(key, previous);
@@ -874,13 +994,22 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     }
   }
 
-  static Future<void> _deleteQuietly(
-    SecureKeyValueStore store,
-    String key,
-  ) async {
+  Future<void> _deleteQuietly(SecureKeyValueStore store, String key) async {
     try {
       await store.delete(key);
-    } on Object catch (e) {
+    } on PlatformException catch (e) {
+      if (identical(store, _keyring)) {
+        _reportKeyringFailure('cleanup', key, e);
+      } else {
+        _logFailure('cleanup', key, e);
+      }
+    } on MissingPluginException catch (e) {
+      if (identical(store, _keyring)) {
+        _reportKeyringFailure('cleanup', key, e);
+      } else {
+        _logFailure('cleanup', key, e);
+      }
+    } on FileSystemException catch (e) {
       _logFailure('cleanup', key, e);
     }
   }

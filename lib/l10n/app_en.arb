@@ -120,6 +120,18 @@
   "@errorAppAlreadyOpen": {
     "description": "Snackbar shown when a second instance starts while another holds this Linux profile"
   },
+  "errorStartupRestore": "Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.",
+  "@errorStartupRestore": {
+    "description": "Shown on startup when a saved session cannot be restored for an unexpected reason"
+  },
+  "noticeKeyringFileFallback": "The system keyring is unavailable. Planka is using local file storage until it can reconnect.",
+  "@noticeKeyringFileFallback": {
+    "description": "Persistent banner explaining that account data is using the local file store because the keyring is unavailable"
+  },
+  "noticeSavedAccountsUnavailable": "Saved accounts are unavailable until the system keyring is unlocked or reachable.",
+  "@noticeSavedAccountsUnavailable": {
+    "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts during a keyring outage"
+  },
 
   "loginSubtitle": "Sign in to your server",
   "@loginSubtitle": {

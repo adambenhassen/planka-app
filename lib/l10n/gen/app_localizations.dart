@@ -262,9 +262,29 @@ abstract class AppLocalizations {
   /// **'No home directory is set, so this account cannot be saved.'**
   String get errorNoHomeDirectory;
 
+  /// Snackbar shown when a second instance starts while another holds this Linux profile
+  ///
   /// In en, this message translates to:
   /// **'Planka is already open for this profile.'**
   String get errorAppAlreadyOpen;
+
+  /// Shown on startup when a saved session cannot be restored for an unexpected reason
+  ///
+  /// In en, this message translates to:
+  /// **'Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.'**
+  String get errorStartupRestore;
+
+  /// Persistent banner explaining that account data is using the local file store because the keyring is unavailable
+  ///
+  /// In en, this message translates to:
+  /// **'The system keyring is unavailable. Planka is using local file storage until it can reconnect.'**
+  String get noticeKeyringFileFallback;
+
+  /// Persistent banner shown when a flagged Linux profile cannot read saved accounts during a keyring outage
+  ///
+  /// In en, this message translates to:
+  /// **'Saved accounts are unavailable until the system keyring is unlocked or reachable.'**
+  String get noticeSavedAccountsUnavailable;
 
   /// Subtitle under the app name on the login screen
   ///

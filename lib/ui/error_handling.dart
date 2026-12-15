@@ -5,6 +5,11 @@ import '../auth/accounts.dart';
 import '../l10n/gen/app_localizations.dart';
 import '../security_redaction.dart';
 
+/// Safe startup state used in place of exposing an internal restore error.
+class StartupRestoreFailure implements Exception {
+  const StartupRestoreFailure();
+}
+
 /// The user-facing text for [error].
 String apiErrorMessage(BuildContext context, Object error) => switch (error) {
   ApiException(statusCode: 401) =>
@@ -13,6 +18,7 @@ String apiErrorMessage(BuildContext context, Object error) => switch (error) {
   AccountStorageUnavailableException() =>
     AppLocalizations.of(context).errorNoHomeDirectory,
   AppAlreadyOpenException() => AppLocalizations.of(context).errorAppAlreadyOpen,
+  StartupRestoreFailure() => AppLocalizations.of(context).errorStartupRestore,
   _ => redactDiagnostic(error),
 };
 

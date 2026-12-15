@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
@@ -16,14 +17,16 @@ Account _account() => Account(
 /// Every call fails, so the test never reaches a real keyring.
 class _UnreachableKeyring implements SecureKeyValueStore {
   @override
-  Future<String?> read(String key) async => throw StateError('no keyring');
+  Future<String?> read(String key) async =>
+      throw PlatformException(code: 'keyring-unavailable');
 
   @override
   Future<void> write(String key, String value) async =>
-      throw StateError('no keyring');
+      throw PlatformException(code: 'keyring-unavailable');
 
   @override
-  Future<void> delete(String key) async => throw StateError('no keyring');
+  Future<void> delete(String key) async =>
+      throw PlatformException(code: 'keyring-unavailable');
 }
 
 /// Records each keyring call, and holds no account.

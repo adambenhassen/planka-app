@@ -20,10 +20,31 @@ final accountStoreProvider = Provider<AccountStore>((ref) {
   final SecureKeyValueStore store = (Platform.isAndroid || Platform.isIOS)
       ? const FlutterSecureKeyValueStore()
       : Platform.isLinux
-      ? linuxKeyValueStoreFor(Platform.environment)
+      ? linuxKeyValueStoreFor(
+          Platform.environment,
+          onFallback: (notice) =>
+              ref.read(keyringFallbackNoticeProvider.notifier).report(notice),
+        )
       : desktopKeyValueStoreFor(Platform.environment);
   return AccountStore(store);
 });
+
+final keyringFallbackNoticeProvider =
+    NotifierProvider<KeyringFallbackNoticeNotifier, KeyringFallbackNotice?>(
+      KeyringFallbackNoticeNotifier.new,
+    );
+
+class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
+  @override
+  KeyringFallbackNotice? build() => null;
+
+  void report(KeyringFallbackNotice notice) {
+    if (state == KeyringFallbackNotice.savedAccountsUnavailable) return;
+    state = notice;
+  }
+
+  void dismiss() => state = null;
+}
 
 /// Desktop store for [environment]. With no home directory it persists nothing,
 /// rather than falling back to the system temp directory, where another local
@@ -40,7 +61,12 @@ SecureKeyValueStore desktopKeyValueStoreFor(Map<String, String> environment) {
 SecureKeyValueStore linuxKeyValueStoreFor(
   Map<String, String> environment, {
   SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
-}) => linuxKeyValueStore(home: _desktopHome(environment), keyring: keyring);
+  KeyringFallbackCallback? onFallback,
+}) => linuxKeyValueStore(
+  home: _desktopHome(environment),
+  keyring: keyring,
+  onFallback: onFallback,
+);
 
 /// HOME, then USERPROFILE. Null when neither is set to a non-empty value.
 String? _desktopHome(Map<String, String> environment) {
