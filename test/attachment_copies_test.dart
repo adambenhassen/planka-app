@@ -147,6 +147,35 @@ void main() {
     skip: Platform.isWindows ? 'POSIX modes do not apply on Windows' : false,
   );
 
+  test(
+    'a validated run reuses private ancestor checks for later opens',
+    () async {
+      const uid = 1234;
+      final ownerChecks = <String>[];
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => support,
+        temporaryDirectory: () async => temp,
+        ownerUid: (path) async {
+          ownerChecks.add(path);
+          return uid;
+        },
+        currentUid: () async => uid,
+      );
+      addTearDown(copy.close);
+
+      final firstPath = await copy.prepare('a1', 'report.pdf');
+      final runPath = p.dirname(p.dirname(firstPath));
+      expect(ownerChecks, contains(support.path));
+      expect(ownerChecks, contains(runPath));
+
+      ownerChecks.clear();
+      final secondPath = await copy.prepare('a2', 'second.pdf');
+
+      expect(ownerChecks, unorderedEquals([p.dirname(secondPath), secondPath]));
+    },
+    skip: Platform.isWindows ? 'POSIX owners do not apply on Windows' : false,
+  );
+
   for (final (label, requested, wrong, matches) in [
     (
       'copy directory',

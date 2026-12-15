@@ -225,6 +225,7 @@ class AttachmentCopies {
   Future<void>? _staleScan;
   int _opened = 0;
   Future<int>? _myUid;
+  String? _validatedPrivateRunPath;
 
   /// Every error and stack trace that stopped a purge, in order.
   final List<({Object error, StackTrace stackTrace})> _purgeErrors = [];
@@ -1144,27 +1145,33 @@ class AttachmentCopies {
       throw FileSystemException('cached copies run changed location', run.path);
     }
     if (!_usesPosixModes()) return;
-    final sharedPath = await _privateFailurePath(run.path);
-    if (sharedPath != null) {
-      throw FileSystemException(
-        'cached copies run is under a shared directory: $sharedPath',
-        sharedPath,
-      );
+    final alreadyValidated = _validatedPrivateRunPath == run.path;
+    if (!alreadyValidated) {
+      // Another user cannot change ownership or replace these validated
+      // ancestors. The run's type, location, and modes are still checked below.
+      final sharedPath = await _privateFailurePath(run.path);
+      if (sharedPath != null) {
+        throw FileSystemException(
+          'cached copies run is under a shared directory: $sharedPath',
+          sharedPath,
+        );
+      }
     }
     await _verifyPosixMode(
       p.dirname(run.path),
       '700',
       FileSystemEntityType.directory,
       'copies root',
-      requireOwner: true,
+      requireOwner: !alreadyValidated,
     );
     await _verifyPosixMode(
       run.path,
       '700',
       FileSystemEntityType.directory,
       'copies run directory',
-      requireOwner: true,
+      requireOwner: !alreadyValidated,
     );
+    _validatedPrivateRunPath = run.path;
   }
 
   void _throwIfPurgeFailed() {
