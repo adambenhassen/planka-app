@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'api/planka_api.dart';
+import 'attachment_copies.dart';
 import 'auth/auth_providers.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
@@ -16,13 +17,16 @@ Future<void> main() async {
   // and never throws.
   unawaited(purgeLegacyLinuxImageCache());
   final container = ProviderContainer();
+  // Copies from earlier runs are removed in the background, so the first frame
+  // does not wait for them. prepare waits for this cleanup, so no attachment
+  // is downloaded before it finishes.
+  unawaited(purgeStaleCopiesAtLaunch(container));
   // Rehydrate the persisted session before the first frame so a returning user
   // lands on their boards instead of the login screen.
   await container.read(currentAccountProvider.notifier).restore();
-  runApp(UncontrolledProviderScope(
-    container: container,
-    child: const PlankaApp(),
-  ));
+  runApp(
+    UncontrolledProviderScope(container: container, child: const PlankaApp()),
+  );
 }
 
 class PlankaApp extends ConsumerWidget {

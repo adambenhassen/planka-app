@@ -317,6 +317,33 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get cardAttachmentCopyRefused =>
+      'The attachment could not be opened because a private copy could not be created. Check storage permissions and restart the app.';
+
+  @override
+  String cardAttachmentCopyRefusedPath(String path) {
+    return 'The attachment could not be opened because a private copy could not be created at this path:\n$path\nCheck the path and its permissions, make the attachment copies folder owner-only, then restart the app.';
+  }
+
+  @override
+  String get cardAttachmentCopyPurgeRefused =>
+      'The attachment could not be opened because earlier attachment copies could not be removed. Resolve the cleanup issue, then restart the app.';
+
+  @override
+  String cardAttachmentCopyPurgeRefusedPath(String path) {
+    return 'The attachment could not be opened because earlier attachment copies could not be removed at this path:\n$path\nResolve the cleanup issue, then restart the app.';
+  }
+
+  @override
+  String get cardAttachmentCopyRefusedHome =>
+      'The attachment could not be opened because the HOME environment variable is not set. Set HOME to a private writable location, then restart the app.';
+
+  @override
+  String cardAttachmentCopyRefusedBackup(String path) {
+    return 'The attachment could not be opened because its private copy could not be excluded from backup at this path:\n$path\nUpdate to a supported app version, then restart the app before trying again.';
+  }
+
+  @override
   String get moveCardTitle => 'Move card';
 
   @override

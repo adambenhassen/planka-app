@@ -1,9 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../api/models.dart';
+import '../attachment_copies.dart';
 import '../api/planka_api.dart';
 import 'custom_fields_manager_sheet.dart';
 import '../auth/auth_providers.dart';
@@ -121,6 +123,11 @@ class _GuardedModalBottomSheetRoute extends ModalBottomSheetRoute<dynamic> {
   }
 }
 
+/// Hands a downloaded copy to the platform's default app. A seam for tests: the
+/// plugin call cannot run under flutter_test.
+final attachmentOpenerProvider =
+    Provider<Future<OpenResult> Function(String path)>((ref) => OpenFilex.open);
+
 class CardSheet extends ConsumerStatefulWidget {
   const CardSheet({
     super.key,
@@ -184,23 +191,111 @@ class _CardSheetState extends ConsumerState<CardSheet> {
     _runDetached(messenger, errorColor, run);
   }
 
-  /// Downloads an attachment to the temp dir (cookie-authenticated, root-level
-  /// download route) and opens it with the platform default app.
+  /// Downloads an attachment to an owner-only copy (cookie-authenticated,
+  /// root-level download route) and opens it with the platform default app.
   Future<void> _openAttachment(
+    BuildContext context,
     AppLocalizations l10n,
     PlankaApi api,
     PlankaAttachment a,
   ) async {
-    final dir = await getTemporaryDirectory();
-    // Attachment names are user-supplied; strip path separators so they can't
-    // escape the temp directory.
-    final safeName = a.name.replaceAll(RegExp(r'[/\\]'), '_');
-    final path = '${dir.path}/planka-${a.id}-$safeName';
+    // Read before the first await: dismissing the sheet disposes this ref, and
+    // the download can outlive the sheet.
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    final copies = ref.read(attachmentCopiesProvider);
+    final opener = ref.read(attachmentOpenerProvider);
+    final String path;
+    try {
+      path = await copies.prepare(a.id, a.name);
+    } on FileSystemException catch (e) {
+      // The owner needs the location and the step that makes opening available.
+      final cause = e is AttachmentCopiesRefusal
+          ? e.reason.name
+          : e.runtimeType;
+      final diagnosticPaths = <String>{
+        if (e.path != null && e.path!.isNotEmpty) e.path!,
+        if (e is AttachmentCopiesRefusal) ...e.diagnosticPaths,
+      };
+      final diagnostic = attachmentCopiesDiagnostic(
+        e.message,
+        paths: diagnosticPaths,
+      );
+      final osError = attachmentCopiesDiagnostic(
+        e.osError,
+        paths: diagnosticPaths,
+      );
+      debugPrint(
+        'attachment copies refused: $cause: $diagnostic; osError: $osError',
+      );
+      final refusedPath = e.path;
+      final refusalMessage = switch (e) {
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.purgeFailure,
+          path: final String path,
+        ) =>
+          l10n.cardAttachmentCopyPurgeRefusedPath(path),
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.purgeFailure,
+        ) =>
+          l10n.cardAttachmentCopyPurgeRefused,
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.homeUnavailable,
+        ) =>
+          l10n.cardAttachmentCopyRefusedHome,
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.backupExclusion,
+          path: final String path,
+        ) =>
+          l10n.cardAttachmentCopyRefusedBackup(path),
+        _ =>
+          refusedPath == null || refusedPath.isEmpty
+              ? l10n.cardAttachmentCopyRefused
+              : l10n.cardAttachmentCopyRefusedPath(refusedPath),
+      };
+      final refusalDetails = switch (e) {
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.homeUnavailable,
+        ) =>
+          '',
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.backupExclusion,
+        ) =>
+          '',
+        AttachmentCopiesRefusal(:final diagnostic) =>
+          attachmentCopiesDiagnostic(diagnostic, paths: diagnosticPaths),
+        _ => attachmentCopiesDiagnostic(e.message, paths: diagnosticPaths),
+      };
+      final dialogMessage = refusalDetails.isEmpty
+          ? refusalMessage
+          : '$refusalMessage\n\n$refusalDetails';
+      if (!context.mounted) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(dialogMessage), backgroundColor: errorColor),
+        );
+        return;
+      }
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          content: SingleChildScrollView(child: SelectableText(dialogMessage)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text(
+                MaterialLocalizations.of(dialogContext).okButtonLabel,
+              ),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
     await api.download(
       '/attachments/${a.id}/download/${Uri.encodeComponent(a.name)}',
       path,
     );
-    final result = await OpenFilex.open(path);
+    final result = await opener(path);
     if (result.type != ResultType.done) {
       throw ApiException(
         null,
@@ -517,7 +612,7 @@ class _CardSheetState extends ConsumerState<CardSheet> {
                 guardMutation(context, notifier.setCover(cardId, id)),
             onOpen: (a) => guardMutation(
               context,
-              _openAttachment(l10n, ref.read(apiProvider), a),
+              _openAttachment(context, l10n, ref.read(apiProvider), a),
             ),
             onUpload: (path, name) => guardMutation(
               context,

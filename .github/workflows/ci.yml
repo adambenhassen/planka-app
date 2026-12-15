@@ -31,9 +31,8 @@ jobs:
           flutter test --dart-define=ENABLE_IN_APP_UPDATER=false \
             test/update/store_flavor_updater_test.dart
 
-  # The macOS cache paths (the sqflite index, its sidecars, and the macOS branch
-  # of the store factory) only run on macOS, and the ubuntu test job never
-  # reaches them. Run the two cache test files on a macOS runner.
+  # Cache and attachment-copy code has macOS-only branches that the Ubuntu
+  # test job never reaches. Run their tests on a macOS runner.
   test-macos:
     runs-on: macos-latest
     steps:
@@ -44,11 +43,27 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - run: flutter test test/attachment_copies_test.dart
+      - run: flutter test test/ui/card_sheet_download_location_test.dart
       - name: Test owner-only cache paths on macOS
         run: |
           flutter test test/cache_permissions_test.dart \
             test/api/media_cache_test.dart \
             test/state/envelope_cache_test.dart
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install unzip for Flutter setup
+        run: choco install unzip --no-progress -y
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/attachment_copies_test.dart
 
   # Analysis and widget tests never compile the real app, so a breakage that
   # only shows up at build time (assets, manifest, platform config, codegen)

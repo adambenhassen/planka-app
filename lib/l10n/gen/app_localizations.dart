@@ -688,6 +688,42 @@ abstract class AppLocalizations {
   /// **'Could not open {name}: {message}'**
   String cardOpenAttachmentFailed(String name, String message);
 
+  /// Dialog shown when the app cannot safely create a private attachment copy
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because a private copy could not be created. Check storage permissions and restart the app.'**
+  String get cardAttachmentCopyRefused;
+
+  /// Dialog shown when an unsafe attachment-copy path can be named
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because a private copy could not be created at this path:\n{path}\nCheck the path and its permissions, make the attachment copies folder owner-only, then restart the app.'**
+  String cardAttachmentCopyRefusedPath(String path);
+
+  /// Dialog shown when earlier attachment copies could not be removed
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because earlier attachment copies could not be removed. Resolve the cleanup issue, then restart the app.'**
+  String get cardAttachmentCopyPurgeRefused;
+
+  /// Dialog shown when a failed attachment-copy purge has a path to fix
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because earlier attachment copies could not be removed at this path:\n{path}\nResolve the cleanup issue, then restart the app.'**
+  String cardAttachmentCopyPurgeRefusedPath(String path);
+
+  /// Dialog shown when the app cannot find a home directory for private attachment copies
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because the HOME environment variable is not set. Set HOME to a private writable location, then restart the app.'**
+  String get cardAttachmentCopyRefusedHome;
+
+  /// Dialog shown when attachment copies cannot be excluded from backup
+  ///
+  /// In en, this message translates to:
+  /// **'The attachment could not be opened because its private copy could not be excluded from backup at this path:\n{path}\nUpdate to a supported app version, then restart the app before trying again.'**
+  String cardAttachmentCopyRefusedBackup(String path);
+
   /// Title of the move-card dialog
   ///
   /// In en, this message translates to:
