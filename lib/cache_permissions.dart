@@ -522,7 +522,10 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
     }
   }
   if (firstFailure != null) {
-    Error.throwWithStackTrace(firstFailure!, firstFailureStack!);
+    Error.throwWithStackTrace(
+      firstFailure,
+      firstFailureStack ?? StackTrace.current,
+    );
   }
 }
 
