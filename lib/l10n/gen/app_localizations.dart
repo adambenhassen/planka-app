@@ -298,6 +298,12 @@ abstract class AppLocalizations {
   /// **'Saved profile data is corrupt. No saved account was opened. Sign in again to continue.'**
   String get noticeCorruptProfileData;
 
+  /// Persistent banner explaining that an expired account could not be removed from partial Linux profile storage
+  ///
+  /// In en, this message translates to:
+  /// **'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.'**
+  String get noticeExpiredAccountPruningFailed;
+
   /// Subtitle under the app name on the login screen
   ///
   /// In en, this message translates to:

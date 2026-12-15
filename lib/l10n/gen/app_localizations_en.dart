@@ -117,6 +117,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Saved profile data is corrupt. No saved account was opened. Sign in again to continue.';
 
   @override
+  String get noticeExpiredAccountPruningFailed =>
+      'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override

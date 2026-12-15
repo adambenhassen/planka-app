@@ -140,6 +140,10 @@
   "@noticeCorruptProfileData": {
     "description": "Persistent banner explaining that corrupted profile data prevented saved accounts from opening and directs the user to sign in"
   },
+  "noticeExpiredAccountPruningFailed": "Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.",
+  "@noticeExpiredAccountPruningFailed": {
+    "description": "Persistent banner explaining that an expired account could not be removed from partial Linux profile storage"
+  },
 
   "loginSubtitle": "Sign in to your server",
   "@loginSubtitle": {

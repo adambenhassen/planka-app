@@ -18,12 +18,13 @@ abstract class SecureKeyValueStore {
   Future<void> delete(String key);
 }
 
-/// A user-visible explanation for keyring failures that safely use files.
+/// A user-visible explanation for account storage fallback or failure.
 enum KeyringFallbackNotice {
   usingFileStorage,
   profileStorageUnavailable,
   savedAccountsUnavailable,
   corruptProfileData,
+  expiredAccountPruningFailed,
 }
 
 typedef KeyringFallbackCallback = void Function(KeyringFallbackNotice notice);

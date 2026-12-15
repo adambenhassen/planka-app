@@ -79,6 +79,31 @@ void main() {
   });
 
   testWidgets(
+    'failed expired-account pruning is surfaced above outage notice',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final notice = container.read(keyringFallbackNoticeProvider.notifier);
+      notice.report(KeyringFallbackNotice.savedAccountsUnavailable);
+      notice.report(KeyringFallbackNotice.expiredAccountPruningFailed);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: KeyringFallbackBanner(child: const Scaffold()),
+          ),
+        ),
+      );
+
+      final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+      expect(find.text(l10n.noticeExpiredAccountPruningFailed), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'corrupt profile state explains that the user can sign in again',
     (tester) async {
       final container = ProviderContainer();

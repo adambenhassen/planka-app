@@ -2841,6 +2841,51 @@ void main() {
     );
 
     test(
+      'failed cold-outage expiry pruning still expires and reports the failure',
+      () async {
+        final keyring = _FakeKeyring();
+        final original = _userAccount('a', 'a-token');
+        final expired = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([original]);
+        await seed.writeCurrentId(original.id);
+
+        keyring.reachable = false;
+        final failedWrites = <String>{};
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failWrite: failedWrites,
+            ),
+          ),
+        );
+        final container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        expect(await container.read(accountsProvider.future), isEmpty);
+        await container.read(accountsProvider.notifier).upsert(expired);
+        await container.read(currentAccountProvider.notifier).select(expired);
+        failedWrites.add('accounts');
+
+        await container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(expired);
+
+        expect(container.read(currentAccountProvider), isNull);
+        expect(container.read(authExpiredProvider), same(expired));
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.expiredAccountPruningFailed,
+        );
+        expect((await store.load()).single.id, expired.id);
+      },
+    );
+
+    test(
       'restore retains verified removal state when its merge snapshot write fails',
       () async {
         final keyring = _FakeKeyring();

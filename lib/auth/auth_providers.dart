@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/models.dart';
@@ -62,6 +63,11 @@ class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
       state = notice;
       return;
     }
+    if (notice == KeyringFallbackNotice.expiredAccountPruningFailed) {
+      state = notice;
+      return;
+    }
+    if (state == KeyringFallbackNotice.expiredAccountPruningFailed) return;
     if (state == KeyringFallbackNotice.savedAccountsUnavailable) return;
     if (state == KeyringFallbackNotice.profileStorageUnavailable &&
         notice == KeyringFallbackNotice.usingFileStorage) {
@@ -406,7 +412,17 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   Future<void> expireIfCurrent(Account expected) {
     return _enqueueSelection(() async {
       if (!_sameAccount(state, expected)) return;
-      await ref.read(accountsProvider.notifier).removeExpired(expected);
+      try {
+        await ref.read(accountsProvider.notifier).removeExpired(expected);
+      } on Object catch (error) {
+        debugPrint(
+          'CurrentAccountNotifier expired-account pruning failed: '
+          '${error.runtimeType}',
+        );
+        ref
+            .read(keyringFallbackNoticeProvider.notifier)
+            .report(KeyringFallbackNotice.expiredAccountPruningFailed);
+      }
       await _selectNow(
         null,
         invalidateState: true,
