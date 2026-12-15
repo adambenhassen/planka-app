@@ -16,24 +16,21 @@ void main() {
     expect(error, isA<AppAlreadyOpenException>());
   });
 
-  test(
-    'any other restore error is logged with its type and stack, then rethrown',
-    () async {
-      final logged = <String>[];
-      final previous = debugPrint;
-      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
-      addTearDown(() => debugPrint = previous);
-      final failure = StateError('raw-token-text');
+  test('other restore errors are logged and returned redacted', () async {
+    final logged = <String>[];
+    final previous = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+    addTearDown(() => debugPrint = previous);
 
-      await expectLater(
-        restoreSession(() async => throw failure),
-        throwsA(same(failure)),
-      );
+    final error = await restoreSession(
+      () async => throw StateError('token raw-token-text'),
+    );
 
-      final output = logged.join('\n');
-      expect(output, contains('StateError'));
-      expect(output, contains('.dart'));
-      expect(output, isNot(contains('raw-token-text')));
-    },
-  );
+    expect(error, 'Bad state: [REDACTED]');
+    final output = logged.join('\n');
+    expect(output, contains('StateError'));
+    expect(output, contains('.dart'));
+    expect(output, contains('[REDACTED]'));
+    expect(output, isNot(contains('raw-token-text')));
+  });
 }

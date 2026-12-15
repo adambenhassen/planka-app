@@ -5,6 +5,7 @@ import 'auth/auth_providers.dart';
 import 'auth/profile_lock.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
+import 'security_redaction.dart';
 import 'ui/startup_error_app.dart';
 import 'ui/theme/app_theme.dart';
 
@@ -29,8 +30,8 @@ Future<void> main() async {
 
 /// Runs [restore] and returns the error that keeps the app on the startup error
 /// screen, or null when the session is restored. Only [AppAlreadyOpenException]
-/// is shown: another instance holds this profile. Any other failure is logged
-/// with its type and stack, then rethrown to the zone's error handler.
+/// is returned directly: another instance holds this profile. Any other
+/// failure is logged with a redacted error and stack, then returned redacted.
 Future<Object?> restoreSession(Future<void> Function() restore) async {
   try {
     await restore();
@@ -38,8 +39,12 @@ Future<Object?> restoreSession(Future<void> Function() restore) async {
   } on AppAlreadyOpenException catch (error) {
     return error;
   } on Object catch (error, stack) {
-    debugPrint('Session restore failed: ${error.runtimeType}\n$stack');
-    rethrow;
+    final message = redactDiagnostic(error);
+    debugPrint(
+      'Session restore failed (${error.runtimeType}): $message\n'
+      '${redactDiagnostic(stack)}',
+    );
+    return message;
   }
 }
 
