@@ -1868,6 +1868,7 @@ void main() {
           );
         },
       );
+      addTearDown(copy.close);
 
       final preparedPath = await copy.prepare('a1', 'new-report.pdf');
 
