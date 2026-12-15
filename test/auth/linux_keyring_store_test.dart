@@ -266,7 +266,8 @@ Account _userAccount(String userId, String token) => Account(
 
 /// File store whose marker write truncates the marker file and then fails, as
 /// an interrupted write does.
-class _TruncatingMarkerFiles implements SecureKeyValueStore {
+class _TruncatingMarkerFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
   _TruncatingMarkerFiles(this._inner, this._dir, this._marker);
 
   final SecureKeyValueStore _inner;
@@ -287,10 +288,14 @@ class _TruncatingMarkerFiles implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
 /// File store whose writes or deletes fail for the keys it names.
-class _FaultyFiles implements SecureKeyValueStore {
+class _FaultyFiles implements SecureKeyValueStore, TemporaryFileCleaner {
   _FaultyFiles(
     this._inner, {
     this.failRead = const {},
@@ -326,11 +331,16 @@ class _FaultyFiles implements SecureKeyValueStore {
     }
     await _inner.delete(key);
   }
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
 /// File store whose marker publication fails and whose second account write
 /// fails while trying to restore the previous value.
-class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
+class _FailMarkerAndRestoreFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
   _FailMarkerAndRestoreFiles(
     this._inner,
     this._marker, {
@@ -358,10 +368,15 @@ class _FailMarkerAndRestoreFiles implements SecureKeyValueStore {
 
   @override
   Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
 /// File store whose first delete of one key fails and later deletes succeed.
-class _FailFirstFileDelete implements SecureKeyValueStore {
+class _FailFirstFileDelete
+    implements SecureKeyValueStore, TemporaryFileCleaner {
   _FailFirstFileDelete(this._inner, this._key);
 
   final SecureKeyValueStore _inner;
@@ -382,11 +397,16 @@ class _FailFirstFileDelete implements SecureKeyValueStore {
     }
     await _inner.delete(key);
   }
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
 /// Leaves an unmarked stale current ID during startup, then fails publishing
 /// the fallback marker after sign-out removes that stale file.
-class _StaleCurrentIdRollbackFiles implements SecureKeyValueStore {
+class _StaleCurrentIdRollbackFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
   _StaleCurrentIdRollbackFiles(this._inner);
 
   final SecureKeyValueStore _inner;
@@ -411,6 +431,10 @@ class _StaleCurrentIdRollbackFiles implements SecureKeyValueStore {
     }
     await _inner.delete(key);
   }
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
 /// File store whose stale temporary file cannot be removed. Reads, writes and
@@ -1378,9 +1402,12 @@ void main() {
         addTearDown(container.dispose);
 
         await container.read(currentAccountProvider.notifier).restore();
+        expect(await container.read(accountsProvider.future), isEmpty);
         await expectLater(
-          container.read(accountsProvider.future),
-          throwsStateError,
+          container
+              .read(accountsProvider.notifier)
+              .upsert(account),
+          throwsA(isA<CorruptProfileStateException>()),
         );
 
         expect(container.read(currentAccountProvider), isNull);
@@ -1481,9 +1508,11 @@ void main() {
         final failingAccounts = failing.listen(accountsProvider, (_, _) {});
         addTearDown(failingAccounts.close);
 
+        await failing.read(currentAccountProvider.notifier).restore();
+        expect(await failing.read(accountsProvider.future), isEmpty);
         await expectLater(
-          failing.read(currentAccountProvider.notifier).restore(),
-          throwsStateError,
+          failing.read(accountsProvider.notifier).upsert(added),
+          throwsA(isA<CorruptProfileStateException>()),
         );
         expect(failing.read(currentAccountProvider), isNull);
         expect(keyring.data['accounts'], originalAccounts);
@@ -2368,7 +2397,10 @@ void main() {
         keyring.unreadableKeys.add('accountRemovalFailures');
         final failing = _launch(keyring, dir);
         expect(_tokens(await failing.load()), ['a-token']);
-        await expectLater(failing.loadRemovalFailures(), throwsStateError);
+        await expectLater(
+          failing.loadRemovalFailures(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
         expect(keyring.data['accounts'], original);
 
         keyring.unreadableKeys.clear();
@@ -2407,11 +2439,13 @@ void main() {
         );
         addTearDown(container.dispose);
 
-        await expectLater(
-          container.read(currentAccountProvider.notifier).restore(),
-          throwsStateError,
-        );
+        await container.read(currentAccountProvider.notifier).restore();
         expect(container.read(currentAccountProvider), isNull);
+        expect(await container.read(accountsProvider.future), isEmpty);
+        await expectLater(
+          container.read(accountsProvider.notifier).upsert(accountC),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
       },
     );
 
@@ -2731,6 +2765,20 @@ void main() {
           'a-token',
           'b-token',
         ]);
+      },
+    );
+
+    test(
+      'a file adapter without temporary cleanup support is rejected',
+      () async {
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: _FakeKeyring(),
+            files: _FakeKeyring(),
+          ),
+        );
+
+        await expectLater(store.load(), throwsStateError);
       },
     );
 

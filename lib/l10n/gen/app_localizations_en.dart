@@ -114,7 +114,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeCorruptProfileData =>
-      'Saved profile data is corrupt. No saved account was opened. Sign in again to continue.';
+      'Saved profile data could not be verified. Sign-in is blocked for this launch. Check the system keyring and profile file permissions, then restart Planka.';
 
   @override
   String get noticeExpiredAccountPruningFailed =>

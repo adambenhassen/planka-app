@@ -17,6 +17,8 @@ String apiErrorMessage(BuildContext context, Object error) => switch (error) {
   ApiException(:final message) => message,
   AccountStorageUnavailableException() =>
     AppLocalizations.of(context).errorNoHomeDirectory,
+  CorruptProfileStateException() =>
+      AppLocalizations.of(context).noticeCorruptProfileData,
   AppAlreadyOpenException() => AppLocalizations.of(context).errorAppAlreadyOpen,
   StartupRestoreFailure() => AppLocalizations.of(context).errorStartupRestore,
   _ => redactDiagnostic(error),

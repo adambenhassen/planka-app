@@ -18,6 +18,12 @@ abstract class SecureKeyValueStore {
   Future<void> delete(String key);
 }
 
+/// File-backed stores must remove interrupted-write temporary files before
+/// account data can be reconciled with the keyring.
+abstract interface class TemporaryFileCleaner implements SecureKeyValueStore {
+  Future<void> removeTemporaryFiles();
+}
+
 /// A user-visible explanation for account storage fallback or failure.
 enum KeyringFallbackNotice {
   usingFileStorage,
@@ -75,7 +81,7 @@ class FlutterSecureKeyValueStore implements SecureKeyValueStore {
 /// entitlements the build doesn't have. Filesystem permissions are the
 /// protection (real at-rest encryption would need a key with nowhere safe to
 /// live without a keychain).
-class FileKeyValueStore implements SecureKeyValueStore {
+class FileKeyValueStore implements SecureKeyValueStore, TemporaryFileCleaner {
   final Directory _dir;
   final Future<void> Function(File file)? _deleteTemporaryFile;
   final Future<ProcessResult> Function(
@@ -99,6 +105,7 @@ class FileKeyValueStore implements SecureKeyValueStore {
   /// store. Such a file can hold a token, so it must not outlive the write that
   /// created it. Fails while one cannot be removed. A failed attempt is not
   /// cached, so the next call tries again.
+  @override
   Future<void> removeTemporaryFiles() {
     final pending = _tidied ??= _removeTemporaryFiles();
     return pending.catchError((Object error) {
@@ -256,18 +263,19 @@ class AccountStorageUnavailableException implements Exception {
       'No home directory is set, so this account cannot be saved.';
 }
 
-/// A profile value or marker is malformed, so no saved account can be opened.
+/// Profile state could not be verified, so no saved account can be opened.
 class CorruptProfileStateException implements Exception {
   const CorruptProfileStateException();
 
   @override
-  String toString() => 'Saved profile data is corrupt.';
+  String toString() => 'Saved profile data could not be verified.';
 }
 
 /// Desktop store for a process with no home directory. It reads nothing and
 /// writes nothing: no fallback location is ever touched, and saving fails with
 /// [AccountStorageUnavailableException] so no account is kept in memory.
-class NoHomeKeyValueStore implements SecureKeyValueStore {
+class NoHomeKeyValueStore
+    implements SecureKeyValueStore, TemporaryFileCleaner {
   const NoHomeKeyValueStore();
 
   @override
@@ -277,6 +285,9 @@ class NoHomeKeyValueStore implements SecureKeyValueStore {
       throw const AccountStorageUnavailableException();
   @override
   Future<void> delete(String key) async {}
+
+  @override
+  Future<void> removeTemporaryFiles() async {}
 }
 
 /// The Linux desktop store for a profile whose home directory is [home]: the
@@ -358,8 +369,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   /// The keyring copy of each key this launch has read successfully. A read
   /// that found no value is recorded as null.
-  final _keyringReadValues = <String, String?>{};
-  final _keyringReadKeys = <String>{};
+  final _keyringReads = <String, String?>{};
 
   /// Whether this launch has served an account id that the keyring held at
   /// startup. Legacy file accounts adopted during this launch do not count.
@@ -423,23 +433,15 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }
 
   void _rememberKeyringRead(String key, String? value) {
-    _keyringReadKeys.add(key);
-    _keyringReadValues[key] = value;
+    _keyringReads[key] = value;
   }
 
   void _forgetKeyringRead(String key) {
-    _keyringReadKeys.remove(key);
-    _keyringReadValues.remove(key);
+    _keyringReads.remove(key);
   }
 
-  void _forgetEmptyKeyringReads() {
-    final emptyKeys = _keyringReadValues.entries
-        .where((entry) => entry.value == null)
-        .map((entry) => entry.key)
-        .toList();
-    _keyringReadKeys.removeAll(emptyKeys);
-    _keyringReadValues.removeWhere((_, value) => value == null);
-  }
+  void _forgetEmptyKeyringReads() =>
+      _keyringReads.removeWhere((_, value) => value == null);
 
   void _reportKeyringFailure(String operation, String key, Object error) {
     _keyringUnavailable = true;
@@ -556,7 +558,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// they do after a failed leftover clear.
   Future<bool> _removeStaleTemporaryFiles() async {
     final files = _files;
-    if (files is! FileKeyValueStore) return true;
+    if (files is! TemporaryFileCleaner) {
+      throw StateError('File store cannot remove temporary files');
+    }
     try {
       await files.removeTemporaryFiles();
       return true;
@@ -608,7 +612,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// The keyring copy of [key] for this launch. It is read once, so the probe's
   /// read serves every later step that needs the same value.
   Future<String?> _readKeyring(String key) async {
-    if (_keyringReadKeys.contains(key)) return _keyringReadValues[key];
+    if (_keyringReads.containsKey(key)) return _keyringReads[key];
     final value = await _keyring.read(key);
     _rememberKeyringRead(key, value);
     return value;
@@ -915,8 +919,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     if (_launchValues.containsKey(key)) return _launchValues[key];
     if (await _keyringReady()) {
       try {
-        final value = _keyringReadKeys.contains(key)
-            ? _keyringReadValues[key]
+        final value = _keyringReads.containsKey(key)
+            ? _keyringReads[key]
             : await _keyring.read(key);
         _rememberKeyringRead(key, value);
         if (key == _AccountStorageKey.accounts.storageKey) {
@@ -946,14 +950,14 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _reportCorruptProfileData('read', key, e);
       throw const CorruptProfileStateException();
     }
-    final readThisLaunch = _keyringReadKeys.contains(key);
+    final readThisLaunch = _keyringReads.containsKey(key);
     // A launch that serves keyring accounts must know the removal state in
     // full. Without a keyring read or a replace-marked value, it fails closed.
     if (key == _removalKey.storageKey &&
         _servedKeyringAccounts &&
         !readThisLaunch &&
         kind != _replaceKind) {
-      throw StateError('Account removal state unavailable');
+      throw const CorruptProfileStateException();
     }
     if (kind != null) {
       final value = await _files.read(key);
@@ -964,7 +968,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       return value;
     }
     if (readThisLaunch) {
-      final value = _keyringReadValues[key];
+      final value = _keyringReads[key];
       if (key == _AccountStorageKey.accounts.storageKey) {
         _rememberKeyringAccounts(value);
       }
@@ -1065,7 +1069,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<_FallbackMarkerKind> _fallbackKind(String key) async {
     final existing = await _markerKind(key);
     if (existing != null) return existing;
-    return _flagged && !_keyringReadKeys.contains(key)
+    return _flagged && !_keyringReads.containsKey(key)
         ? _mergeKind
         : _replaceKind;
   }
@@ -1148,7 +1152,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     try {
       final accountIds = _accountIds(value);
       _servedPartialAccountList =
-          !_keyringReadKeys.contains(_AccountStorageKey.accounts.storageKey) ||
+          !_keyringReads.containsKey(_AccountStorageKey.accounts.storageKey) ||
           !_knownKeyringAccountIds.every(accountIds.contains);
     } on Object catch (error) {
       _logFailure('account list read', 'accounts', error);

@@ -22,7 +22,7 @@ import 'package:planka_app/state/envelope_cache.dart';
 import 'package:planka_app/state/projects_state.dart';
 import 'package:planka_app/state/user_socket.dart';
 
-class FakeStorage implements SecureKeyValueStore {
+class FakeStorage implements SecureKeyValueStore, TemporaryFileCleaner {
   final Map<String, String> data = {};
   @override
   Future<String?> read(String key) async => data[key];
@@ -30,6 +30,8 @@ class FakeStorage implements SecureKeyValueStore {
   Future<void> write(String key, String value) async => data[key] = value;
   @override
   Future<void> delete(String key) async => data.remove(key);
+  @override
+  Future<void> removeTemporaryFiles() async {}
 }
 
 class _FailingStorage extends FakeStorage {

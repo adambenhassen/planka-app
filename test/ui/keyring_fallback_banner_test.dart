@@ -104,7 +104,7 @@ void main() {
   );
 
   testWidgets(
-    'corrupt profile state explains that the user can sign in again',
+    'corrupt profile state explains that sign-in is blocked for this launch',
     (tester) async {
       final container = ProviderContainer();
       addTearDown(container.dispose);
@@ -125,7 +125,10 @@ void main() {
 
       final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
       expect(find.text(l10n.noticeCorruptProfileData), findsOneWidget);
-      expect(find.textContaining('Sign in again'), findsOneWidget);
+      expect(
+        find.textContaining('Sign-in is blocked for this launch'),
+        findsOneWidget,
+      );
     },
   );
 
