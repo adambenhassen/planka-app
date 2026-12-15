@@ -49,14 +49,17 @@ class _CardAccountNotifier extends CurrentAccountNotifier {
 
 /// Hands out a fixed copy path and records every request for one.
 class _RecordingCopies extends AttachmentCopies {
-  _RecordingCopies(this.copyPath);
+  _RecordingCopies(this.copyPath, {this.refusal});
 
   final String copyPath;
+  FileSystemException? refusal;
   final prepared = <(String, String)>[];
 
   @override
   Future<String> prepare(String id, String name) async {
     prepared.add((id, name));
+    final error = refusal;
+    if (error != null) throw error;
     return copyPath;
   }
 }
@@ -263,6 +266,95 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(AlertDialog), findsNothing);
   }, skip: Platform.isWindows);
+
+  testWidgets('a refusal dialog identifies HOME and backup causes', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const backupPath = '/app-support/opened_attachments';
+    final copies = _RecordingCopies(
+      '',
+      refusal: AttachmentCopiesRefusal(
+        'HOME is unavailable',
+        null,
+        'HOME is unavailable',
+        reason: AttachmentCopiesRefusalReason.homeUnavailable,
+      ),
+    );
+    final attachment = PlankaAttachment(
+      id: 'att-1',
+      cardId: cardIdFixture.cardId,
+      type: 'file',
+      name: 'report.pdf',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          currentAccountProvider.overrideWith(_CardAccountNotifier.new),
+          boardProvider.overrideWith2(
+            (arg) => _BoardNotifier(
+              arg,
+              (state) => state.copyWith(attachments: [attachment]),
+            ),
+          ),
+          attachmentCopiesProvider.overrideWithValue(copies),
+          apiProvider.overrideWithValue(_DownloadRecorder()),
+        ],
+        child: MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showCardSheet(
+                  context,
+                  cardIdFixture.boardId,
+                  cardIdFixture.cardId,
+                ),
+                child: const Text('show card'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('show card'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('report.pdf'));
+    await tester.tap(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('HOME environment variable is not set'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Check storage permissions'), findsNothing);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+
+    copies.refusal = AttachmentCopiesRefusal(
+      'backup exclusion failed',
+      backupPath,
+      'backup exclusion failed',
+      reason: AttachmentCopiesRefusalReason.backupExclusion,
+    );
+    await tester.ensureVisible(find.text('report.pdf'));
+    await tester.tap(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('could not be excluded from backup'),
+      findsOneWidget,
+    );
+    expect(find.textContaining(backupPath), findsOneWidget);
+    expect(find.textContaining('Check storage permissions'), findsNothing);
+  });
 
   testWidgets('a copy the default app cannot open shows the open error', (
     tester,

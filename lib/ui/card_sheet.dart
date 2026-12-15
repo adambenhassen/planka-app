@@ -210,9 +210,21 @@ class _CardSheetState extends ConsumerState<CardSheet> {
       // The owner needs the location and the step that makes opening available.
       debugPrint('attachment copies refused');
       final refusedPath = e.path;
-      final refusalMessage = refusedPath == null || refusedPath.isEmpty
-          ? l10n.cardAttachmentCopyRefused
-          : l10n.cardAttachmentCopyRefusedPath(refusedPath);
+      final refusalMessage = switch (e) {
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.homeUnavailable,
+        ) =>
+          l10n.cardAttachmentCopyRefusedHome,
+        AttachmentCopiesRefusal(
+          reason: AttachmentCopiesRefusalReason.backupExclusion,
+          path: final String path,
+        ) =>
+          l10n.cardAttachmentCopyRefusedBackup(path),
+        _ =>
+          refusedPath == null || refusedPath.isEmpty
+              ? l10n.cardAttachmentCopyRefused
+              : l10n.cardAttachmentCopyRefusedPath(refusedPath),
+      };
       if (!context.mounted) return;
       await showDialog<void>(
         context: context,

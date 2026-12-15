@@ -10,29 +10,70 @@ import 'package:path_provider/path_provider.dart';
 
 import 'security_redaction.dart';
 
-class _AttachmentCopiesRefusal extends FileSystemException {
-  _AttachmentCopiesRefusal(
+enum AttachmentCopiesRefusalReason {
+  privateStorage,
+  homeUnavailable,
+  backupExclusion,
+}
+
+class AttachmentCopiesRefusal extends FileSystemException {
+  AttachmentCopiesRefusal(
     String message,
     String? path,
     this.diagnostic, {
+    this.reason = AttachmentCopiesRefusalReason.privateStorage,
+    Iterable<String> diagnosticPaths = const [],
     OSError? osError,
-  }) : super(message, path, osError);
+  }) : diagnosticPaths = List.unmodifiable(diagnosticPaths),
+       super(message, path, osError);
 
   final String diagnostic;
+  final List<String> diagnosticPaths;
+  final AttachmentCopiesRefusalReason reason;
 }
 
 final _attachmentPathPattern = RegExp(
   r"""(?<![:\w])(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/]|~/|/)[^\s'"()<>]+""",
 );
+final _fileUriPathPattern = RegExp(r'file:/{1,3}[^\r\n]*?(?=:\d+:\d+)');
+final _singleQuotedAbsolutePathPattern = RegExp(
+  r"""'(?:(?:[A-Za-z]:[\\/]|\\\\|~/|/)[^']*)'""",
+);
+final _doubleQuotedAbsolutePathPattern = RegExp(
+  r'"(?:[A-Za-z]:[\\/]|\\\\|~/|/)[^"]*"',
+);
 
-String _attachmentCopiesDiagnostic(Object? value) =>
-    redactDiagnostic(value).replaceAll(_attachmentPathPattern, '[PATH]');
+String _attachmentCopiesDiagnostic(
+  Object? value, {
+  Iterable<String> paths = const [],
+}) {
+  var diagnostic = redactDiagnostic(value);
+  final orderedPaths = paths.where((path) => path.isNotEmpty).toSet().toList()
+    ..sort((a, b) => b.length.compareTo(a.length));
+  for (final path in orderedPaths) {
+    diagnostic = diagnostic.replaceAll(path, '[PATH]');
+  }
+  return diagnostic
+      .replaceAll(_singleQuotedAbsolutePathPattern, '[PATH]')
+      .replaceAll(_doubleQuotedAbsolutePathPattern, '[PATH]')
+      .replaceAll(_fileUriPathPattern, 'file:[PATH]')
+      .replaceAll(_attachmentPathPattern, '[PATH]');
+}
 
-String _cleanupDiagnostic(Object error) =>
-    _attachmentCopiesDiagnostic(switch (error) {
-      _AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
-      _ => error,
-    });
+String _cleanupDiagnostic(Object error) {
+  final diagnostic = switch (error) {
+    AttachmentCopiesRefusal(:final diagnostic) => diagnostic,
+    _ => error,
+  };
+  final paths = <String>{
+    if (error is AttachmentCopiesRefusal) ...error.diagnosticPaths,
+    if (error is FileSystemException &&
+        error.path != null &&
+        error.path!.isNotEmpty)
+      error.path!,
+  };
+  return _attachmentCopiesDiagnostic(diagnostic, paths: paths);
+}
 
 final attachmentCopiesProvider = Provider<AttachmentCopies>(
   (ref) => AttachmentCopies(),
@@ -246,8 +287,9 @@ class AttachmentCopies {
         if (index == 0) {
           debugPrint(
             'attachment copies support base rejected: '
-            '${_attachmentCopiesDiagnostic(base.path)}; shared path: '
-            '${_attachmentCopiesDiagnostic(issuePath)}',
+            '${_attachmentCopiesDiagnostic(base.path, paths: [base.path])}; '
+            'shared path: '
+            '${_attachmentCopiesDiagnostic(issuePath, paths: [issuePath])}',
           );
         }
       }
@@ -262,23 +304,33 @@ class AttachmentCopies {
             .map(redactDiagnostic)
             .join(', ');
         final location = namedPaths.isEmpty ? '' : ' at $namedPaths';
-        throw FileSystemException(
-          'The support folder is not private$location, and no fallback is '
-          'available: '
-          '${cause.message}',
+        final message =
+            'The support folder is not private$location, and no fallback is '
+            'available: ${cause.message}';
+        throw AttachmentCopiesRefusal(
+          message,
+          null,
+          message,
+          reason: cause is AttachmentCopiesRefusal
+              ? cause.reason
+              : AttachmentCopiesRefusalReason.privateStorage,
+          diagnosticPaths: rejectedPaths,
         );
       }
       final paths = rejectedPaths.toSet().toList();
       final namedPaths = paths.map(redactDiagnostic).join(', ');
-      throw FileSystemException(
+      throw AttachmentCopiesRefusal(
         'no private directory outside shared directories: $namedPaths',
         paths.isEmpty ? null : paths.first,
+        'no private directory outside shared directories: $namedPaths',
+        reason: AttachmentCopiesRefusalReason.privateStorage,
+        diagnosticPaths: paths,
       );
     }
     if (bases.first.path != candidates.bases.first.path) {
       debugPrint(
         'attachment copies fallback base selected: '
-        '${_attachmentCopiesDiagnostic(bases.first.path)}',
+        '${_attachmentCopiesDiagnostic(bases.first.path, paths: [bases.first.path])}',
       );
     }
     return bases;
@@ -424,9 +476,14 @@ class AttachmentCopies {
   ) async {
     if (home == null || home.isEmpty) {
       // Names the variable: the support folder is not the thing to fix here.
-      throw const FileSystemException(
-        'The HOME environment variable is not set, so there is no fallback '
-        'directory for attachment copies',
+      const message =
+          'The HOME environment variable is not set, so there is no fallback '
+          'directory for attachment copies';
+      throw AttachmentCopiesRefusal(
+        message,
+        null,
+        message,
+        reason: AttachmentCopiesRefusalReason.homeUnavailable,
       );
     }
     return Directory(p.join(home, '.cache', p.basename(support.path)));
@@ -984,7 +1041,7 @@ class AttachmentCopies {
     bool includePath = true,
   }) {
     final location = includePath
-        ? ': ${_attachmentCopiesDiagnostic(path)}'
+        ? ': ${_attachmentCopiesDiagnostic(path, paths: [path])}'
         : '';
     debugPrint('attachment copies purge skipped $reason$location');
   }
@@ -1124,7 +1181,8 @@ class AttachmentCopies {
         .join('; ');
     final failures = _purgeErrors
         .map((failure) => failure.error)
-        .whereType<FileSystemException>();
+        .whereType<FileSystemException>()
+        .toList();
     // FileSystemException defaults its path to '', which is no path at all.
     final paths = {
       for (final e in failures)
@@ -1136,11 +1194,19 @@ class AttachmentCopies {
     final fix = paths.isEmpty
         ? 'the cause above is fixed'
         : '${paths.join(', ')} is fixed';
-    throw _AttachmentCopiesRefusal(
+    final reason =
+        failures
+            .whereType<AttachmentCopiesRefusal>()
+            .map((failure) => failure.reason)
+            .firstOrNull ??
+        AttachmentCopiesRefusalReason.privateStorage;
+    throw AttachmentCopiesRefusal(
       'Attachment copies could not be removed ($causes). Opening attachments '
           'stays unavailable until $fix and the app is restarted.',
       paths.isEmpty ? null : paths.first,
       'Attachment copies could not be removed ($causes).',
+      reason: reason,
+      diagnosticPaths: paths,
       osError: failures.firstOrNull?.osError,
     );
   }
@@ -1252,14 +1318,19 @@ class AttachmentCopies {
     Object error,
   ) {
     // The owner sees this message, so it names the step, not the raw error.
+    const message =
+        'Attachment copies could not be excluded from backup, so the attachment '
+        'was not opened';
     debugPrint(
       'attachment copies backup exclusion failed: '
-      '${_attachmentCopiesDiagnostic(error)}',
+      '${_attachmentCopiesDiagnostic(error, paths: [directory.path])}',
     );
-    return FileSystemException(
-      'Attachment copies could not be excluded from backup, so the attachment '
-      'was not opened',
+    return AttachmentCopiesRefusal(
+      message,
       directory.path,
+      'Attachment copies could not be excluded from backup',
+      reason: AttachmentCopiesRefusalReason.backupExclusion,
+      diagnosticPaths: [directory.path],
     );
   }
 
@@ -1317,7 +1388,7 @@ class AttachmentCopies {
   static void _logCleanupFailure(Object error) {
     debugPrint(
       'attachment copies cleanup failed: '
-      '${_attachmentCopiesDiagnostic(error)}',
+      '${_cleanupDiagnostic(error)}',
     );
   }
 

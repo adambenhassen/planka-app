@@ -534,6 +534,37 @@ void main() {
   );
 
   test(
+    'attachment cleanup diagnostics redact absolute paths containing spaces',
+    () async {
+      final supportPath = Directory(
+        p.join(support.path, 'personal diagnostic folder'),
+      )..createSync();
+      File(
+        p.join(supportPath.path, 'opened_attachments'),
+      ).writeAsStringSync('not a directory');
+      final copy = AttachmentCopies.forTesting(
+        supportDirectory: () async => supportPath,
+        temporaryDirectory: () async => temp,
+        fallbackSupportDirectory: (_) async => supportPath,
+      );
+      addTearDown(copy.close);
+
+      final logs = await _captureLogs(() async {
+        await expectLater(
+          copy.purgeStale(),
+          throwsA(isA<FileSystemException>()),
+        );
+      });
+      final diagnostic = logs.join('\n');
+
+      expect(diagnostic, contains('[PATH]'));
+      expect(diagnostic, isNot(contains(supportPath.path)));
+      expect(diagnostic, isNot(contains('personal diagnostic folder')));
+      expect(diagnostic, contains("path = '[PATH]'"));
+    },
+  );
+
+  test(
     'a legacy copy skipped while open is removed at the next launch',
     () async {
       final held = File(p.join(temp.path, 'planka-1-report.pdf'))
@@ -1359,11 +1390,17 @@ void main() {
       await expectLater(
         copy.purgeRuns(),
         throwsA(
-          isA<FileSystemException>().having(
-            (e) => e.message,
-            'message',
-            contains('HOME environment variable is not set'),
-          ),
+          isA<AttachmentCopiesRefusal>()
+              .having(
+                (e) => e.reason,
+                'reason',
+                AttachmentCopiesRefusalReason.homeUnavailable,
+              )
+              .having(
+                (e) => e.message,
+                'message',
+                contains('HOME environment variable is not set'),
+              ),
         ),
       );
     },
@@ -1384,7 +1421,12 @@ void main() {
       await expectLater(
         copy.prepare('a1', 'report.pdf'),
         throwsA(
-          isA<FileSystemException>()
+          isA<AttachmentCopiesRefusal>()
+              .having(
+                (e) => e.reason,
+                'reason',
+                AttachmentCopiesRefusalReason.homeUnavailable,
+              )
               .having(
                 (e) => e.message,
                 'message',
@@ -1419,11 +1461,17 @@ void main() {
     await expectLater(
       copy.prepare('a1', 'report.pdf'),
       throwsA(
-        isA<FileSystemException>().having(
-          (e) => e.message,
-          'message',
-          contains('could not be excluded from backup'),
-        ),
+        isA<AttachmentCopiesRefusal>()
+            .having(
+              (e) => e.reason,
+              'reason',
+              AttachmentCopiesRefusalReason.backupExclusion,
+            )
+            .having(
+              (e) => e.message,
+              'message',
+              contains('could not be excluded from backup'),
+            ),
       ),
     );
   });
@@ -2405,11 +2453,13 @@ void main() {
     await expectLater(
       copies().prepare('a1', 'report.pdf'),
       throwsA(
-        isA<FileSystemException>().having(
-          (e) => e.message,
-          'message',
-          contains('backup'),
-        ),
+        isA<AttachmentCopiesRefusal>()
+            .having(
+              (e) => e.reason,
+              'reason',
+              AttachmentCopiesRefusalReason.backupExclusion,
+            )
+            .having((e) => e.message, 'message', contains('backup')),
       ),
     );
 

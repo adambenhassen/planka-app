@@ -326,6 +326,15 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get cardAttachmentCopyRefusedHome =>
+      'The attachment could not be opened because the HOME environment variable is not set. Set HOME to a private writable location, then restart the app.';
+
+  @override
+  String cardAttachmentCopyRefusedBackup(String path) {
+    return 'The attachment could not be opened because its private copy could not be excluded from backup at this path:\n$path\nUpdate to a supported app version, then restart the app before trying again.';
+  }
+
+  @override
   String get moveCardTitle => 'Move card';
 
   @override
