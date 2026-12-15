@@ -340,6 +340,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Marker names share the file store with data keys, so no data key may use
   /// this prefix.
   static const _markerPrefix = 'fallback.';
+  static const _rollbackPrefix = 'rollback.';
   static const _replaceKind = _FallbackMarkerKind.replace;
   static const _mergeKind = _FallbackMarkerKind.merge;
 
@@ -392,18 +393,24 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     required SecureKeyValueStore files,
     this.onFallback,
   }) : assert(
-         _storedKeys.every((key) => !key.storageKey.startsWith(_markerPrefix)),
-         'data keys must not use the marker prefix',
+         _storedKeys.every(
+           (key) =>
+               !key.storageKey.startsWith(_markerPrefix) &&
+               !key.storageKey.startsWith(_rollbackPrefix),
+         ),
+         'data keys must not use a recovery prefix',
        ),
        assert(
          !_storedKeys.any((key) => key.storageKey == _flagKey) &&
-             !_flagKey.startsWith(_markerPrefix),
+             !_flagKey.startsWith(_markerPrefix) &&
+             !_flagKey.startsWith(_rollbackPrefix),
          'the flag key must not collide with data or marker keys',
        ),
        _keyring = keyring,
        _files = files;
 
   static String _markerKey(String key) => '$_markerPrefix$key';
+  static String _rollbackKey(String key) => '$_rollbackPrefix$key';
 
   /// Parses a fallback marker once. An unknown value is corrupt state, never an
   /// absent marker, so callers fail closed instead of importing a stale file.
@@ -501,9 +508,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _rememberKeyringAccountIds(probeValue);
     } on PlatformException catch (e) {
       _reportKeyringFailure('probe', probeKey, e);
+      await _restorePendingRollbacks();
       return;
     } on MissingPluginException catch (e) {
       _reportKeyringFailure('probe', probeKey, e);
+      await _restorePendingRollbacks();
       return;
     }
     final reconciled = await _reconcile();
@@ -540,7 +549,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// authoritative if only cleanup fails. The other keys still reconcile.
   /// Returns false if any key failed, and the launch then uses the file store.
   Future<bool> _reconcile() async {
-    if (!await _removeStaleTemporaryFiles()) return false;
+    final temporaryFilesRemoved = await _removeStaleTemporaryFiles();
+    if (!await _restorePendingRollbacks()) return false;
+    if (!temporaryFilesRemoved) return false;
     if (!await _clearLeftovers()) return false;
     if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
@@ -551,6 +562,58 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       allReconciled = false;
     }
     return allReconciled;
+  }
+
+  /// Recovers a file value whose marker publication and immediate rollback
+  /// both failed. The saved value and marker are restored before any unmarked
+  /// file can be staged as a legacy upgrade.
+  Future<bool> _restorePendingRollbacks() async {
+    for (final storageKey in _storedKeys) {
+      final key = storageKey.storageKey;
+      final rollbackKey = _rollbackKey(key);
+      try {
+        final raw = await _files.read(rollbackKey);
+        if (raw == null) continue;
+        final decoded = jsonDecode(raw);
+        if (decoded is! Map ||
+            !decoded.containsKey('file') ||
+            !decoded.containsKey('marker')) {
+          throw const FormatException('malformed rollback record');
+        }
+        final rawFileValue = decoded['file'];
+        if (rawFileValue != null && rawFileValue is! String) {
+          throw const FormatException('malformed rollback file value');
+        }
+        final previousFile = rawFileValue as String?;
+        final previousMarker = switch (decoded['marker']) {
+          null => null,
+          'replace' => _replaceKind,
+          'merge' => _mergeKind,
+          _ => throw const FormatException('malformed rollback marker'),
+        };
+
+        if (previousFile == null) {
+          await _files.delete(key);
+        } else {
+          await _files.write(key, previousFile);
+        }
+        if (previousMarker == null) {
+          await _files.delete(_markerKey(key));
+        } else {
+          await _files.write(_markerKey(key), previousMarker.name);
+        }
+        await _files.delete(rollbackKey);
+      } on FormatException catch (e) {
+        _reportCorruptProfileData('rollback recovery', key, e);
+        _launchValues[key] = null;
+        return false;
+      } on FileSystemException catch (e) {
+        _reportFileStorageFailure('rollback recovery', key, e);
+        _launchValues[key] = null;
+        return false;
+      }
+    }
+    return true;
   }
 
   /// A temporary file that a crash left can hold a token, so the keyring is not
@@ -960,6 +1023,11 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _servedKeyringAccounts &&
         !readThisLaunch &&
         kind != _replaceKind) {
+      _logFailure(
+        'removal state unavailable',
+        key,
+        const CorruptProfileStateException(),
+      );
       throw const CorruptProfileStateException();
     }
     if (kind != null) {
@@ -1083,7 +1151,16 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   Future<void> _writeToFiles(String key, String value) async {
     final previousAuthoritative = await _previousAuthoritativeValue(key);
     _launchValues[key] = previousAuthoritative;
-    final kind = await _fallbackKind(key);
+    final rollbackKey = _rollbackKey(key);
+    if (await _files.read(rollbackKey) != null) {
+      throw const CorruptProfileStateException();
+    }
+    final previousMarker = await _markerKind(key);
+    final kind =
+        previousMarker ??
+        (_flagged && !_keyringReads.containsKey(key)
+            ? _mergeKind
+            : _replaceKind);
     await _forgetStaleStage(key);
     final previousFile = await _files.read(key);
     await _files.write(key, value);
@@ -1091,7 +1168,19 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       await _files.write(_markerKey(key), kind.name);
     } on Object catch (e) {
       _logFailure('marker write', key, e);
-      await _restoreFile(key, previousFile);
+      if (!await _restoreFile(key, previousFile)) {
+        try {
+          await _files.write(
+            rollbackKey,
+            jsonEncode({
+              'file': previousFile,
+              'marker': previousMarker?.name,
+            }),
+          );
+        } on Object catch (recordError) {
+          _reportFileStorageFailure('rollback record', key, recordError);
+        }
+      }
       rethrow;
     }
     _launchValues[key] = value;

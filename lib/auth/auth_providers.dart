@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 
 import '../api/models.dart';
 import '../api/planka_api.dart';
@@ -27,6 +28,14 @@ final accountStoreProvider = Provider<AccountStore>((ref) {
   );
   return AccountStore(store);
 });
+
+String _expiryStorageFailureKind(Object error) => switch (error) {
+  PlatformException(:final code) => 'PlatformException($code)',
+  FileSystemException(:final osError) when osError != null =>
+    'FileSystemException(${osError.errorCode})',
+  ProcessException(:final errorCode) => 'ProcessException($errorCode)',
+  _ => '${error.runtimeType}',
+};
 
 /// Selects the account store for the current platform. Platform flags are
 /// parameters so the Linux wiring can be verified without changing the host.
@@ -440,14 +449,20 @@ class CurrentAccountNotifier extends Notifier<Account?> {
       if (!_sameAccount(state, expected)) return;
       try {
         await ref.read(accountsProvider.notifier).removeExpired(expected);
-      } on Object catch (error) {
-        debugPrint(
-          'CurrentAccountNotifier expired-account pruning failed: '
-          '${error.runtimeType}',
-        );
-        ref
-            .read(keyringFallbackNoticeProvider.notifier)
-            .report(KeyringFallbackNotice.expiredAccountPruningFailed);
+      } on PlatformException catch (error) {
+        _reportPruningFailure(error);
+      } on MissingPluginException catch (error) {
+        _reportPruningFailure(error);
+      } on FileSystemException catch (error) {
+        _reportPruningFailure(error);
+      } on ProcessException catch (error) {
+        _reportPruningFailure(error);
+      } on AppAlreadyOpenException catch (error) {
+        _reportPruningFailure(error);
+      } on AccountStorageUnavailableException catch (error) {
+        _reportPruningFailure(error);
+      } on CorruptProfileStateException catch (error) {
+        _reportPruningFailure(error);
       }
       await _selectNow(
         null,
@@ -456,6 +471,16 @@ class CurrentAccountNotifier extends Notifier<Account?> {
             ref.read(authExpiredProvider.notifier).expire(expected),
       );
     });
+  }
+
+  void _reportPruningFailure(Object error) {
+    debugPrint(
+      'CurrentAccountNotifier expired-account pruning failed: '
+      '${_expiryStorageFailureKind(error)}',
+    );
+    ref
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.expiredAccountPruningFailed);
   }
 
   Future<void> _enqueueSelection(Future<void> Function() task) {

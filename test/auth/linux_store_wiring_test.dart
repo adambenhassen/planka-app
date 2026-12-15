@@ -120,6 +120,46 @@ void main() {
     },
   );
 
+  test('the provider platform selector uses file storage for macOS', () {
+    final storage = accountKeyValueStoreForPlatform(
+      isMobile: false,
+      isLinux: false,
+      environment: {'HOME': '/tmp/planka-macos'},
+    );
+
+    expect(storage, isA<FileKeyValueStore>());
+  });
+
+  test('the provider platform selector uses file storage for Windows', () {
+    final storage = accountKeyValueStoreForPlatform(
+      isMobile: false,
+      isLinux: false,
+      environment: {'USERPROFILE': r'C:\Users\planka'},
+    );
+
+    expect(storage, isA<FileKeyValueStore>());
+  });
+
+  test('the provider platform selector uses secure storage for Android', () {
+    final storage = accountKeyValueStoreForPlatform(
+      isMobile: true,
+      isLinux: false,
+      environment: const {},
+    );
+
+    expect(storage, isA<FlutterSecureKeyValueStore>());
+  });
+
+  test('the provider platform selector uses secure storage for iOS', () {
+    final storage = accountKeyValueStoreForPlatform(
+      isMobile: true,
+      isLinux: false,
+      environment: const {},
+    );
+
+    expect(storage, isA<FlutterSecureKeyValueStore>());
+  });
+
   test(
     'with no HOME, Linux uses the no-home store and refuses to save',
     () async {

@@ -304,12 +304,14 @@ class _FaultyFiles implements SecureKeyValueStore, TemporaryFileCleaner {
     this.failRead = const {},
     this.failWrite = const {},
     this.failDelete = const {},
+    this.writeFailure,
   });
 
   final SecureKeyValueStore _inner;
   final Set<String> failRead;
   final Set<String> failWrite;
   final Set<String> failDelete;
+  final Object? writeFailure;
 
   @override
   Future<String?> read(String key) async {
@@ -322,7 +324,7 @@ class _FaultyFiles implements SecureKeyValueStore, TemporaryFileCleaner {
   @override
   Future<void> write(String key, String value) async {
     if (failWrite.contains(key)) {
-      throw FileSystemException('file write failed', key);
+      throw writeFailure ?? FileSystemException('file write failed', key);
     }
     await _inner.write(key, value);
   }
@@ -2616,6 +2618,10 @@ void main() {
     test(
       'a launch whose removal state cannot be read in full opens no account and leaves the keyring accounts unchanged',
       () async {
+        final logged = <String>[];
+        final previous = debugPrint;
+        debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+        addTearDown(() => debugPrint = previous);
         final keyring = _FakeKeyring();
         final first = _launch(keyring, dir);
         await first.save([_account('a-token')]);
@@ -2629,6 +2635,10 @@ void main() {
         await expectLater(
           failing.loadRemovalFailures(),
           throwsA(isA<CorruptProfileStateException>()),
+        );
+        expect(
+          logged.join('\n'),
+          contains('removal state unavailable failed for accountRemovalFailures'),
         );
         expect(keyring.data['accounts'], original);
 
@@ -2863,6 +2873,33 @@ void main() {
           notices,
           contains(KeyringFallbackNotice.profileStorageUnavailable),
         );
+      },
+    );
+
+    test(
+      'a failed marker write and rollback restore the pre-save value on the next launch',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        final oldAccount = _userAccount('a', 'old-token');
+        await inner.write('accounts', jsonEncode([oldAccount.toJson()]));
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailMarkerAndRestoreFiles(inner, _markerKey('accounts')),
+          ),
+        );
+
+        expect(_tokens(await store.load()), ['old-token']);
+        await expectLater(
+          store.save([_userAccount('a', 'new-token')]),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        expect(_tokens(await _launch(keyring, dir).load()), ['old-token']);
+        expect(_fileExists(dir, 'rollback.accounts'), isFalse);
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['old-token']);
       },
     );
 
@@ -3278,6 +3315,10 @@ void main() {
     test(
       'failed cold-outage expiry pruning still expires and reports the failure',
       () async {
+        final logged = <String>[];
+        final previous = debugPrint;
+        debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+        addTearDown(() => debugPrint = previous);
         final keyring = _FakeKeyring();
         final original = _userAccount('a', 'a-token');
         final expired = _userAccount('c', 'c-token');
@@ -3293,6 +3334,11 @@ void main() {
             files: _FaultyFiles(
               FileKeyValueStore(dir),
               failWrite: failedWrites,
+              writeFailure: FileSystemException(
+                'file write failed',
+                'accounts',
+                OSError('permission denied', 13),
+              ),
             ),
           ),
         );
@@ -3316,7 +3362,61 @@ void main() {
           container.read(keyringFallbackNoticeProvider),
           KeyringFallbackNotice.expiredAccountPruningFailed,
         );
+        expect(
+          logged.join('\n'),
+          contains(
+            'CurrentAccountNotifier expired-account pruning failed: '
+            'FileSystemException(13)',
+          ),
+        );
         expect((await store.load()).single.id, expired.id);
+      },
+    );
+
+    test(
+      'expiry does not convert an unexpected programming error into a pruning notice',
+      () async {
+        final keyring = _FakeKeyring();
+        final original = _userAccount('a', 'a-token');
+        final expired = _userAccount('c', 'c-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([original]);
+        await seed.writeCurrentId(original.id);
+
+        keyring.reachable = false;
+        final failedWrites = <String>{};
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              FileKeyValueStore(dir),
+              failWrite: failedWrites,
+              writeFailure: StateError('unexpected write bug'),
+            ),
+          ),
+        );
+        final container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        expect(await container.read(accountsProvider.future), isEmpty);
+        await container.read(accountsProvider.notifier).upsert(expired);
+        await container.read(currentAccountProvider.notifier).select(expired);
+        failedWrites.add('accounts');
+
+        await expectLater(
+          container
+              .read(currentAccountProvider.notifier)
+              .expireIfCurrent(expired),
+          throwsA(isA<StateError>()),
+        );
+
+        expect(container.read(currentAccountProvider), same(expired));
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          isNot(KeyringFallbackNotice.expiredAccountPruningFailed),
+        );
       },
     );
 
