@@ -425,7 +425,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       _reportKeyringFailure('probe', _storedKeys.first, e);
       return;
     }
-    _keyringActive = await _reconcile();
+    final reconciled = await _reconcile();
+    _keyringActive = reconciled && !_keyringUnavailable;
   }
 
   Future<bool> _readFlag() async {
@@ -588,10 +589,13 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       try {
         final staged = await _files.read(_stagedKey(key)) != null;
         final merging = await _markerKind(key) == _mergeKind;
-        if (staged && merging) continue;
+        if (merging) continue;
         final preMergeKey = _preMergeKey(key);
         if (await _keyring.read(preMergeKey) != null) {
-          await _deleteQuietly(_keyring, preMergeKey);
+          if (!await _deleteQuietly(_keyring, preMergeKey)) {
+            _forgetEmptyKeyringReads();
+            return false;
+          }
         }
         if (staged) await _deleteQuietly(_files, _stagedKey(key));
       } on PlatformException catch (e) {
@@ -994,24 +998,29 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     }
   }
 
-  Future<void> _deleteQuietly(SecureKeyValueStore store, String key) async {
+  /// Performs best-effort cleanup. Returns false when a keyring delete fails.
+  Future<bool> _deleteQuietly(SecureKeyValueStore store, String key) async {
     try {
       await store.delete(key);
     } on PlatformException catch (e) {
       if (identical(store, _keyring)) {
         _reportKeyringFailure('cleanup', key, e);
+        return false;
       } else {
         _logFailure('cleanup', key, e);
       }
     } on MissingPluginException catch (e) {
       if (identical(store, _keyring)) {
         _reportKeyringFailure('cleanup', key, e);
+        return false;
       } else {
         _logFailure('cleanup', key, e);
       }
     } on FileSystemException catch (e) {
+      if (identical(store, _keyring)) rethrow;
       _logFailure('cleanup', key, e);
     }
+    return true;
   }
 }
 

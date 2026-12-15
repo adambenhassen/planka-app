@@ -1654,6 +1654,38 @@ void main() {
     );
 
     test(
+      'a failed leftover cleanup keeps the keyring inactive for the launch',
+      () async {
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
+        keyring.data['accounts.premerge'] = 'stale';
+        keyring.undeletableKeys.add('accounts.premerge');
+        final notices = <KeyringFallbackNotice>[];
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: FileKeyValueStore(dir),
+            onFallback: notices.add,
+          ),
+        );
+        keyring.touched.clear();
+
+        await store.writeCurrentId('https://keyring.example#a');
+
+        expect(notices, contains(KeyringFallbackNotice.usingFileStorage));
+        expect(
+          keyring.touched.where((call) => call.startsWith('write ')),
+          isEmpty,
+        );
+        expect(_fileExists(dir, 'currentAccountId'), isTrue);
+        expect(
+          await FileKeyValueStore(dir).read('fallback.currentAccountId'),
+          'merge',
+        );
+      },
+    );
+
+    test(
       'a merge that clears the marker after an empty keyring is undone by a removal does not bring the earlier value back',
       () async {
         final keyring = _FakeKeyring();
