@@ -153,9 +153,9 @@ final cacheLifecycleProvider = Provider<AccountCacheLifecycle>(
 
 class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> _mutationTail = Future<void>.value();
-  // An empty list caused by corrupt removal state must not authorize replacing
-  // the saved account list during sign-in.
-  var _removalStateUnavailable = false;
+  // An empty list caused by unverified profile state must not authorize
+  // replacing the saved account list during sign-in.
+  var _profileStateUnavailable = false;
 
   Future<T> _serializeMutation<T>(Future<T> Function() mutation) {
     final previous = _mutationTail;
@@ -172,7 +172,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   @override
   Future<List<Account>> build() async {
-    _removalStateUnavailable = false;
+    _profileStateUnavailable = false;
     final store = ref.read(accountStoreProvider);
     final List<Account> accounts;
     try {
@@ -181,6 +181,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
           .report(KeyringFallbackNotice.corruptProfileData);
+      _profileStateUnavailable = true;
       return [];
     }
     final Set<String> removalIntents;
@@ -190,7 +191,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
           .report(KeyringFallbackNotice.corruptProfileData);
-      _removalStateUnavailable = true;
+      _profileStateUnavailable = true;
       return [];
     }
     final lifecycle = ref.read(cacheLifecycleProvider);
@@ -206,7 +207,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> upsert(Account account) => _serializeMutation(() async {
     // Await the loaded list so a call during loading can't drop stored accounts.
     final current = await future;
-    if (_removalStateUnavailable) {
+    if (_profileStateUnavailable) {
       throw const CorruptProfileStateException();
     }
     final list = <Account>[...current]

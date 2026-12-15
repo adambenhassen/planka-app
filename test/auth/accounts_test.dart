@@ -47,6 +47,14 @@ class _FailingStorage extends FakeStorage {
   }
 }
 
+class _CorruptAccountListStorage extends FakeStorage {
+  @override
+  Future<String?> read(String key) async {
+    if (key == 'accounts') throw const CorruptProfileStateException();
+    return super.read(key);
+  }
+}
+
 class _UnavailableKeyring extends FakeStorage {
   var reachable = false;
 
@@ -1045,6 +1053,28 @@ void main() {
       ]);
     },
   );
+
+  test('corrupt account-list reads also block sign-in for this launch', () async {
+    final storage = _CorruptAccountListStorage();
+    final store = AccountStore(storage);
+    final container = ProviderContainer(
+      overrides: [accountStoreProvider.overrideWithValue(store)],
+    );
+    addTearDown(container.dispose);
+    final signedIn = Account(
+      serverUrl: 'https://corrupt-accounts.example',
+      token: 'new-token',
+      userId: 'new-user',
+      displayName: 'New',
+    );
+
+    expect(await container.read(accountsProvider.future), isEmpty);
+    await expectLater(
+      container.read(accountsProvider.notifier).upsert(signedIn),
+      throwsA(isA<CorruptProfileStateException>()),
+    );
+    expect(storage.data.containsKey('accounts'), isFalse);
+  });
 
   test('failed removal-intent persistence leaves the account open', () async {
     final storage = _FailingStorage();
