@@ -53,11 +53,11 @@ enum _AccountStorageKey {
 
   final String storageKey;
 
-  static _AccountStorageKey fromStorageKey(String key) {
+  static _AccountStorageKey? maybeFromStorageKey(String key) {
     for (final candidate in values) {
       if (candidate.storageKey == key) return candidate;
     }
-    throw ArgumentError.value(key, 'key', 'Unsupported account storage key');
+    return null;
   }
 }
 
@@ -150,6 +150,7 @@ class FileKeyValueStore extends SecureKeyValueStore
         await (_deleteTemporaryFile?.call(entry) ?? entry.delete());
       } on FileSystemException catch (e) {
         if (!await entry.exists()) continue;
+        _logFileFailure('temporary cleanup', e);
         failure ??= FileSystemException(
           'temporary file cannot be removed',
           entry.path,
@@ -556,38 +557,60 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     return false;
   }
 
-  static _AccountStorageKey _dataKey(String key) =>
-      _AccountStorageKey.fromStorageKey(key);
+  static _AccountStorageKey? _dataKey(String key) =>
+      _AccountStorageKey.maybeFromStorageKey(key);
 
-  bool _hasLaunchValue(String key) => _launchValues.containsKey(_dataKey(key));
+  bool _hasLaunchValue(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey != null && _launchValues.containsKey(dataKey);
+  }
 
-  String? _launchValue(String key) => _launchValues[_dataKey(key)];
+  String? _launchValue(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey == null ? null : _launchValues[dataKey];
+  }
 
-  void _setLaunchValue(String key, String? value) =>
-      _launchValues[_dataKey(key)] = value;
+  void _setLaunchValue(String key, String? value) {
+    final dataKey = _dataKey(key);
+    if (dataKey != null) _launchValues[dataKey] = value;
+  }
 
-  void _removeLaunchValue(String key) => _launchValues.remove(_dataKey(key));
+  void _removeLaunchValue(String key) {
+    final dataKey = _dataKey(key);
+    if (dataKey != null) _launchValues.remove(dataKey);
+  }
 
-  bool _hasKeyringRead(String key) => _keyringReads.containsKey(_dataKey(key));
+  bool _hasKeyringRead(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey != null && _keyringReads.containsKey(dataKey);
+  }
 
-  String? _keyringRead(String key) => _keyringReads[_dataKey(key)];
+  String? _keyringRead(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey == null ? null : _keyringReads[dataKey];
+  }
 
   void _rememberKeyringRead(String key, String? value) {
-    _keyringReads[_dataKey(key)] = value;
+    final dataKey = _dataKey(key);
+    if (dataKey != null) _keyringReads[dataKey] = value;
   }
 
   void _forgetKeyringRead(String key) {
-    _keyringReads.remove(_dataKey(key));
+    final dataKey = _dataKey(key);
+    if (dataKey != null) _keyringReads.remove(dataKey);
   }
 
   void _forgetEmptyKeyringReads() =>
       _keyringReads.removeWhere((_, value) => value == null);
 
-  bool _rollbackUnavailable(String key) =>
-      _unavailableRollbackKeys.contains(_dataKey(key));
+  bool _rollbackUnavailable(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey != null && _unavailableRollbackKeys.contains(dataKey);
+  }
 
   void _setRollbackUnavailable(String key, bool unavailable) {
     final dataKey = _dataKey(key);
+    if (dataKey == null) return;
     if (unavailable) {
       _unavailableRollbackKeys.add(dataKey);
     } else {

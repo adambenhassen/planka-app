@@ -1987,7 +1987,9 @@ void main() {
 
         await failing.read(currentAccountProvider.notifier).restore();
 
-        expect(failing.read(currentAccountProvider)?.id, added.id);
+        expect(failing.read(currentAccountProvider), isNull);
+        expect(await failing.read(accountsProvider.future), isEmpty);
+        expect(failing.read(signInBlockedProvider), isTrue);
         expect(keyring.data['accounts'], originalAccounts);
         expect(_fileExists(dir, 'accounts'), isTrue);
         expect(_fileExists(dir, _markerKey('accounts')), isTrue);
