@@ -106,6 +106,57 @@ class _PauseAfterRemovalLifecycle extends AccountCacheLifecycle {
   }
 }
 
+class _FailingRemovalLifecycle extends AccountCacheLifecycle {
+  @override
+  Future<void> beginRemoval(String accountId) async {
+    await super.beginRemoval(accountId);
+    throw StateError('removal barrier failed');
+  }
+}
+
+class _FailSecondRemovalMarkerWriteStorage extends FakeStorage {
+  var removalMarkerWrites = 0;
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == 'accountRemovalFailures') {
+      removalMarkerWrites++;
+      if (removalMarkerWrites == 2) {
+        throw StateError('removal marker retry failed');
+      }
+    }
+    await super.write(key, value);
+  }
+}
+
+class _FailingRemovalRollbackStorage extends FakeStorage {
+  var accountWrites = 0;
+  var removalMarkerWrites = 0;
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == 'accounts') {
+      accountWrites++;
+      if (accountWrites == 3) throw StateError('account restore failed');
+    }
+    if (key == 'accountRemovalFailures') {
+      removalMarkerWrites++;
+      if (removalMarkerWrites == 2) {
+        throw StateError('removal marker restore failed');
+      }
+    }
+    await super.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    if (key == 'accountRemovalFailures') {
+      throw StateError('primary removal marker clear failed');
+    }
+    await super.delete(key);
+  }
+}
+
 class _DelayedStorage extends FakeStorage {
   @override
   Future<String?> read(String key) =>
@@ -1531,6 +1582,122 @@ void main() {
       expect(envelopes.purgedAccountIds, [account.id]);
       expect(images.purgedAccountIds, [account.id]);
       expect((await store.load()).single.id, account.id);
+    },
+  );
+
+  test(
+    'removal keeps the barrier failure when envelope purge and marker retry fail',
+    () async {
+      final storage = _FailSecondRemovalMarkerWriteStorage();
+      final store = AccountStore(storage);
+      final account = Account(
+        serverUrl: 'https://barrier-failure.example',
+        token: 'barrier-token',
+        userId: 'u1',
+        displayName: 'Barrier failure',
+      );
+      await store.save([account]);
+      final lifecycle = _FailingRemovalLifecycle();
+      final envelopes = _RecordingEnvelopeCache(shouldFail: true);
+      final images = _RecordingImageCache(lifecycle: lifecycle);
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          envelopeCacheProvider.overrideWithValue(envelopes),
+          imageCacheProvider.overrideWithValue(images),
+          cacheLifecycleProvider.overrideWithValue(lifecycle),
+        ],
+      );
+      final logged = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previousDebugPrint);
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+
+      await container.read(accountsProvider.future);
+      Object? error;
+      try {
+        await container.read(accountsProvider.notifier).remove(account.id);
+        fail('expected account removal to fail');
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error, isA<CachePurgeException>());
+      expect(
+        (error as CachePurgeException).cause,
+        contains('removal barrier failed'),
+      );
+      expect(
+        logged.join('\n'),
+        contains(
+          'CurrentAccountNotifier account removal marker retry failed: StateError',
+        ),
+      );
+      expect(logged.join('\n'), isNot(contains('removal marker retry failed')));
+      expect((await store.load()).single.id, account.id);
+      expect(await store.loadRemovalFailures(), contains(account.id));
+    },
+  );
+
+  test(
+    'removal keeps its first persistence failure and logs rollback failures',
+    () async {
+      final storage = _FailingRemovalRollbackStorage();
+      final store = AccountStore(storage);
+      final account = Account(
+        serverUrl: 'https://rollback-failure.example',
+        token: 'rollback-token',
+        userId: 'u1',
+        displayName: 'Rollback failure',
+      );
+      await store.save([account]);
+      final envelopes = _RecordingEnvelopeCache();
+      final images = _RecordingImageCache();
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          envelopeCacheProvider.overrideWithValue(envelopes),
+          imageCacheProvider.overrideWithValue(images),
+        ],
+      );
+      final logged = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previousDebugPrint);
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+
+      await container.read(accountsProvider.future);
+      Object? error;
+      try {
+        await container.read(accountsProvider.notifier).remove(account.id);
+        fail('expected account removal to fail');
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error, isA<CachePurgeException>());
+      expect(
+        (error as CachePurgeException).cause,
+        contains('primary removal marker clear failed'),
+      );
+      final output = logged.join('\n');
+      expect(
+        output,
+        contains(
+          'CurrentAccountNotifier account removal marker restore failed: StateError',
+        ),
+      );
+      expect(
+        output,
+        contains(
+          'CurrentAccountNotifier account removal account list restore failed: StateError',
+        ),
+      );
+      expect(output, isNot(contains('removal marker restore failed')));
+      expect(output, isNot(contains('account restore failed')));
     },
   );
 

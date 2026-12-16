@@ -299,8 +299,8 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       try {
         await ref.read(envelopeCacheProvider).purgeAccount(accountId);
       } catch (e, s) {
-        firstFailure = e;
-        firstFailureStack = s;
+        firstFailure ??= e;
+        firstFailureStack ??= s;
       }
       try {
         await ref.read(imageCacheProvider).purgeAccount(accountId);
@@ -309,18 +309,18 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
         firstFailureStack ??= s;
       }
       if (firstFailure != null) {
-        Object? markerFailure;
-        StackTrace? markerFailureStack;
         try {
           await store.markRemovalFailed(accountId);
-        } catch (e, s) {
-          markerFailure = e;
-          markerFailureStack = s;
+        } catch (e) {
+          debugPrint(
+            'CurrentAccountNotifier account removal marker retry failed: '
+            '${_expiryStorageFailureKind(e)}',
+          );
         }
         throw CachePurgeException(
           'account',
-          markerFailure ?? firstFailure,
-          markerFailureStack ?? firstFailureStack ?? StackTrace.current,
+          firstFailure,
+          firstFailureStack ?? StackTrace.current,
         );
       }
 
@@ -331,27 +331,25 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
         accountListSaved = true;
         await store.clearRemovalFailed(accountId);
       } catch (e, s) {
-        Object? persistenceFailure = e;
-        StackTrace persistenceFailureStack = s;
         try {
           await store.markRemovalFailed(accountId);
-        } catch (markerError, markerStack) {
-          persistenceFailure = markerError;
-          persistenceFailureStack = markerStack;
+        } catch (markerError) {
+          debugPrint(
+            'CurrentAccountNotifier account removal marker restore failed: '
+            '${_expiryStorageFailureKind(markerError)}',
+          );
         }
         if (accountListSaved) {
           try {
             await store.save(accountsBeforeRemoval);
-          } catch (restoreError, restoreStack) {
-            persistenceFailure = restoreError;
-            persistenceFailureStack = restoreStack;
+          } catch (restoreError) {
+            debugPrint(
+              'CurrentAccountNotifier account removal account list restore failed: '
+              '${_expiryStorageFailureKind(restoreError)}',
+            );
           }
         }
-        throw CachePurgeException(
-          'account',
-          persistenceFailure,
-          persistenceFailureStack,
-        );
+        throw CachePurgeException('account', e, s);
       }
       state = AsyncData(list);
       lifecycle.completeRemoval(accountId);

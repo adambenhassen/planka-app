@@ -1631,7 +1631,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
 
   void _reportAccountListPruningFailure(FormatException error) {
     _logFailure('account list read', 'accounts', error);
-    onFallback?.call(KeyringFallbackNotice.expiredAccountPruningFailed);
+    onFallback?.call(KeyringFallbackNotice.corruptProfileData);
   }
 
   static Set<String> _accountIds(String? value) {

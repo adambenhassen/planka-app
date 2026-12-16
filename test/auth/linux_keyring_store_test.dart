@@ -4072,7 +4072,11 @@ void main() {
         expect(await files.read(_markerKey('accounts')), 'merge');
         expect(
           notices,
-          contains(KeyringFallbackNotice.expiredAccountPruningFailed),
+          contains(KeyringFallbackNotice.corruptProfileData),
+        );
+        expect(
+          notices,
+          isNot(contains(KeyringFallbackNotice.expiredAccountPruningFailed)),
         );
       },
     );
@@ -4475,7 +4479,7 @@ void main() {
         expect(keyring.data['accounts.corruptRecovery'], unreadableAccounts);
         expect(
           container.read(keyringFallbackNoticeProvider),
-          contains(KeyringFallbackNotice.expiredAccountPruningFailed),
+          isNot(contains(KeyringFallbackNotice.expiredAccountPruningFailed)),
         );
       },
     );
