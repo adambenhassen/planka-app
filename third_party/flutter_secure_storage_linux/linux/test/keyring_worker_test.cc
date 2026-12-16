@@ -1,5 +1,8 @@
 #include <atomic>
+#include <cstring>
 #include <memory>
+#include <stdexcept>
+#include <typeinfo>
 
 #include <glib.h>
 
@@ -158,6 +161,21 @@ void test_storage_error_log_omits_error_message() {
   g_test_assert_expected_messages();
 }
 
+void test_storage_exception_mapping_logs_type_without_stored_value() {
+  const std::runtime_error error("parse error includes secret-token");
+  const KeyringStorageError mapped = map_storage_exception(error);
+
+  g_assert_cmpstr(mapped.code.c_str(), ==, "StorageError");
+  g_assert_cmpstr(mapped.message.c_str(), ==, "Keyring operation failed");
+  g_assert_cmpstr(mapped.type.c_str(), ==, typeid(error).name());
+  g_assert_null(std::strstr(mapped.message.c_str(), "secret-token"));
+
+  const std::string log_line =
+      keyring_error_log_line(mapped.code, mapped.message, mapped.type);
+  g_assert_nonnull(std::strstr(log_line.c_str(), mapped.type.c_str()));
+  g_assert_null(std::strstr(log_line.c_str(), "secret-token"));
+}
+
 void test_failed_worker_start_returns_one_error_without_running_work() {
   GMainContext* context = g_main_context_new();
   KeyringWorker worker(context, fail_thread_start);
@@ -270,6 +288,9 @@ int main(int argc, char** argv) {
       test_keyring_unavailable_error_keeps_code_and_message);
   g_test_add_func("/keyring_worker/storage_error_log_omits_error_message",
                   test_storage_error_log_omits_error_message);
+  g_test_add_func(
+      "/keyring_worker/storage_exception_mapping_logs_type_without_stored_value",
+      test_storage_exception_mapping_logs_type_without_stored_value);
   g_test_add_func(
       "/keyring_worker/failed_worker_start_returns_one_error_without_running_work",
       test_failed_worker_start_returns_one_error_without_running_work);

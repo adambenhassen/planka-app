@@ -47,7 +47,8 @@ typedef KeyringFallbackCallback = void Function(KeyringFallbackNotice notice);
 enum _AccountStorageKey {
   accounts('accounts'),
   removalFailures('accountRemovalFailures'),
-  currentAccountId('currentAccountId');
+  currentAccountId('currentAccountId'),
+  accountsRecovery('accounts.corruptRecovery');
 
   const _AccountStorageKey(this.storageKey);
 
@@ -647,7 +648,10 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     _keyringUnavailable = true;
     _keyringActive = false;
     if (operation != null && key != null && error != null) {
-      if (_keyringFailuresLogged.add(key)) _logFailure(operation, key, error);
+      final signature = '$operation:$key:${_failureKind(error)}';
+      if (_keyringFailuresLogged.add(signature)) {
+        _logFailure(operation, key, error);
+      }
     }
     if (notice != null) onFallback?.call(notice);
   }
@@ -1160,6 +1164,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (fileValue == null) return keyringValue;
     return switch (key) {
       _AccountStorageKey.accounts => _mergeAccounts(keyringValue, fileValue),
+      _AccountStorageKey.accountsRecovery => fileValue,
       _AccountStorageKey.removalFailures => _mergeRemovalFailures(
         keyringValue,
         fileValue,
@@ -1576,10 +1581,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         ).any(_knownKeyringAccountIds.contains),
         servedPartialList: false,
       );
-    } on Object catch (error) {
-      _logFailure('account list read', 'accounts', error);
+    } on FormatException catch (error) {
+      _reportAccountListPruningFailure(error);
       _accountListState = _accountListState.copyWith(
-        servedKeyringAccounts: false,
         servedPartialList: false,
       );
     }
@@ -1593,8 +1597,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     try {
       _accountIds(value);
       _accountListState = _accountListState.copyWith(servedPartialList: true);
-    } on Object catch (error) {
-      _logFailure('account list read', 'accounts', error);
+    } on FormatException catch (error) {
+      _reportAccountListPruningFailure(error);
       _accountListState = _accountListState.copyWith(servedPartialList: false);
     }
   }
@@ -1604,9 +1608,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       _knownKeyringAccountIds
         ..clear()
         ..addAll(_accountIds(value));
-    } on Object catch (error) {
+    } on FormatException catch (error) {
       _knownKeyringAccountIds.clear();
-      _logFailure('account list read', 'accounts', error);
+      _reportAccountListPruningFailure(error);
     }
   }
 
@@ -1620,9 +1624,14 @@ class LinuxKeyringStore extends SecureKeyValueStore {
           servedKeyringAccounts: true,
         );
       }
-    } on Object catch (error) {
-      _logFailure('account list read', 'accounts', error);
+    } on FormatException catch (error) {
+      _reportAccountListPruningFailure(error);
     }
+  }
+
+  void _reportAccountListPruningFailure(FormatException error) {
+    _logFailure('account list read', 'accounts', error);
+    onFallback?.call(KeyringFallbackNotice.expiredAccountPruningFailed);
   }
 
   static Set<String> _accountIds(String? value) {
@@ -1726,7 +1735,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       }
     } on FileSystemException catch (e) {
       if (identical(store, _keyring)) rethrow;
-      _logFailure('cleanup', key, e);
+      _reportFileStorageFailure('cleanup', key, e);
     }
     return true;
   }
@@ -1791,6 +1800,7 @@ String _formatAccountStorageError(Object error) => switch (error) {
 
 class AccountStore {
   static const _key = _AccountStorageKey.accounts;
+  static const _recoveryKey = _AccountStorageKey.accountsRecovery;
   static const _removalFailuresKey = _AccountStorageKey.removalFailures;
   static final _removalMarkerLocks = Expando<_RemovalMarkerLock>();
   final SecureKeyValueStore _storage;
@@ -1819,18 +1829,19 @@ class AccountStore {
           .map((e) => Account.fromJson((e as Map).cast<String, dynamic>()))
           .toList();
     } on FormatException catch (e) {
-      debugPrint(
-        'AccountStore.load found corrupt account data: '
-        '${_formatAccountStorageError(e)}',
-      );
-      throw const CorruptProfileStateException(blocksSignIn: false);
+      await _preserveCorruptAccountList(raw, e);
     } on TypeError catch (e) {
-      debugPrint(
-        'AccountStore.load found corrupt account data: '
-        '${_formatAccountStorageError(e)}',
-      );
-      throw const CorruptProfileStateException(blocksSignIn: false);
+      await _preserveCorruptAccountList(raw, e);
     }
+  }
+
+  Future<Never> _preserveCorruptAccountList(String raw, Object error) async {
+    debugPrint(
+      'AccountStore.load found corrupt account data: '
+      '${_formatAccountStorageError(error)}',
+    );
+    await _storage.write(_recoveryKey.storageKey, raw);
+    throw const CorruptProfileStateException(blocksSignIn: false);
   }
 
   Future<void> save(List<Account> accounts) => _storage.write(

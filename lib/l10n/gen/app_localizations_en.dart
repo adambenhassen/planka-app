@@ -94,7 +94,8 @@ class AppLocalizationsEn extends AppLocalizations {
       'No home directory is set, so this account cannot be saved.';
 
   @override
-  String get errorAppAlreadyOpen => 'Planka is already open for this profile.';
+  String get errorAppAlreadyOpen =>
+      'Planka is already open for this profile. Close the other Planka window, then start Planka again.';
 
   @override
   String get errorStartupRestore =>
@@ -102,7 +103,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeKeyringFileFallback =>
-      'Planka could not verify access to the system keyring. It is using local file storage for this launch.';
+      'Planka could not verify access to the system keyring. Saved sign-in tokens are stored unencrypted in your profile folder. Start or unlock the system keyring, then restart Planka.';
 
   @override
   String get noticeProfileStorageUnavailable =>
@@ -114,7 +115,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeCorruptProfileData =>
-      'Some saved profile data could not be verified. Sign in again to restore access.';
+      'Some saved profile data could not be verified. Sign in again to restore access. If the saved account list is unreadable, signing in replaces it after a recovery copy is saved.';
 
   @override
   String get noticeSignInBlocked =>

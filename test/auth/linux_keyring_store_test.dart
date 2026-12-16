@@ -798,6 +798,39 @@ void main() {
       skip: !_canTestDeniedDirectorySearch,
     );
 
+    test(
+      'failed cleanup of a keyring copy reports the leftover profile file',
+      () async {
+        final keyring = _FakeKeyring();
+        final innerFiles = FileKeyValueStore(dir);
+        final files = _FaultyFiles(
+          innerFiles,
+          failDelete: {'accounts'},
+        );
+        final notices = <KeyringFallbackNotice>[];
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: files,
+            onFallback: notices.add,
+          ),
+        );
+        final account = _userAccount('a', 'a-token');
+        await store.load();
+        final raw = jsonEncode([account.toJson()]);
+        await innerFiles.write('accounts', raw);
+
+        await store.save([account]);
+
+        expect(keyring.data['accounts'], raw);
+        expect(await innerFiles.read('accounts'), raw);
+        expect(
+          notices,
+          contains(KeyringFallbackNotice.profileStorageUnavailable),
+        );
+      },
+    );
+
     test('a plugin failure reports when file storage takes over', () async {
       final notices = <KeyringFallbackNotice>[];
       final store = AccountStore(
@@ -4028,13 +4061,19 @@ void main() {
         await files.write(_markerKey('accounts'), 'merge');
         await files.write('staged.accounts', 'accounts');
         await keyring.write('accounts.premerge', original!);
+        final notices = <KeyringFallbackNotice>[];
+        final store = _launch(keyring, dir, onFallback: notices.add);
 
         await expectLater(
-          _launch(keyring, dir).load(),
+          store.load(),
           throwsA(isA<CorruptProfileStateException>()),
         );
         expect(keyring.data['accounts'], original);
         expect(await files.read(_markerKey('accounts')), 'merge');
+        expect(
+          notices,
+          contains(KeyringFallbackNotice.expiredAccountPruningFailed),
+        );
       },
     );
 
@@ -4299,7 +4338,7 @@ void main() {
     );
 
     test(
-      'expiry does not convert an unexpected programming error into a pruning notice',
+      'expiry deselects when an unexpected pruning error propagates',
       () async {
         final keyring = _FakeKeyring();
         final original = _userAccount('a', 'a-token');
@@ -4337,7 +4376,8 @@ void main() {
           throwsA(isA<StateError>()),
         );
 
-        expect(container.read(currentAccountProvider), same(expired));
+        expect(container.read(currentAccountProvider), isNull);
+        expect(container.read(authExpiredProvider), same(expired));
         expect(
           container.read(keyringFallbackNoticeProvider),
           isNot(contains(KeyringFallbackNotice.expiredAccountPruningFailed)),
@@ -4392,16 +4432,14 @@ void main() {
       () async {
         final files = FileKeyValueStore(dir);
         const accountId = 'https://keyring.example#legacy';
-        await files.write(
-          'accounts',
-          jsonEncode([
-            {
-              'serverUrl': 'https://keyring.example',
-              'token': 'legacy-token',
-              'userId': 'legacy',
-            },
-          ]),
-        );
+        final unreadableAccounts = jsonEncode([
+          {
+            'serverUrl': 'https://keyring.example',
+            'token': 'legacy-token',
+            'userId': 'legacy',
+          },
+        ]);
+        await files.write('accounts', unreadableAccounts);
         await files.write(_markerKey('accounts'), 'replace');
         await files.write('currentAccountId', accountId);
         await files.write(_markerKey('currentAccountId'), 'replace');
@@ -4432,6 +4470,11 @@ void main() {
         expect(
           container.read(keyringFallbackNoticeProvider),
           contains(KeyringFallbackNotice.corruptProfileData),
+        );
+        expect(keyring.data['accounts.corruptRecovery'], unreadableAccounts);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          contains(KeyringFallbackNotice.expiredAccountPruningFailed),
         );
       },
     );

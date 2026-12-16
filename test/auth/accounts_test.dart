@@ -24,10 +24,14 @@ import 'package:planka_app/state/user_socket.dart';
 
 class FakeStorage extends SecureKeyValueStore implements TemporaryFileCleaner {
   final Map<String, String> data = {};
+  final List<String> writes = [];
   @override
   Future<String?> read(String key) async => data[key];
   @override
-  Future<void> write(String key, String value) async => data[key] = value;
+  Future<void> write(String key, String value) async {
+    writes.add(key);
+    data[key] = value;
+  }
   @override
   Future<void> delete(String key) async => data.remove(key);
   @override
@@ -36,10 +40,11 @@ class FakeStorage extends SecureKeyValueStore implements TemporaryFileCleaner {
 
 class _FailingStorage extends FakeStorage {
   var failNextWrite = false;
+  String? failWriteKey;
 
   @override
   Future<void> write(String key, String value) async {
-    if (failNextWrite) {
+    if (failNextWrite || key == failWriteKey) {
       failNextWrite = false;
       throw StateError('durable account save failed');
     }
@@ -1075,6 +1080,12 @@ void main() {
     );
     await container.read(accountsProvider.notifier).upsert(signedIn);
     expect(storage.data['accounts'], contains('new-token'));
+    expect(storage.data['accounts.corruptRecovery'], malformedAccounts);
+    expect(storage.writes, contains('accounts.corruptRecovery'));
+    expect(
+      storage.writes.indexOf('accounts.corruptRecovery'),
+      lessThan(storage.writes.indexOf('accounts')),
+    );
     expect(
       container.read(keyringFallbackNoticeProvider),
       contains(KeyringFallbackNotice.corruptProfileData),
@@ -1086,6 +1097,38 @@ void main() {
       throwsA(isA<CorruptProfileStateException>()),
     );
   });
+
+  test(
+    'corrupt account data is not replaced when its recovery copy fails',
+    () async {
+      const malformedAccounts = '{not-json';
+      final storage = _FailingStorage()
+        ..data['accounts'] = malformedAccounts
+        ..failWriteKey = 'accounts.corruptRecovery';
+      final store = AccountStore(storage);
+      final container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+      final signedIn = Account(
+        serverUrl: 'https://corrupt-accounts.example',
+        token: 'new-token',
+        userId: 'new-user',
+        displayName: 'New',
+      );
+
+      await expectLater(
+        container.read(accountsProvider.future),
+        throwsStateError,
+      );
+      await expectLater(
+        container.read(accountsProvider.notifier).upsert(signedIn),
+        throwsStateError,
+      );
+      expect(storage.data['accounts'], malformedAccounts);
+      expect(storage.writes, isNot(contains('accounts')));
+    },
+  );
 
   test('failed removal-intent persistence leaves the account open', () async {
     final storage = _FailingStorage();

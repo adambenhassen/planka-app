@@ -116,7 +116,7 @@
   "@errorNoHomeDirectory": {
     "description": "Snackbar shown when a desktop sign-in cannot be saved because HOME and USERPROFILE are both unset"
   },
-  "errorAppAlreadyOpen": "Planka is already open for this profile.",
+  "errorAppAlreadyOpen": "Planka is already open for this profile. Close the other Planka window, then start Planka again.",
   "@errorAppAlreadyOpen": {
     "description": "Snackbar shown when a second instance starts while another holds this Linux profile"
   },
@@ -124,9 +124,9 @@
   "@errorStartupRestore": {
     "description": "Shown on startup when a saved session cannot be restored for an unexpected reason"
   },
-  "noticeKeyringFileFallback": "Planka could not verify access to the system keyring. It is using local file storage for this launch.",
+  "noticeKeyringFileFallback": "Planka could not verify access to the system keyring. Saved sign-in tokens are stored unencrypted in your profile folder. Start or unlock the system keyring, then restart Planka.",
   "@noticeKeyringFileFallback": {
-    "description": "Persistent banner explaining that account data is using the local file store because the keyring could not be verified"
+    "description": "Persistent banner explaining that sign-in tokens are stored unencrypted in the profile folder and telling the user to start or unlock the system keyring, then restart"
   },
   "noticeProfileStorageUnavailable": "Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.",
   "@noticeProfileStorageUnavailable": {
@@ -136,9 +136,9 @@
   "@noticeSavedAccountsUnavailable": {
     "description": "Persistent banner shown when a flagged Linux profile cannot read saved accounts"
   },
-  "noticeCorruptProfileData": "Some saved profile data could not be verified. Sign in again to restore access.",
+  "noticeCorruptProfileData": "Some saved profile data could not be verified. Sign in again to restore access. If the saved account list is unreadable, signing in replaces it after a recovery copy is saved.",
   "@noticeCorruptProfileData": {
-    "description": "Persistent banner explaining that saved account data could not be restored and sign-in can recover access"
+    "description": "Persistent banner explaining that an unreadable saved account list is replaced during sign-in after a recovery copy is saved"
   },
   "noticeSignInBlocked": "Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.",
   "@noticeSignInBlocked": {

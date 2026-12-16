@@ -5,6 +5,7 @@
 
 #include <exception>
 #include <string>
+#include <typeinfo>
 #include <utility>
 
 class SecretServiceError final : public std::exception {
@@ -19,6 +20,21 @@ class SecretServiceError final : public std::exception {
   std::string code_;
   std::string message_;
 };
+
+struct KeyringStorageError {
+  std::string code;
+  std::string message;
+  std::string type;
+};
+
+inline KeyringStorageError map_storage_exception(
+    const std::exception& error) {
+  return {"StorageError", "Keyring operation failed", typeid(error).name()};
+}
+
+inline KeyringStorageError map_unknown_storage_exception() {
+  return {"StorageError", "Unknown keyring error", "unknown"};
+}
 
 [[noreturn]] inline void throw_libsecret_error(
     const GError* error, const char* code = "Libsecret error") {
@@ -37,11 +53,21 @@ inline void check_keyring_unlock_result(gint unlock_count,
   }
 }
 
+inline std::string keyring_error_log_line(const std::string& code,
+                                          const std::string& message,
+                                          const std::string& type = {}) {
+  if (code == "StorageError") {
+    return type.empty() ? "libsecret_error: StorageError"
+                        : "libsecret_error: StorageError (" + type + ")";
+  }
+  return "libsecret_error: " + message;
+}
+
 inline void log_keyring_error(const std::string& code,
-                              const std::string& message) {
-  const std::string& safe_message =
-      code == "StorageError" ? code : message;
-  g_warning("libsecret_error: %s", safe_message.c_str());
+                              const std::string& message,
+                              const std::string& type = {}) {
+  const std::string line = keyring_error_log_line(code, message, type);
+  g_warning("%s", line.c_str());
 }
 
 #endif  // FLUTTER_SECURE_STORAGE_LINUX_SECRET_ERROR_H_

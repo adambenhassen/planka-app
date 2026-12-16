@@ -452,28 +452,31 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     return _enqueueSelection(() async {
       if (!_sameAccount(state, expected)) return;
       try {
-        await ref.read(accountsProvider.notifier).removeExpired(expected);
-      } on PlatformException catch (error) {
-        _reportPruningFailure(error);
-      } on MissingPluginException catch (error) {
-        _reportPruningFailure(error);
-      } on FileSystemException catch (error) {
-        _reportPruningFailure(error);
-      } on ProcessException catch (error) {
-        _reportPruningFailure(error);
-      } on AppAlreadyOpenException catch (error) {
-        _reportPruningFailure(error);
-      } on AccountStorageUnavailableException catch (error) {
-        _reportPruningFailure(error);
-      } on CorruptProfileStateException catch (error) {
-        _reportPruningFailure(error);
+        try {
+          await ref.read(accountsProvider.notifier).removeExpired(expected);
+        } on PlatformException catch (error) {
+          _reportPruningFailure(error);
+        } on MissingPluginException catch (error) {
+          _reportPruningFailure(error);
+        } on FileSystemException catch (error) {
+          _reportPruningFailure(error);
+        } on ProcessException catch (error) {
+          _reportPruningFailure(error);
+        } on AppAlreadyOpenException catch (error) {
+          _reportPruningFailure(error);
+        } on AccountStorageUnavailableException catch (error) {
+          _reportPruningFailure(error);
+        } on CorruptProfileStateException catch (error) {
+          _reportPruningFailure(error);
+        }
+      } finally {
+        await _selectNow(
+          null,
+          invalidateState: true,
+          beforePublish: () =>
+              ref.read(authExpiredProvider.notifier).expire(expected),
+        );
       }
-      await _selectNow(
-        null,
-        invalidateState: true,
-        beforePublish: () =>
-            ref.read(authExpiredProvider.notifier).expire(expected),
-      );
     });
   }
 

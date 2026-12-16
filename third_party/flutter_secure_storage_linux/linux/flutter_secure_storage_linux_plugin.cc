@@ -37,6 +37,7 @@ struct MethodTask {
   bool boolean_result = false;
   std::string error_code;
   std::string error_message;
+  std::string error_type;
 };
 
 SecretStorage keyring;
@@ -75,12 +76,16 @@ void run_keyring_operation(gpointer data, gpointer user_data) {
   } catch (const SecretServiceError& error) {
     task->error_code = error.code();
     task->error_message = error.what();
-  } catch (const std::exception&) {
-    task->error_code = "StorageError";
-    task->error_message = "Keyring operation failed";
+  } catch (const std::exception& error) {
+    const KeyringStorageError mapped = map_storage_exception(error);
+    task->error_code = mapped.code;
+    task->error_message = mapped.message;
+    task->error_type = mapped.type;
   } catch (...) {
-    task->error_code = "StorageError";
-    task->error_message = "Unknown keyring error";
+    const KeyringStorageError mapped = map_unknown_storage_exception();
+    task->error_code = mapped.code;
+    task->error_message = mapped.message;
+    task->error_type = mapped.type;
   }
 }
 
@@ -101,7 +106,8 @@ gboolean respond_to_keyring_operation(gpointer data) {
   if (!task->error_code.empty()) {
     g_autofree gchar* safe =
         g_utf8_make_valid(task->error_message.c_str(), -1);
-    log_keyring_error(task->error_code, task->error_message);
+    log_keyring_error(task->error_code, task->error_message,
+                      task->error_type);
     response = FL_METHOD_RESPONSE(fl_method_error_response_new(
         task->error_code.c_str(), safe, nullptr));
   } else {
