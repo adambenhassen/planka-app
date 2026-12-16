@@ -72,9 +72,6 @@ void run_keyring_operation(gpointer data, gpointer) {
                            ? "KeyringLocked"
                            : "Libsecret error";
     task->error_message = error;
-  } catch (const LibsecretError& error) {
-    task->error_code = error.code();
-    task->error_message = error.what();
   } catch (const std::exception& error) {
     task->error_code = "StorageError";
     task->error_message = error.what();
