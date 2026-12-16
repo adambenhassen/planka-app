@@ -350,11 +350,13 @@ class _FailMarkerAndRestoreFiles
     this._inner,
     this._marker, {
     this.failAccountWriteNumber = 2,
+    this.failRollbackRecord = false,
   });
 
   final SecureKeyValueStore _inner;
   final String _marker;
   final int failAccountWriteNumber;
+  final bool failRollbackRecord;
   var _accountWrites = 0;
 
   @override
@@ -362,6 +364,9 @@ class _FailMarkerAndRestoreFiles
 
   @override
   Future<void> write(String key, String value) async {
+    if (key == 'rollback.accounts' && failRollbackRecord) {
+      throw FileSystemException('rollback record write failed', key);
+    }
     if (key == _marker) {
       throw FileSystemException('marker write failed', key);
     }
@@ -2900,6 +2905,69 @@ void main() {
         expect(_fileExists(dir, 'rollback.accounts'), isFalse);
         keyring.reachable = true;
         expect(_tokens(await _launch(keyring, dir).load()), ['old-token']);
+      },
+    );
+
+    test(
+      'a failed recovery-record write leaves the account file untouched',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        final oldAccount = _userAccount('a', 'old-token');
+        await inner.write('accounts', jsonEncode([oldAccount.toJson()]));
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailMarkerAndRestoreFiles(
+              inner,
+              _markerKey('accounts'),
+              failRollbackRecord: true,
+            ),
+          ),
+        );
+
+        expect(_tokens(await store.load()), ['old-token']);
+        await expectLater(
+          store.save([_userAccount('a', 'new-token')]),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(_tokens(await store.load()), ['old-token']);
+        expect(
+          _tokens(await AccountStore(inner).load()),
+          ['old-token'],
+        );
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['old-token']);
+      },
+    );
+
+    test(
+      'a committed fallback write survives deferred recovery-record cleanup',
+      () async {
+        final inner = FileKeyValueStore(dir);
+        await inner.write(
+          'accounts',
+          jsonEncode([_userAccount('a', 'old-token').toJson()]),
+        );
+        final keyring = _FakeKeyring(reachable: false);
+        final failedDeletes = <String>{'rollback.accounts'};
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              inner,
+              failDelete: failedDeletes,
+            ),
+          ),
+        );
+
+        expect(_tokens(await store.load()), ['old-token']);
+        await store.save([_userAccount('a', 'new-token')]);
+        expect(await inner.read('rollback.accounts'), contains('committed'));
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['new-token']);
       },
     );
 
