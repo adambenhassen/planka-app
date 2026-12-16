@@ -386,6 +386,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// startup. Legacy file accounts adopted during this launch do not count.
   var _servedKeyringAccounts = false;
 
+  /// A failed pre-merge removal read keeps merged file accounts closed.
+  var _mergedAccountRemovalStateUnavailable = false;
+
   /// Whether the account list has an unfinished merge marker. Expiry pruning
   /// stays enabled until reconciliation finishes, even when ids match, so an
   /// expired file entry cannot overwrite a different keyring token.
@@ -872,9 +875,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     final keyringSide = await _keyring.read(_preMergeKey(key));
     if (storageKey == _AccountStorageKey.accounts) {
       _rememberKeyringAccountIds(keyringSide);
-      if (_accountIds(keyringSide).isNotEmpty) {
-        await _verifyRemovalStateBeforeAccountsChange();
-      }
+      _mergedAccountRemovalStateUnavailable = true;
+      await _verifyRemovalStateBeforeAccountsChange();
+      _mergedAccountRemovalStateUnavailable = false;
     }
     final combined = _combine(storageKey, fileValue, keyringSide);
     if (combined != null) {
@@ -1083,7 +1086,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     // A launch that serves keyring accounts must know the removal state in
     // full. Without a keyring read or a replace-marked value, it fails closed.
     if (key == _removalKey.storageKey &&
-        _servedKeyringAccounts &&
+        (_servedKeyringAccounts || _mergedAccountRemovalStateUnavailable) &&
         !readThisLaunch &&
         kind != _replaceKind) {
       _logFailure(

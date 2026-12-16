@@ -1938,6 +1938,7 @@ void main() {
           container.read(keyringFallbackNoticeProvider),
           KeyringFallbackNotice.signInBlocked,
         );
+        expect(keyring.data['accounts'], '[]');
       },
     );
 
@@ -3231,14 +3232,11 @@ void main() {
           jsonEncode([_userAccount('a', 'old-token').toJson()]),
         );
         final keyring = _FakeKeyring(reachable: false);
-        final failedDeletes = <String>{'rollback.accounts'};
+        final files = _FailFirstFileDelete(inner, 'rollback.accounts');
         final store = AccountStore(
           LinuxKeyringStore(
             keyring: keyring,
-            files: _FaultyFiles(
-              inner,
-              failDelete: failedDeletes,
-            ),
+            files: files,
           ),
         );
 
@@ -3248,6 +3246,7 @@ void main() {
 
         keyring.reachable = true;
         expect(_tokens(await _launch(keyring, dir).load()), ['new-token']);
+        expect(await inner.read('rollback.accounts'), isNull);
       },
     );
 
