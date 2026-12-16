@@ -67,6 +67,9 @@ void run_keyring_operation(gpointer data, gpointer) {
           keyring.readFromKeyring().contains(task->key.c_str());
       task->result_type = ResultType::boolean;
     }
+  } catch (const std::string& error) {
+    task->error_code = "Libsecret error";
+    task->error_message = error;
   } catch (const gchar* error) {
     task->error_code = std::strcmp(error, "KeyringLocked") == 0
                            ? "KeyringLocked"

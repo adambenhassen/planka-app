@@ -1,7 +1,13 @@
 #include "FHashTable.hpp"
 #include "json.hpp"
+#include <cstring>
 #include <libsecret/secret.h>
 #include <memory>
+#include <string>
+
+[[noreturn]] inline void throw_libsecret_error(const GError* error) {
+  throw std::string(error->message);
+}
 
 #define secret_autofree _GLIB_CLEANUP(secret_cleanup_free)
 static inline void secret_cleanup_free(gchar **p) { secret_password_free(*p); }
@@ -70,7 +76,7 @@ public:
         output.c_str(), nullptr, &err);
 
     if (err) {
-      throw err->message;
+      throw_libsecret_error(err);
     }
 
     return result;
@@ -86,7 +92,7 @@ public:
         &the_schema, m_attributes.getGHashTable(), nullptr, &err);
 
     if (err) {
-      throw err->message;
+      throw_libsecret_error(err);
     }
     if(result != NULL && strcmp(result, "") != 0){
       value = nlohmann::json::parse(result);

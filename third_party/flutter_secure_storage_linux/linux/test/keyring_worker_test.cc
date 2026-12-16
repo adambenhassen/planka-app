@@ -2,6 +2,7 @@
 
 #include <glib.h>
 
+#include "include/Secret.hpp"
 #include "include/keyring_worker.hpp"
 
 namespace {
@@ -48,11 +49,27 @@ void test_main_loop_stays_responsive() {
   g_main_loop_unref(state.loop);
 }
 
+void test_libsecret_error_message_is_owned() {
+  try {
+    g_autoptr(GError) error = g_error_new_literal(
+        g_quark_from_static_string("libsecret-test"), 1,
+        "simulated libsecret failure");
+    throw_libsecret_error(error);
+  } catch (const std::string& error) {
+    g_assert_cmpstr(error.c_str(), ==, "simulated libsecret failure");
+    return;
+  }
+
+  g_assert_not_reached();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   g_test_init(&argc, &argv, nullptr);
   g_test_add_func("/keyring_worker/main_loop_stays_responsive",
                   test_main_loop_stays_responsive);
+  g_test_add_func("/keyring_worker/libsecret_error_message_is_owned",
+                  test_libsecret_error_message_is_owned);
   return g_test_run();
 }
