@@ -4311,7 +4311,7 @@ void main() {
     );
 
     test(
-      'an outage during account migration keeps current ID marked until recovery',
+      'migration outage signs in and keeps the current ID retry marker',
       () async {
         final files = FileKeyValueStore(dir);
         final account = _userAccount('a', 'a-token');
@@ -4335,11 +4335,12 @@ void main() {
 
         expect(_fileExists(dir, 'accounts'), isFalse);
         expect(_fileExists(dir, 'currentAccountId'), isTrue);
+        expect(await files.read('currentAccountId'), account.id);
         expect(await files.read(_markerKey('currentAccountId')), 'replace');
-        expect(container.read(currentAccountProvider), isNull);
+        expect(container.read(currentAccountProvider)?.id, account.id);
         expect(
           container.read(keyringFallbackNoticeProvider),
-          contains(KeyringFallbackNotice.signInBlocked),
+          contains(KeyringFallbackNotice.usingFileStorage),
         );
 
         keyring.reachable = true;
@@ -4352,6 +4353,7 @@ void main() {
         addTearDown(recovered.dispose);
         await recovered.read(currentAccountProvider.notifier).restore();
         expect(recovered.read(currentAccountProvider)?.id, account.id);
+        expect(await files.read(_markerKey('currentAccountId')), isNull);
       },
     );
 

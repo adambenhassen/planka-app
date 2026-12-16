@@ -27,6 +27,16 @@ class SecretServiceError final : public std::exception {
                              : error->message);
 }
 
+inline void check_keyring_unlock_result(gint unlock_count,
+                                        const GError* error) {
+  if (unlock_count < 0) {
+    throw_libsecret_error(error, "KeyringUnavailable");
+  }
+  if (unlock_count == 0) {
+    throw SecretServiceError("KeyringLocked", "The default keyring is locked");
+  }
+}
+
 inline void log_keyring_error(const std::string& code,
                               const std::string& message) {
   const std::string& safe_message =

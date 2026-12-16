@@ -1,13 +1,22 @@
 #include "FHashTable.hpp"
 #include "json.hpp"
+#include "keyring_value.hpp"
 #include "secret_error.hpp"
-#include <cstring>
 #include <libsecret/secret.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #define secret_autofree _GLIB_CLEANUP(secret_cleanup_free)
 static inline void secret_cleanup_free(gchar **p) { secret_password_free(*p); }
+
+#ifdef APPLICATION_ID
+static constexpr char kKeyringSchemaName[] =
+    APPLICATION_ID "/FlutterSecureStorage";
+#else
+static constexpr char kKeyringSchemaName[] =
+    "app.planka.planka_app/FlutterSecureStorage";
+#endif
 
 class SecretStorage {
   FHashTable m_attributes;
@@ -16,10 +25,11 @@ class SecretStorage {
 
 public:
   const char *getLabel() { return label.c_str(); }
+  const char *getSchemaName() const { return the_schema.name; }
   void setLabel(const char *label) { this->label = label; }
 
   SecretStorage(const char *_label = "default") : label(_label) {
-    the_schema = {label.c_str(),
+    the_schema = {kKeyringSchemaName,
                   SECRET_SCHEMA_NONE,
                   {
                       {"account", SECRET_SCHEMA_ATTRIBUTE_STRING},
@@ -36,22 +46,15 @@ public:
     return storeToKeyring(root);
   }
 
-  std::string getItem(const char *key) {
-    std::string result;
-    nlohmann::json root = readFromKeyring();
-    nlohmann::json value = root[key];
-    if(value.is_string()){
-      result = value.get<std::string>();
-      return result;
-    }
-    return "";
+  KeyringValue getItem(const char *key) {
+    return decode_keyring_value(readFromKeyring(), key);
   }
 
   void deleteItem(const char *key) {
     nlohmann::json root = readFromKeyring();
-    if (root.is_null()) {
-      return;
-    }
+    if (!root.is_object())
+      throw std::runtime_error("keyring data is not an object");
+    if (root.empty()) return;
     root.erase(key);
     storeToKeyring(root);
   }
@@ -76,7 +79,7 @@ public:
   }
 
   nlohmann::json readFromKeyring() {
-    nlohmann::json value;
+    nlohmann::json value = nlohmann::json::object();
     g_autoptr(GError) err = nullptr;
 
     warmupKeyring();
@@ -87,7 +90,7 @@ public:
     if (err) {
       throw_libsecret_error(err);
     }
-    if(result != NULL && strcmp(result, "") != 0){
+    if (result != NULL) {
       value = nlohmann::json::parse(result);
     }
     return value;
@@ -126,7 +129,8 @@ private:
 
     GList *to_unlock = g_list_append(nullptr, collection);
     GList *unlocked_out = nullptr;
-    gint n = secret_service_unlock_sync(service, to_unlock, nullptr, &unlocked_out, nullptr);
+    gint n = secret_service_unlock_sync(service, to_unlock, nullptr,
+                                        &unlocked_out, &err);
     g_list_free(to_unlock);
     if (unlocked_out) {
       g_list_free_full(unlocked_out, g_object_unref);
@@ -134,8 +138,6 @@ private:
     g_object_unref(collection);
     g_object_unref(service);
 
-    if (n == 0) {
-      throw SecretServiceError("KeyringLocked", "The default keyring is locked");
-    }
+    check_keyring_unlock_result(n, err);
   }
 };

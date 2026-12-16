@@ -53,8 +53,11 @@ void run_keyring_operation(gpointer data, gpointer) {
     if (task->method == "write") {
       keyring.addItem(task->key.c_str(), task->value.c_str());
     } else if (task->method == "read") {
-      task->string_result = keyring.getItem(task->key.c_str());
-      if (!task->string_result.empty()) task->result_type = ResultType::string;
+      const KeyringValue value = keyring.getItem(task->key.c_str());
+      if (value.present) {
+        task->string_result = value.value;
+        task->result_type = ResultType::string;
+      }
     } else if (task->method == "readAll") {
       task->map_result = keyring.readFromKeyring();
       task->result_type = ResultType::map;

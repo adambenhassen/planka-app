@@ -744,7 +744,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     }
     if (!allReconciled &&
         _keyringUnavailable &&
-        _accountListState.replacedListHadNoRemovalState) {
+        _accountListState.replacedListHadNoRemovalState &&
+        !_hasLaunchValue(_removalKey.storageKey)) {
       _accountListState = _accountListState.copyWith(
         removalStateUnavailable: true,
       );

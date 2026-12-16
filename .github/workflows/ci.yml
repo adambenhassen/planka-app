@@ -144,7 +144,7 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror \
             -Ithird_party/flutter_secure_storage_linux/linux \
             third_party/flutter_secure_storage_linux/linux/test/keyring_worker_test.cc \
-            $(pkg-config --cflags --libs glib-2.0) \
+            $(pkg-config --cflags --libs glib-2.0 libsecret-1) \
             -o "$RUNNER_TEMP/keyring_worker_test"
           "$RUNNER_TEMP/keyring_worker_test"
       - run: flutter build linux --release
