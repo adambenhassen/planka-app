@@ -45,7 +45,9 @@ void main() {
 
     await tester.pumpAndSettle();
     expect(
-      find.text('Planka is already open for this profile.'),
+      find.text(
+        'Planka is already open for this profile. Close the other Planka window, then start Planka again.',
+      ),
       findsOneWidget,
     );
     expect(find.text('Ready'), findsNothing);
