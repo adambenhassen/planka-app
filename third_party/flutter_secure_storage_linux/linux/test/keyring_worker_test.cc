@@ -2,8 +2,8 @@
 
 #include <glib.h>
 
-#include "include/Secret.hpp"
 #include "include/keyring_worker.hpp"
+#include "include/secret_error.hpp"
 
 namespace {
 

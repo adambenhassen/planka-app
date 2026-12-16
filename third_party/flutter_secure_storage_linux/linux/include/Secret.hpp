@@ -1,13 +1,10 @@
 #include "FHashTable.hpp"
 #include "json.hpp"
+#include "secret_error.hpp"
 #include <cstring>
 #include <libsecret/secret.h>
 #include <memory>
 #include <string>
-
-[[noreturn]] inline void throw_libsecret_error(const GError* error) {
-  throw std::string(error->message);
-}
 
 #define secret_autofree _GLIB_CLEANUP(secret_cleanup_free)
 static inline void secret_cleanup_free(gchar **p) { secret_password_free(*p); }
