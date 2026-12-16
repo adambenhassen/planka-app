@@ -191,6 +191,12 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
     List<Account> accounts;
     try {
       accounts = await store.load();
+    } on ProfileStateUnavailableException {
+      ref.read(signInBlockedProvider.notifier).block();
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.signInBlocked);
+      accounts = [];
     } on CorruptProfileStateException {
       ref
           .read(keyringFallbackNoticeProvider.notifier)
@@ -227,7 +233,15 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
     final list = <Account>[...current]
       ..removeWhere((a) => a.id == account.id)
       ..add(account);
-    await ref.read(accountStoreProvider).save(list);
+    try {
+      await ref.read(accountStoreProvider).save(list);
+    } on ProfileStateUnavailableException {
+      ref.read(signInBlockedProvider.notifier).block();
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.signInBlocked);
+      rethrow;
+    }
     // A successful removal leaves its old handles permanently closed. Only a
     // newly persisted authenticated account may explicitly reopen that id.
     ref.read(cacheLifecycleProvider).reopen(account.id);

@@ -443,6 +443,38 @@ class _GatedRemovalIntentFiles
       (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
+/// Pauses an account-list fallback write after its data reaches disk but
+/// before its marker is published.
+class _GatedAccountsMarkerFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
+  _GatedAccountsMarkerFiles(this._inner);
+
+  final SecureKeyValueStore _inner;
+  final markerWriteStarted = Completer<void>();
+  final releaseMarkerWrite = Completer<void>();
+  var _gateFirstWrite = true;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == _markerKey('accounts') && _gateFirstWrite) {
+      _gateFirstWrite = false;
+      markerWriteStarted.complete();
+      await releaseMarkerWrite.future;
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
 class _FailOnceEnvelopeCache extends EnvelopeCache {
   var failNextPurge = true;
 
@@ -686,6 +718,94 @@ void main() {
           await FileKeyValueStore(dir).read(_markerKey('accounts')),
           'corrupt',
         );
+      },
+    );
+
+    test(
+      'a corrupt account marker blocks sign-in without changing saved credentials',
+      () async {
+        final keyring = _FakeKeyring();
+        final saved = _userAccount('a', 'saved-token');
+        await _launch(keyring, dir).save([saved]);
+        final original = keyring.data['accounts'];
+        final files = FileKeyValueStore(dir);
+        await files.write(
+          'accounts',
+          jsonEncode([_userAccount('c', 'file-token').toJson()]),
+        );
+        await files.write(_markerKey('accounts'), 'corrupt');
+
+        late ProviderContainer container;
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: files,
+            onFallback: (notice) => container
+                .read(keyringFallbackNoticeProvider.notifier)
+                .report(notice),
+          ),
+        );
+        container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        expect(await container.read(accountsProvider.future), isEmpty);
+        expect(container.read(signInBlockedProvider), isTrue);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
+        await expectLater(
+          container.read(accountsProvider.notifier).upsert(
+            _userAccount('new', 'new-token'),
+          ),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
+        expect(keyring.data['accounts'], original);
+        expect(await files.read('accounts'), contains('file-token'));
+        expect(await files.read(_markerKey('accounts')), 'corrupt');
+      },
+    );
+
+    test(
+      'an unreadable removal rollback keeps a pending account closed',
+      () async {
+        final keyring = _FakeKeyring();
+        final account = _userAccount('a', 'a-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.markRemovalFailed(account.id);
+        await seed.writeCurrentId(account.id);
+        final inner = FileKeyValueStore(dir);
+        await inner.write('currentAccountId', account.id);
+        await inner.write(_markerKey('currentAccountId'), 'replace');
+        final files = _FaultyFiles(
+          inner,
+          failRead: {'rollback.accountRemovalFailures'},
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(
+                LinuxKeyringStore(keyring: keyring, files: files),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider), isNull);
+        expect(await container.read(accountsProvider.future), isEmpty);
+        expect(container.read(signInBlockedProvider), isTrue);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
+        expect(keyring.data['accounts'], contains('a-token'));
       },
     );
 
@@ -1075,6 +1195,80 @@ void main() {
         expect(keyring.data['accounts'], isNot(contains('b-token')));
         expect(_fileExists(dir, 'accounts'), isFalse);
         expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
+      'switching accounts during removal does not recover the accounts journal',
+      () async {
+        final keyring = _FakeKeyring();
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA]);
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(
+          'accounts',
+          jsonEncode([accountA.toJson(), accountB.toJson()]),
+        );
+        await innerFiles.write(_markerKey('accounts'), 'merge');
+        await innerFiles.write('currentAccountId', accountB.id);
+        await innerFiles.write(_markerKey('currentAccountId'), 'replace');
+        await innerFiles.write(
+          'rollback.currentAccountId',
+          jsonEncode({'file': null, 'marker': null, 'state': 'committed'}),
+        );
+
+        final gatedFiles = _GatedAccountsMarkerFiles(innerFiles);
+        final files = _FailFirstFileDelete(
+          gatedFiles,
+          'rollback.currentAccountId',
+        );
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+        expect(container.read(currentAccountProvider)?.id, accountB.id);
+
+        keyring.reachable = false;
+        expect(
+          await innerFiles.read('rollback.currentAccountId'),
+          contains('committed'),
+        );
+        final removal = container
+            .read(accountsProvider.notifier)
+            .remove(accountB.id);
+        await gatedFiles.markerWriteStarted.future;
+        await container.read(currentAccountProvider.notifier).select(accountA);
+        gatedFiles.releaseMarkerWrite.complete();
+        await removal;
+
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
+        keyring.reachable = true;
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        expect(recovered.read(currentAccountProvider)?.id, accountA.id);
       },
     );
 
@@ -2973,6 +3167,93 @@ void main() {
     );
 
     test(
+      'a failed committed-journal cleanup does not skip current-ID recovery',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final inner = FileKeyValueStore(dir);
+        await inner.write(_flagFile, 'true');
+        await inner.write(
+          'accounts',
+          jsonEncode([accountA.toJson(), accountB.toJson()]),
+        );
+        await inner.write(_markerKey('accounts'), 'replace');
+        await inner.write('currentAccountId', accountB.id);
+        await inner.write(_markerKey('currentAccountId'), 'replace');
+        await inner.write(
+          'rollback.accounts',
+          jsonEncode({'file': null, 'marker': null, 'state': 'committed'}),
+        );
+        await inner.write(
+          'rollback.currentAccountId',
+          jsonEncode({
+            'file': accountA.id,
+            'marker': 'replace',
+            'state': 'pending',
+          }),
+        );
+        final keyring = _FakeKeyring(reachable: false);
+        final files = _FaultyFiles(
+          inner,
+          failDelete: {'rollback.accounts'},
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id, accountB.id],
+        );
+        expect(await inner.read('currentAccountId'), accountA.id);
+        expect(await inner.read('rollback.currentAccountId'), isNull);
+        expect(await inner.read('rollback.accounts'), contains('committed'));
+      },
+    );
+
+    test(
+      'an unreadable rollback does not hide an unflagged legacy account on sign-in',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final inner = FileKeyValueStore(dir);
+        await inner.write('accounts', jsonEncode([accountA.toJson()]));
+        final keyring = _FakeKeyring();
+        final files = _FaultyFiles(
+          inner,
+          failRead: {'rollback.currentAccountId'},
+        );
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [accountStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        await container.read(accountsProvider.notifier).upsert(accountC);
+
+        keyring.reachable = true;
+        expect(
+          _tokens(await _launch(keyring, dir).load()),
+          ['a-token', 'c-token'],
+        );
+      },
+    );
+
+    test(
       'failed cold-outage write and rollback keep an unmarked stale account invisible',
       () async {
         final inner = FileKeyValueStore(dir);
@@ -3378,6 +3659,49 @@ void main() {
           [original.id],
         );
         expect(recovered.read(currentAccountProvider)?.id, original.id);
+      },
+    );
+
+    test(
+      'expiry prunes file-only accounts when the keyring probe returns an empty list',
+      () async {
+        final expired = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = '[]'
+          ..readsLeft = 1;
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        await files.write(
+          'accounts',
+          jsonEncode([expired.toJson()]),
+        );
+        await files.write(_markerKey('accounts'), 'merge');
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [expired.id],
+        );
+        expect(store.shouldPruneExpiredAccounts, isTrue);
+        await container.read(currentAccountProvider.notifier).select(expired);
+        await container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(expired);
+
+        keyring.readsLeft = -1;
+        final recovered = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: FileKeyValueStore(dir)),
+        );
+        expect(await recovered.load(), isEmpty);
       },
     );
 

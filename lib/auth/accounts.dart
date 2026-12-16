@@ -272,6 +272,11 @@ class CorruptProfileStateException implements Exception {
   String toString() => 'Saved profile data could not be verified.';
 }
 
+/// A marker or rollback record is unavailable, so sign-in must stay blocked.
+class ProfileStateUnavailableException extends CorruptProfileStateException {
+  const ProfileStateUnavailableException();
+}
+
 /// Desktop store for a process with no home directory. It reads nothing and
 /// writes nothing: no fallback location is ever touched, and saving fails with
 /// [AccountStorageUnavailableException] so no account is kept in memory.
@@ -368,6 +373,10 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// read while reconciling accounts. Reads return them first, so a fallback
   /// cannot discard a value already verified in the keyring.
   final _launchValues = <String, String?>{};
+
+  /// Keys whose rollback records could not be read or recovered. Their values
+  /// are never served until a later recovery verifies the journal.
+  final _unavailableRollbackKeys = <String>{};
 
   /// The keyring copy of each key this launch has read successfully. A read
   /// that found no value is recorded as null.
@@ -559,8 +568,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// Returns false if any key failed, and the launch then uses the file store.
   Future<bool> _reconcile() async {
     final temporaryFilesRemoved = await _removeStaleTemporaryFiles();
-    if (!await _restorePendingRollbacks()) return false;
-    if (!temporaryFilesRemoved) return false;
+    final rollbacksRestored = await _restorePendingRollbacks();
+    if (!temporaryFilesRemoved || !rollbacksRestored) return false;
     if (!await _clearLeftovers()) return false;
     if (!await _stageLegacyValues()) return false;
     var allReconciled = true;
@@ -577,65 +586,82 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// staged as a legacy upgrade. Pending writes restore the prior value;
   /// committed writes only need their recovery record removed.
   Future<bool> _restorePendingRollbacks() async {
+    var allRestored = true;
     for (final storageKey in _storedKeys) {
       final key = storageKey.storageKey;
-      final rollbackKey = _rollbackKey(key);
-      try {
-        final raw = await _files.read(rollbackKey);
-        if (raw == null) continue;
-        final decoded = jsonDecode(raw);
-        if (decoded is! Map ||
-            !decoded.containsKey('file') ||
-            !decoded.containsKey('marker')) {
-          throw const FormatException('malformed rollback record');
-        }
-        final state = decoded['state'];
-        if (state != null && state != 'pending' && state != 'committed') {
-          throw const FormatException('malformed rollback state');
-        }
-        if (state == 'committed') {
-          try {
-            await _files.delete(rollbackKey);
-          } on FileSystemException catch (e) {
-            _reportFileStorageFailure('rollback cleanup', key, e);
-            return false;
-          }
-          continue;
-        }
-        final rawFileValue = decoded['file'];
-        if (rawFileValue != null && rawFileValue is! String) {
-          throw const FormatException('malformed rollback file value');
-        }
-        final previousFile = rawFileValue as String?;
-        final previousMarker = switch (decoded['marker']) {
-          null => null,
-          'replace' => _replaceKind,
-          'merge' => _mergeKind,
-          _ => throw const FormatException('malformed rollback marker'),
-        };
-
-        if (previousFile == null) {
-          await _files.delete(key);
-        } else {
-          await _files.write(key, previousFile);
-        }
-        if (previousMarker == null) {
-          await _files.delete(_markerKey(key));
-        } else {
-          await _files.write(_markerKey(key), previousMarker.name);
-        }
-        await _files.delete(rollbackKey);
-      } on FormatException catch (e) {
-        _reportCorruptProfileData('rollback recovery', key, e);
-        _launchValues[key] = null;
-        return false;
-      } on FileSystemException catch (e) {
-        _reportFileStorageFailure('rollback recovery', key, e);
-        _launchValues[key] = null;
-        return false;
-      }
+      if (await _restoreRollbackForKey(key)) continue;
+      allRestored = false;
     }
-    return true;
+    if (!allRestored) _forgetEmptyKeyringReads();
+    return allRestored;
+  }
+
+  /// Recovers one key without touching another key's in-flight transaction.
+  Future<bool> _restoreRollbackForKey(String key) async {
+    final rollbackKey = _rollbackKey(key);
+    try {
+      final raw = await _files.read(rollbackKey);
+      if (raw == null) {
+        _unavailableRollbackKeys.remove(key);
+        return true;
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map ||
+          !decoded.containsKey('file') ||
+          !decoded.containsKey('marker')) {
+        throw const FormatException('malformed rollback record');
+      }
+      final state = decoded['state'];
+      if (state != null && state != 'pending' && state != 'committed') {
+        throw const FormatException('malformed rollback state');
+      }
+      if (state == 'committed') {
+        _unavailableRollbackKeys.remove(key);
+        _launchValues.remove(key);
+        try {
+          await _files.delete(rollbackKey);
+        } on FileSystemException catch (e) {
+          _reportFileStorageFailure('rollback cleanup', key, e);
+          return false;
+        }
+        return true;
+      }
+      final rawFileValue = decoded['file'];
+      if (rawFileValue != null && rawFileValue is! String) {
+        throw const FormatException('malformed rollback file value');
+      }
+      final previousFile = rawFileValue as String?;
+      final previousMarker = switch (decoded['marker']) {
+        null => null,
+        'replace' => _replaceKind,
+        'merge' => _mergeKind,
+        _ => throw const FormatException('malformed rollback marker'),
+      };
+
+      if (previousFile == null) {
+        await _files.delete(key);
+      } else {
+        await _files.write(key, previousFile);
+      }
+      if (previousMarker == null) {
+        await _files.delete(_markerKey(key));
+      } else {
+        await _files.write(_markerKey(key), previousMarker.name);
+      }
+      await _files.delete(rollbackKey);
+      _unavailableRollbackKeys.remove(key);
+      _launchValues.remove(key);
+      _forgetKeyringRead(key);
+      return true;
+    } on FormatException catch (e) {
+      _unavailableRollbackKeys.add(key);
+      _reportCorruptProfileData('rollback recovery', key, e);
+      return false;
+    } on FileSystemException catch (e) {
+      _unavailableRollbackKeys.add(key);
+      _reportFileStorageFailure('rollback recovery', key, e);
+      return false;
+    }
   }
 
   /// A temporary file that a crash left can hold a token, so the keyring is not
@@ -1004,8 +1030,14 @@ class LinuxKeyringStore implements SecureKeyValueStore {
 
   @override
   Future<String?> read(String key) async {
+    if (_unavailableRollbackKeys.contains(key)) {
+      throw const ProfileStateUnavailableException();
+    }
     if (_launchValues.containsKey(key)) return _launchValues[key];
     if (await _keyringReady()) {
+      if (_unavailableRollbackKeys.contains(key)) {
+        throw const ProfileStateUnavailableException();
+      }
       try {
         final value = _keyringReads.containsKey(key)
             ? _keyringReads[key]
@@ -1021,6 +1053,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
         _reportKeyringFailure('read', key, e);
       }
     }
+    if (_unavailableRollbackKeys.contains(key)) {
+      throw const ProfileStateUnavailableException();
+    }
     if (_launchValues.containsKey(key)) return _launchValues[key];
     return _readFromFiles(key);
   }
@@ -1029,6 +1064,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// keyring: an unflagged profile has never held account data there, and a
   /// flagged profile cannot tell an unmarked file copy from a stale one.
   Future<String?> _readFromFiles(String key) async {
+    if (_unavailableRollbackKeys.contains(key)) {
+      throw const ProfileStateUnavailableException();
+    }
     // The marker decides first, so a flagged profile never opens an unmarked
     // copy it will not serve.
     final _FallbackMarkerKind? kind;
@@ -1036,7 +1074,7 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       kind = await _markerKind(key);
     } on FormatException catch (e) {
       _reportCorruptProfileData('read', key, e);
-      throw const CorruptProfileStateException();
+      throw const ProfileStateUnavailableException();
     }
     final readThisLaunch = _keyringReads.containsKey(key);
     // A launch that serves keyring accounts must know the removal state in
@@ -1168,11 +1206,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   }
 
   Future<void> _recoverBeforeFileMutation(String key) async {
-    final rollbackKey = _rollbackKey(key);
-    if (await _files.read(rollbackKey) == null) return;
-    if (!await _restorePendingRollbacks() ||
-        await _files.read(rollbackKey) != null) {
-      throw const CorruptProfileStateException();
+    if (!await _restoreRollbackForKey(key)) {
+      throw const ProfileStateUnavailableException();
     }
   }
 
@@ -1298,7 +1333,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       final accountIds = _accountIds(value);
       _servedPartialAccountList =
           !_keyringReads.containsKey(_AccountStorageKey.accounts.storageKey) ||
-          !_knownKeyringAccountIds.every(accountIds.contains);
+          !accountIds.containsAll(_knownKeyringAccountIds) ||
+          !_knownKeyringAccountIds.containsAll(accountIds);
     } on Object catch (error) {
       _logFailure('account list read', 'accounts', error);
       _servedPartialAccountList = false;
