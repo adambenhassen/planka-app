@@ -3668,6 +3668,59 @@ void main() {
     );
 
     test(
+      'same-id expiry restores the keyring token and follows normal expiry',
+      () async {
+        final keyring = _FakeKeyring();
+        final original = _userAccount('a', 't1');
+        final expired = _userAccount('a', 't2');
+        final seed = _launchLocked(keyring, dir);
+        await seed.save([original]);
+        await seed.writeCurrentId(original.id);
+
+        keyring.reachable = false;
+        final outage = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              _launchLocked(keyring, dir),
+            ),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+          ],
+        );
+        addTearDown(outage.dispose);
+
+        expect(await outage.read(accountsProvider.future), isEmpty);
+        await outage.read(accountsProvider.notifier).upsert(expired);
+        await outage.read(currentAccountProvider.notifier).select(expired);
+        await outage
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(expired);
+
+        keyring.reachable = true;
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              _launchLocked(keyring, dir),
+            ),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+        final restored = recovered.read(currentAccountProvider)!;
+        expect(restored.id, original.id);
+        expect(restored.token, 't1');
+
+        await recovered
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(restored);
+
+        expect(recovered.read(authExpiredProvider), same(restored));
+        expect(recovered.read(currentAccountProvider), isNull);
+      },
+    );
+
+    test(
       'expiry prunes file-only accounts when the keyring probe returns an empty list',
       () async {
         final expired = _userAccount('c', 'c-token');

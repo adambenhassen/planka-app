@@ -717,7 +717,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String accountRemoveMessage(String name) {
-    return 'Remove \"$name\"? Its local data will be deleted from this device.';
+    return 'Remove "$name"? Its local data will be deleted from this device.';
   }
 
   @override

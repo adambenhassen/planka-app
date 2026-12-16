@@ -1534,8 +1534,9 @@ class AccountStore {
 
   AccountStore(this._storage) : _removalMarkerLock = _lockFor(_storage);
 
-  /// Only a Linux cold-outage file list can be partial. Expiring an account in
-  /// that list must persist the removal so a later keyring merge drops it.
+  /// Only a Linux cold-outage file list can be partial. Pruning it is a
+  /// merge-marker delete: file-only expired accounts stay removed, while a
+  /// same-id keyring account is restored with its keyring token.
   bool get shouldPruneExpiredAccounts {
     final storage = _storage;
     if (storage is LinuxKeyringStore) {

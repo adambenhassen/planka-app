@@ -1399,10 +1399,11 @@ abstract class AppLocalizations {
   /// Body of the saved-account removal confirmation
   ///
   /// In en, this message translates to:
-  /// **'Remove \"{name}\"? Its local data will be deleted from this device.'**
+  /// **'Remove "{name}"? Its local data will be deleted from this device.'**
   String accountRemoveMessage(String name);
 
-  /// Fixed warning shown when local account removal succeeds but remote revocation fails
+  /// Fixed warning shown when local account removal succeeds but remote
+  /// revocation fails
   ///
   /// In en, this message translates to:
   /// **'The account was removed locally, but its remote session may remain usable until server expiry or administrator revocation.'**
