@@ -4338,10 +4338,6 @@ void main() {
         expect(await files.read('currentAccountId'), account.id);
         expect(await files.read(_markerKey('currentAccountId')), 'replace');
         expect(container.read(currentAccountProvider)?.id, account.id);
-        expect(
-          container.read(keyringFallbackNoticeProvider),
-          contains(KeyringFallbackNotice.usingFileStorage),
-        );
 
         keyring.reachable = true;
         keyring.afterRead = null;

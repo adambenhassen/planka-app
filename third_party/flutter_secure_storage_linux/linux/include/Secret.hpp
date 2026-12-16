@@ -33,7 +33,15 @@ public:
                   SECRET_SCHEMA_NONE,
                   {
                       {"account", SECRET_SCHEMA_ATTRIBUTE_STRING},
-                  }};
+                  },
+                  0,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  nullptr};
   }
 
   void addAttribute(const char *key, const char *value) {
