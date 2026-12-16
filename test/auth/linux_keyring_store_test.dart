@@ -544,6 +544,21 @@ class _UncleanableTemporaryFiles extends FileKeyValueStore {
       throw const FileSystemException('temporary file cannot be removed');
 }
 
+class _FailNextTemporaryCleanup extends FileKeyValueStore {
+  _FailNextTemporaryCleanup(super.dir);
+
+  var failNextCleanup = false;
+
+  @override
+  Future<void> removeTemporaryFiles() async {
+    if (failNextCleanup) {
+      failNextCleanup = false;
+      throw const FileSystemException('temporary file cannot be removed');
+    }
+    await super.removeTemporaryFiles();
+  }
+}
+
 void main() {
   late Directory dir;
 
@@ -1351,6 +1366,37 @@ void main() {
     );
 
     test(
+      'a failed fallback delete recovers its value after marker and restore writes fail',
+      () async {
+        const accountId = 'https://keyring.example#u1';
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('currentAccountId', accountId);
+        await innerFiles.write(_markerKey('currentAccountId'), 'replace');
+        final keyring = _FakeKeyring(reachable: false);
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FaultyFiles(
+              innerFiles,
+              failWrite: {_markerKey('currentAccountId'), 'currentAccountId'},
+            ),
+          ),
+        );
+
+        await expectLater(store.writeCurrentId(null), throwsException);
+        expect(await innerFiles.read('rollback.currentAccountId'), isNotNull);
+
+        expect(await _launch(keyring, dir).readCurrentId(), accountId);
+        expect(
+          await innerFiles.read(_markerKey('currentAccountId')),
+          'replace',
+        );
+        expect(await innerFiles.read('rollback.currentAccountId'), isNull);
+      },
+    );
+
+    test(
       'a reconciliation step that fails keeps the marker, the file and the signed-in account',
       () async {
         final keyring = _FakeKeyring(reachable: false);
@@ -1858,6 +1904,40 @@ void main() {
           KeyringFallbackNotice.signInBlocked,
         );
         expect(keyring.data['accounts'], contains('c-token'));
+      },
+    );
+
+    test(
+      'a merged account stays closed when removal state is unreadable',
+      () async {
+        final account = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = '[]'
+          ..data['accountRemovalFailures'] = jsonEncode([account.id])
+          ..unreadableKeys.add('accountRemovalFailures');
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        await files.write('accounts', jsonEncode([account.toJson()]));
+        await files.write(_markerKey('accounts'), 'merge');
+        await files.write('currentAccountId', account.id);
+        await files.write(_markerKey('currentAccountId'), 'merge');
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider), isNull);
+        expect(await container.read(accountsProvider.future), isEmpty);
+        expect(
+          container.read(keyringFallbackNoticeProvider),
+          KeyringFallbackNotice.signInBlocked,
+        );
       },
     );
 
@@ -3721,6 +3801,67 @@ void main() {
     );
 
     test(
+      'expiry prunes same-id file data while its merge marker remains',
+      () async {
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([_userAccount('a', 't1').toJson()])
+          ..data['currentAccountId'] = 'https://keyring.example#a'
+          ..readsLeft = 1;
+        final expired = _userAccount('a', 't2');
+        final files = _FailNextTemporaryCleanup(dir);
+        await files.write(_flagFile, 'true');
+        await files.write(
+          'accounts',
+          jsonEncode([expired.toJson()]),
+        );
+        await files.write(_markerKey('accounts'), 'merge');
+        await files.write('accountRemovalFailures', '[]');
+        await files.write(_markerKey('accountRemovalFailures'), 'replace');
+        files.failNextCleanup = true;
+
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(
+          (await container.read(accountsProvider.future)).single.token,
+          't2',
+        );
+        expect(store.shouldPruneExpiredAccounts, isTrue);
+        await container.read(currentAccountProvider.notifier).select(expired);
+        await container
+            .read(currentAccountProvider.notifier)
+            .expireIfCurrent(expired);
+
+        keyring.readsLeft = -1;
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+
+        expect(
+          (await recovered.read(
+            accountsProvider.future,
+          )).map((account) => account.token),
+          ['t1'],
+        );
+        expect(recovered.read(currentAccountProvider)?.token, 't1');
+      },
+    );
+
+    test(
       'expiry prunes file-only accounts when the keyring probe returns an empty list',
       () async {
         final expired = _userAccount('c', 'c-token');
@@ -3729,10 +3870,7 @@ void main() {
           ..readsLeft = 1;
         final files = FileKeyValueStore(dir);
         await files.write(_flagFile, 'true');
-        await files.write(
-          'accounts',
-          jsonEncode([expired.toJson()]),
-        );
+        await files.write('accounts', jsonEncode([expired.toJson()]));
         await files.write(_markerKey('accounts'), 'merge');
         final store = AccountStore(
           LinuxKeyringStore(keyring: keyring, files: files),

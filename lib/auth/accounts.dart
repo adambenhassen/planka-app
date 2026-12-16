@@ -386,9 +386,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
   /// startup. Legacy file accounts adopted during this launch do not count.
   var _servedKeyringAccounts = false;
 
-  /// Whether the account list served to the app omits accounts from the
-  /// unavailable keyring, including when a successful probe returned only a
-  /// keyring subset of a merge-marked file list.
+  /// Whether the account list has an unfinished merge marker. Expiry pruning
+  /// stays enabled until reconciliation finishes, even when ids match, so an
+  /// expired file entry cannot overwrite a different keyring token.
   var _servedPartialAccountList = false;
 
   bool get isUsingPartialAccountList => _servedPartialAccountList;
@@ -892,6 +892,9 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       }
     }
     _rememberKeyringRead(key, combined);
+    if (storageKey == _AccountStorageKey.accounts) {
+      _rememberKeyringAccountIds(combined);
+    }
     await _files.delete(_markerKey(key));
     if (fileValue != null) await _deleteQuietly(_files, key);
     if (!await _deleteQuietly(_keyring, _preMergeKey(key))) {
@@ -1194,17 +1197,6 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     await _removeFromFiles(key, await _files.read(key));
   }
 
-  /// The marker kind for a fallback write or delete. An existing marker keeps
-  /// its kind until reconciliation clears it. On a flagged profile, a key the
-  /// launch has not read from the keyring is merged, and any other key replaces.
-  Future<_FallbackMarkerKind> _fallbackKind(String key) async {
-    final existing = await _markerKind(key);
-    if (existing != null) return existing;
-    return _flagged && !_keyringReads.containsKey(key)
-        ? _mergeKind
-        : _replaceKind;
-  }
-
   Future<void> _recoverBeforeFileMutation(String key) async {
     if (!await _restoreRollbackForKey(key)) {
       throw const ProfileStateUnavailableException();
@@ -1287,21 +1279,65 @@ class LinuxKeyringStore implements SecureKeyValueStore {
     await _recoverBeforeFileMutation(key);
     final previousAuthoritative = await _previousAuthoritativeValue(key);
     _launchValues[key] = previousAuthoritative;
-    final kind = await _fallbackKind(key);
+    final previousMarker = await _markerKind(key);
+    final kind =
+        previousMarker ??
+        (_flagged && !_keyringReads.containsKey(key)
+            ? _mergeKind
+            : _replaceKind);
     await _forgetStaleStage(key);
-    await _files.delete(key);
+
+    // A failed restoration can leave the file absent even though the delete
+    // call fails. Keep the prior file and marker durable until the fallback
+    // change has been verified, so the next launch can finish restoring them.
+    final rollbackKey = _rollbackKey(key);
+    final previousFile = restorePreviousOnFailure ? previous : null;
+    final pendingRecord = _rollbackRecord(
+      previousFile,
+      previousMarker,
+      committed: false,
+    );
     try {
-      await _files.write(_markerKey(key), kind.name);
-    } on Object catch (e) {
-      _logFailure('marker write', key, e);
-      if (restorePreviousOnFailure) {
-        await _restoreFile(key, previous);
-      }
+      await _files.write(rollbackKey, pendingRecord);
+    } on FileSystemException catch (e) {
+      _reportFileStorageFailure('rollback record', key, e);
       rethrow;
+    }
+
+    var operation = 'file delete';
+    try {
+      await _files.delete(key);
+      operation = 'marker write';
+      await _files.write(_markerKey(key), kind.name);
+      operation = 'rollback commit';
+      await _files.write(
+        rollbackKey,
+        _rollbackRecord(previousFile, previousMarker, committed: true),
+      );
+    } on Object catch (e, stackTrace) {
+      _logFailure(operation, key, e);
+      final restored = await _restoreFallbackState(
+        key,
+        previousFile,
+        previousMarker,
+      );
+      if (restored) {
+        try {
+          await _files.delete(rollbackKey);
+        } on Object catch (cleanupError) {
+          _reportFileStorageFailure('rollback cleanup', key, cleanupError);
+        }
+      }
+      Error.throwWithStackTrace(e, stackTrace);
     }
     _launchValues[key] = null;
     if (key == _AccountStorageKey.accounts.storageKey) {
       _rememberFileAccountList(null, kind);
+    }
+    try {
+      await _files.delete(rollbackKey);
+    } on Object catch (e) {
+      _reportFileStorageFailure('rollback cleanup', key, e);
     }
   }
 
@@ -1330,11 +1366,8 @@ class LinuxKeyringStore implements SecureKeyValueStore {
       return;
     }
     try {
-      final accountIds = _accountIds(value);
-      _servedPartialAccountList =
-          !_keyringReads.containsKey(_AccountStorageKey.accounts.storageKey) ||
-          !accountIds.containsAll(_knownKeyringAccountIds) ||
-          !_knownKeyringAccountIds.containsAll(accountIds);
+      _accountIds(value);
+      _servedPartialAccountList = true;
     } on Object catch (error) {
       _logFailure('account list read', 'accounts', error);
       _servedPartialAccountList = false;
