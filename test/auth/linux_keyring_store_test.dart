@@ -413,6 +413,70 @@ class _FailFirstFileDelete
       (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
+/// File store whose first write to one key fails and later writes succeed.
+class _FailFirstFileWrite implements SecureKeyValueStore, TemporaryFileCleaner {
+  _FailFirstFileWrite(this._inner, this._key);
+
+  final SecureKeyValueStore _inner;
+  final String _key;
+  var _failed = false;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == _key && !_failed) {
+      _failed = true;
+      throw FileSystemException('file write failed once', key);
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
+/// File store whose selected marker writes and first value restoration fail.
+class _FailDeleteMarkerAndFirstRestoreFiles
+    implements SecureKeyValueStore, TemporaryFileCleaner {
+  _FailDeleteMarkerAndFirstRestoreFiles(this._inner, this._marker);
+
+  final SecureKeyValueStore _inner;
+  final String _marker;
+  var _markerWrites = 0;
+  var _failedValueWrite = false;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == _marker) {
+      _markerWrites++;
+      if (_markerWrites == 1 || _markerWrites == 3) {
+        throw FileSystemException('marker write failed', key);
+      }
+    }
+    if (key == 'currentAccountId' && !_failedValueWrite) {
+      _failedValueWrite = true;
+      throw FileSystemException('value restore failed once', key);
+    }
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
 class _GatedRemovalIntentFiles
     implements SecureKeyValueStore, TemporaryFileCleaner {
   _GatedRemovalIntentFiles(this._inner);
@@ -1366,7 +1430,43 @@ void main() {
     );
 
     test(
-      'a failed fallback delete recovers its value after marker and restore writes fail',
+      'a retry after rollback cleanup failure keeps an account removal as replace',
+      () async {
+        final accounts = [
+          _userAccount('a', 'a-token'),
+          _userAccount('b', 'b-token'),
+        ];
+        final keyring = _FakeKeyring();
+        await _launch(keyring, dir).save(accounts);
+        final files = _FailFirstFileDelete(
+          _FailFirstFileWrite(FileKeyValueStore(dir), _markerKey('accounts')),
+          'rollback.accounts',
+        );
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        expect(_tokens(await store.load()), ['a-token', 'b-token']);
+
+        keyring.reachable = false;
+        await expectLater(store.save([accounts.first]), throwsException);
+        expect(
+          await FileKeyValueStore(dir).read('rollback.accounts'),
+          isNotNull,
+        );
+
+        await store.save([accounts.first]);
+        expect(
+          await FileKeyValueStore(dir).read(_markerKey('accounts')),
+          'replace',
+        );
+
+        keyring.reachable = true;
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
+      },
+    );
+
+    test(
+      'a failed fallback delete retry preserves the recovered file value',
       () async {
         const accountId = 'https://keyring.example#u1';
         final innerFiles = FileKeyValueStore(dir);
@@ -1374,25 +1474,25 @@ void main() {
         await innerFiles.write('currentAccountId', accountId);
         await innerFiles.write(_markerKey('currentAccountId'), 'replace');
         final keyring = _FakeKeyring(reachable: false);
+        final files = _FailDeleteMarkerAndFirstRestoreFiles(
+          innerFiles,
+          _markerKey('currentAccountId'),
+        );
         final store = AccountStore(
-          LinuxKeyringStore(
-            keyring: keyring,
-            files: _FaultyFiles(
-              innerFiles,
-              failWrite: {_markerKey('currentAccountId'), 'currentAccountId'},
-            ),
-          ),
+          LinuxKeyringStore(keyring: keyring, files: files),
         );
 
         await expectLater(store.writeCurrentId(null), throwsException);
         expect(await innerFiles.read('rollback.currentAccountId'), isNotNull);
 
-        expect(await _launch(keyring, dir).readCurrentId(), accountId);
+        await expectLater(store.writeCurrentId(null), throwsException);
+        expect(await innerFiles.read('currentAccountId'), accountId);
         expect(
           await innerFiles.read(_markerKey('currentAccountId')),
           'replace',
         );
         expect(await innerFiles.read('rollback.currentAccountId'), isNull);
+        expect(await _launch(keyring, dir).readCurrentId(), accountId);
       },
     );
 
@@ -1872,7 +1972,7 @@ void main() {
     );
 
     test(
-      'a replace restore refreshes known account ids before removal state fails',
+      'a replace restore keeps keyring accounts when removal state is unreadable',
       () async {
         final keyring = _FakeKeyring();
         final probed = _userAccount('a', 'a-token');
@@ -1903,7 +2003,12 @@ void main() {
           container.read(keyringFallbackNoticeProvider),
           KeyringFallbackNotice.signInBlocked,
         );
-        expect(keyring.data['accounts'], contains('c-token'));
+        expect(keyring.data['accounts'], jsonEncode([probed.toJson()]));
+        expect(
+          await files.read('accounts'),
+          jsonEncode([replacement.toJson()]),
+        );
+        expect(await files.read(_markerKey('accounts')), 'replace');
       },
     );
 

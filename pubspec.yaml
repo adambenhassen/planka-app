@@ -139,3 +139,8 @@ flutter_launcher_icons:
   macos:
     generate: true
     image_path: "assets/icon/icon_macos.png"
+
+dependency_overrides:
+  flutter_secure_storage_linux:
+    # Keep libsecret's synchronous calls off the GTK event thread.
+    path: third_party/flutter_secure_storage_linux
