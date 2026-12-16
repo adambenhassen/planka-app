@@ -1212,6 +1212,11 @@ void main() {
           jsonEncode([accountA.toJson(), accountB.toJson()]),
         );
         await innerFiles.write(_markerKey('accounts'), 'merge');
+        await innerFiles.write('accountRemovalFailures', '[]');
+        await innerFiles.write(
+          _markerKey('accountRemovalFailures'),
+          'replace',
+        );
         await innerFiles.write('currentAccountId', accountB.id);
         await innerFiles.write(_markerKey('currentAccountId'), 'replace');
         await innerFiles.write(
