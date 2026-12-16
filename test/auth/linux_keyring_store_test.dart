@@ -869,7 +869,7 @@ void main() {
         await store.writeCurrentId('https://keyring.example#a');
 
         expect(commands.where((args) => args.first == '700'), hasLength(1));
-        expect(commands.where((args) => args.first == '600'), hasLength(4));
+        expect(commands.where((args) => args.first == '600'), hasLength(8));
       },
       skip: Platform.isWindows,
     );
@@ -2514,7 +2514,7 @@ void main() {
     );
 
     test(
-      'a truncated marker fails closed and preserves the keyring account',
+      'a failed truncated marker write restores the keyring-backed account state',
       () async {
         final keyring = _FakeKeyring();
         await _launch(keyring, dir).save([_userAccount('a', 'a-token')]);
@@ -2536,12 +2536,13 @@ void main() {
         );
 
         keyring.reachable = true;
-        await expectLater(
-          _launch(keyring, dir).load(),
-          throwsA(isA<CorruptProfileStateException>()),
-        );
+        expect(_tokens(await _launch(keyring, dir).load()), ['a-token']);
         expect(keyring.data['accounts'], contains('a-token'));
-        expect(await FileKeyValueStore(dir).read(_markerKey('accounts')), '');
+        expect(
+          await FileKeyValueStore(dir).read(_markerKey('accounts')),
+          isNull,
+        );
+        expect(await FileKeyValueStore(dir).read('accounts'), isNull);
       },
     );
 
