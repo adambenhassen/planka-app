@@ -4444,10 +4444,11 @@ void main() {
         await files.write('currentAccountId', accountId);
         await files.write(_markerKey('currentAccountId'), 'replace');
 
+        final keyring = _FakeKeyring();
         late ProviderContainer container;
         final store = AccountStore(
           LinuxKeyringStore(
-            keyring: _FakeKeyring(),
+            keyring: keyring,
             files: FileKeyValueStore(dir),
             onFallback: (notice) => container
                 .read(keyringFallbackNoticeProvider.notifier)
