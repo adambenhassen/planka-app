@@ -79,7 +79,7 @@ void main() {
   });
 
   testWidgets(
-    'later outage notices replace the expired-account pruning warning',
+    'higher-priority notices show first and retain lower-priority notices',
     (tester) async {
       final container = ProviderContainer();
       addTearDown(container.dispose);
@@ -104,6 +104,14 @@ void main() {
       notice.report(KeyringFallbackNotice.savedAccountsUnavailable);
       await tester.pump();
       expect(find.text(l10n.noticeSavedAccountsUnavailable), findsOneWidget);
+
+      await tester.tap(find.text(l10n.actionClose));
+      await tester.pump();
+      expect(find.text(l10n.noticeProfileStorageUnavailable), findsOneWidget);
+
+      await tester.tap(find.text(l10n.actionClose));
+      await tester.pump();
+      expect(find.text(l10n.noticeExpiredAccountPruningFailed), findsOneWidget);
     },
   );
 

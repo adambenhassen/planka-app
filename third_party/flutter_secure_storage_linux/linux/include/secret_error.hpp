@@ -3,10 +3,35 @@
 
 #include <glib.h>
 
+#include <exception>
 #include <string>
+#include <utility>
 
-[[noreturn]] inline void throw_libsecret_error(const GError* error) {
-  throw std::string(error->message);
+class SecretServiceError final : public std::exception {
+ public:
+  SecretServiceError(std::string code, std::string message)
+      : code_(std::move(code)), message_(std::move(message)) {}
+
+  const std::string& code() const noexcept { return code_; }
+  const char* what() const noexcept override { return message_.c_str(); }
+
+ private:
+  std::string code_;
+  std::string message_;
+};
+
+[[noreturn]] inline void throw_libsecret_error(
+    const GError* error, const char* code = "Libsecret error") {
+  throw SecretServiceError(
+      code, error == nullptr ? "Secret Service operation failed"
+                             : error->message);
+}
+
+inline void log_keyring_error(const std::string& code,
+                              const std::string& message) {
+  const std::string& safe_message =
+      code == "StorageError" ? code : message;
+  g_warning("libsecret_error: %s", safe_message.c_str());
 }
 
 #endif  // FLUTTER_SECURE_STORAGE_LINUX_SECRET_ERROR_H_

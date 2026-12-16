@@ -13,7 +13,13 @@ class KeyringFallbackBanner extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final notice = ref.watch(keyringFallbackNoticeProvider);
+    final notices = ref.watch(keyringFallbackNoticeProvider);
+    final notice = notices.isEmpty
+        ? null
+        : notices.reduce(
+            (first, next) =>
+                first.priority >= next.priority ? first : next,
+          );
     final l10n = AppLocalizations.of(context);
     final message = switch (notice) {
       null => null,
@@ -36,9 +42,14 @@ class KeyringFallbackBanner extends ConsumerWidget {
                 content: Text(message),
                 actions: [
                   TextButton(
-                    onPressed: ref
-                        .read(keyringFallbackNoticeProvider.notifier)
-                        .dismiss,
+                    onPressed: () {
+                      final current = notice;
+                      if (current != null) {
+                        ref
+                            .read(keyringFallbackNoticeProvider.notifier)
+                            .dismiss(current);
+                      }
+                    },
                     child: Text(l10n.actionClose),
                   ),
                 ],

@@ -55,12 +55,35 @@ void test_libsecret_error_message_is_owned() {
         g_quark_from_static_string("libsecret-test"), 1,
         "simulated libsecret failure");
     throw_libsecret_error(error);
-  } catch (const std::string& error) {
-    g_assert_cmpstr(error.c_str(), ==, "simulated libsecret failure");
+  } catch (const SecretServiceError& error) {
+    g_assert_cmpstr(error.code().c_str(), ==, "Libsecret error");
+    g_assert_cmpstr(error.what(), ==, "simulated libsecret failure");
     return;
   }
 
   g_assert_not_reached();
+}
+
+void test_keyring_unavailable_error_keeps_code_and_message() {
+  try {
+    g_autoptr(GError) error = g_error_new_literal(
+        g_quark_from_static_string("libsecret-test"), 1,
+        "Secret Service is not available");
+    throw_libsecret_error(error, "KeyringUnavailable");
+  } catch (const SecretServiceError& error) {
+    g_assert_cmpstr(error.code().c_str(), ==, "KeyringUnavailable");
+    g_assert_cmpstr(error.what(), ==, "Secret Service is not available");
+    return;
+  }
+
+  g_assert_not_reached();
+}
+
+void test_storage_error_log_omits_error_message() {
+  g_test_expect_message(nullptr, G_LOG_LEVEL_WARNING,
+                        "libsecret_error: StorageError");
+  log_keyring_error("StorageError", "parse error includes secret-token");
+  g_test_assert_expected_messages();
 }
 
 }  // namespace
@@ -71,5 +94,10 @@ int main(int argc, char** argv) {
                   test_main_loop_stays_responsive);
   g_test_add_func("/keyring_worker/libsecret_error_message_is_owned",
                   test_libsecret_error_message_is_owned);
+  g_test_add_func(
+      "/keyring_worker/keyring_unavailable_error_keeps_code_and_message",
+      test_keyring_unavailable_error_keeps_code_and_message);
+  g_test_add_func("/keyring_worker/storage_error_log_omits_error_message",
+                  test_storage_error_log_omits_error_message);
   return g_test_run();
 }

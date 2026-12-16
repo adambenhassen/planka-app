@@ -104,9 +104,10 @@ Future<Object?> restoreSession(Future<void> Function() restore) async {
     return null;
   } on AppAlreadyOpenException catch (error) {
     return error;
-  } on CorruptProfileStateException {
+  } on CorruptProfileStateException catch (error) {
     // No saved account is safe to open. Start normally with no current account
     // so the router takes the user to sign-in for recovery.
+    debugPrint('Session restore failed (${error.runtimeType})');
     return null;
   } on Object catch (error, stack) {
     final path = error is FileSystemException ? error.path : null;

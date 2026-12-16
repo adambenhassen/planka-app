@@ -101,4 +101,31 @@ void main() {
     },
     skip: !Platform.isLinux || !_permissionsAreEnforced(),
   );
+
+  test('a close error does not replace the original lock error', () async {
+    final root = await Directory.systemTemp.createTemp('planka_profile_lock');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final logged = <String>[];
+
+    await expectLater(
+      FileProfileLock(
+        Directory('${root.path}/.planka_app'),
+        log: logged.add,
+        lockHandle: (_) async =>
+            throw const FileSystemException('original lock failure'),
+        closeHandle: (handle) async {
+          await handle.close();
+          throw const FileSystemException('close failure');
+        },
+      ).acquire(),
+      throwsA(
+        isA<FileSystemException>().having(
+          (error) => error.message,
+          'message',
+          'original lock failure',
+        ),
+      ),
+    );
+    expect(logged.join('\n'), contains('close lock file failed'));
+  });
 }

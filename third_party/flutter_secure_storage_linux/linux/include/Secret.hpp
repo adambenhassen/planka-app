@@ -48,16 +48,12 @@ public:
   }
 
   void deleteItem(const char *key) {
-    try {
-      nlohmann::json root = readFromKeyring();
-      if (root.is_null()) {
-          return;
-      }
-      root.erase(key);
-      storeToKeyring(root);
-    } catch (const std::exception& e) {
-        return;
+    nlohmann::json root = readFromKeyring();
+    if (root.is_null()) {
+      return;
     }
+    root.erase(key);
+    storeToKeyring(root);
   }
 
   bool deleteKeyring() {
@@ -99,8 +95,8 @@ public:
 
 private:
   // Ensures the default keyring is accessible. Uses the libsecret service API
-  // to detect a locked keyring and throw a distinct "KeyringLocked" sentinel so
-  // callers can surface the right error code to Dart.
+  // to report service failures separately from a locked keyring so callers can
+  // surface the right error code to Dart.
   // Loading all collections also resolves cold-keyring lookup failures:
   // https://gitlab.gnome.org/GNOME/gnome-keyring/-/issues/89
   void warmupKeyring() {
@@ -111,7 +107,7 @@ private:
         nullptr, &err);
 
     if (!service) {
-      throw "KeyringLocked";
+      throw_libsecret_error(err, "KeyringUnavailable");
     }
 
     SecretCollection *collection = secret_collection_for_alias_sync(
@@ -119,7 +115,7 @@ private:
 
     if (!collection) {
       g_object_unref(service);
-      throw "KeyringLocked";
+      throw_libsecret_error(err, "KeyringUnavailable");
     }
 
     if (!secret_collection_get_locked(collection)) {
@@ -139,7 +135,7 @@ private:
     g_object_unref(service);
 
     if (n == 0) {
-      throw "KeyringLocked";
+      throw SecretServiceError("KeyringLocked", "The default keyring is locked");
     }
   }
 };

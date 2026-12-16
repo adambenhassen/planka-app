@@ -71,6 +71,24 @@ void main() {
     expect(error, isNull);
   });
 
+  test('corrupt profile restore logs only the exception type', () async {
+    final logged = <String>[];
+    final previous = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+    addTearDown(() => debugPrint = previous);
+
+    expect(
+      await restoreSession(
+        () async => throw const CorruptProfileStateException(),
+      ),
+      isNull,
+    );
+    expect(
+      logged.join('\n'),
+      contains('Session restore failed (CorruptProfileStateException)'),
+    );
+  });
+
   test('restore errors are logged and hidden from UI', () async {
     final logged = <String>[];
     final previous = debugPrint;

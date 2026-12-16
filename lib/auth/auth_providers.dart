@@ -58,31 +58,38 @@ SecureKeyValueStore accountKeyValueStoreForPlatform({
 }
 
 final keyringFallbackNoticeProvider =
-    NotifierProvider<KeyringFallbackNoticeNotifier, KeyringFallbackNotice?>(
+    NotifierProvider<
+      KeyringFallbackNoticeNotifier,
+      Set<KeyringFallbackNotice>
+    >(
       KeyringFallbackNoticeNotifier.new,
     );
 
-class KeyringFallbackNoticeNotifier extends Notifier<KeyringFallbackNotice?> {
+class KeyringFallbackNoticeNotifier
+    extends Notifier<Set<KeyringFallbackNotice>> {
   @override
-  KeyringFallbackNotice? build() => null;
+  Set<KeyringFallbackNotice> build() => const {};
 
   void report(KeyringFallbackNotice notice) {
-    final current = state;
-    if (current == null || _priority(notice) > _priority(current)) {
-      state = notice;
-    }
+    if (state.contains(notice)) return;
+    state = Set.unmodifiable({...state, notice});
   }
 
-  int _priority(KeyringFallbackNotice notice) => switch (notice) {
-    KeyringFallbackNotice.usingFileStorage => 0,
-    KeyringFallbackNotice.expiredAccountPruningFailed => 1,
-    KeyringFallbackNotice.profileStorageUnavailable => 2,
-    KeyringFallbackNotice.savedAccountsUnavailable => 3,
-    KeyringFallbackNotice.corruptProfileData => 4,
-    KeyringFallbackNotice.signInBlocked => 5,
-  };
+  void dismiss(KeyringFallbackNotice notice) {
+    if (!state.contains(notice)) return;
+    state = Set.unmodifiable({...state}..remove(notice));
+  }
+}
 
-  void dismiss() => state = null;
+void _handleProfileStateException(
+  Ref ref,
+  CorruptProfileStateException error,
+) {
+  final notice = error.blocksSignIn
+      ? KeyringFallbackNotice.signInBlocked
+      : KeyringFallbackNotice.corruptProfileData;
+  if (error.blocksSignIn) ref.read(signInBlockedProvider.notifier).block();
+  ref.read(keyringFallbackNoticeProvider.notifier).report(notice);
 }
 
 /// Desktop store for [environment]. With no home directory it persists nothing,
@@ -191,26 +198,15 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
     List<Account> accounts;
     try {
       accounts = await store.load();
-    } on ProfileStateUnavailableException {
-      ref.read(signInBlockedProvider.notifier).block();
-      ref
-          .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.signInBlocked);
-      accounts = [];
-    } on CorruptProfileStateException {
-      ref
-          .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.corruptProfileData);
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
       accounts = [];
     }
     final Set<String> removalIntents;
     try {
       removalIntents = await store.loadRemovalFailures();
-    } on CorruptProfileStateException {
-      ref.read(signInBlockedProvider.notifier).block();
-      ref
-          .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.signInBlocked);
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
       return [];
     }
     _pendingRemovals.addAll(removalIntents);
@@ -235,11 +231,8 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
       ..add(account);
     try {
       await ref.read(accountStoreProvider).save(list);
-    } on ProfileStateUnavailableException {
-      ref.read(signInBlockedProvider.notifier).block();
-      ref
-          .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.signInBlocked);
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
       rethrow;
     }
     // A successful removal leaves its old handles permanently closed. Only a
@@ -412,11 +405,8 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     final String? id;
     try {
       id = await store.readCurrentId();
-    } on CorruptProfileStateException {
-      ref.read(signInBlockedProvider.notifier).block();
-      ref
-          .read(keyringFallbackNoticeProvider.notifier)
-          .report(KeyringFallbackNotice.signInBlocked);
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
       return;
     }
     if (ref.read(signInBlockedProvider)) return;

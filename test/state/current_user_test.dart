@@ -16,7 +16,7 @@ class _FakeApi extends PlankaApi {
       });
 }
 
-class _MemoryStore implements SecureKeyValueStore {
+class _MemoryStore extends SecureKeyValueStore {
   final values = <String, String>{};
 
   @override

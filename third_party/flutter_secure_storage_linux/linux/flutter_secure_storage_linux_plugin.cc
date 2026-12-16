@@ -67,17 +67,12 @@ void run_keyring_operation(gpointer data, gpointer) {
           keyring.readFromKeyring().contains(task->key.c_str());
       task->result_type = ResultType::boolean;
     }
-  } catch (const std::string& error) {
-    task->error_code = "Libsecret error";
-    task->error_message = error;
-  } catch (const gchar* error) {
-    task->error_code = std::strcmp(error, "KeyringLocked") == 0
-                           ? "KeyringLocked"
-                           : "Libsecret error";
-    task->error_message = error;
-  } catch (const std::exception& error) {
-    task->error_code = "StorageError";
+  } catch (const SecretServiceError& error) {
+    task->error_code = error.code();
     task->error_message = error.what();
+  } catch (const std::exception&) {
+    task->error_code = "StorageError";
+    task->error_message = "Keyring operation failed";
   } catch (...) {
     task->error_code = "StorageError";
     task->error_message = "Unknown keyring error";
@@ -101,7 +96,7 @@ gboolean respond_to_keyring_operation(gpointer data) {
   if (!task->error_code.empty()) {
     g_autofree gchar* safe =
         g_utf8_make_valid(task->error_message.c_str(), -1);
-    g_warning("libsecret_error: %s", safe);
+    log_keyring_error(task->error_code, task->error_message);
     response = FL_METHOD_RESPONSE(fl_method_error_response_new(
         task->error_code.c_str(), safe, nullptr));
   } else {

@@ -15,7 +15,7 @@ Account _account() => Account(
 
 /// A keyring that no Secret Service answers, as on a machine with none running.
 /// Every call fails, so the test never reaches a real keyring.
-class _UnreachableKeyring implements SecureKeyValueStore {
+class _UnreachableKeyring extends SecureKeyValueStore {
   @override
   Future<String?> read(String key) async =>
       throw PlatformException(code: 'keyring-unavailable');
@@ -30,7 +30,7 @@ class _UnreachableKeyring implements SecureKeyValueStore {
 }
 
 /// Records each keyring call and stores values in memory.
-class _RecordingKeyring implements SecureKeyValueStore {
+class _RecordingKeyring extends SecureKeyValueStore {
   final List<String> calls = [];
   final Map<String, String> data = {};
 

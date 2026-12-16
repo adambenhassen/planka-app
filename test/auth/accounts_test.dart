@@ -22,7 +22,7 @@ import 'package:planka_app/state/envelope_cache.dart';
 import 'package:planka_app/state/projects_state.dart';
 import 'package:planka_app/state/user_socket.dart';
 
-class FakeStorage implements SecureKeyValueStore, TemporaryFileCleaner {
+class FakeStorage extends SecureKeyValueStore implements TemporaryFileCleaner {
   final Map<String, String> data = {};
   @override
   Future<String?> read(String key) async => data[key];
@@ -1032,7 +1032,7 @@ void main() {
       ]);
       expect(
         first.read(keyringFallbackNoticeProvider),
-        KeyringFallbackNotice.signInBlocked,
+        contains(KeyringFallbackNotice.signInBlocked),
       );
 
       final restartedStore = newStore();
@@ -1071,13 +1071,13 @@ void main() {
     expect(await container.read(accountsProvider.future), isEmpty);
     expect(
       container.read(keyringFallbackNoticeProvider),
-      KeyringFallbackNotice.corruptProfileData,
+      contains(KeyringFallbackNotice.corruptProfileData),
     );
     await container.read(accountsProvider.notifier).upsert(signedIn);
     expect(storage.data['accounts'], contains('new-token'));
     expect(
       container.read(keyringFallbackNoticeProvider),
-      KeyringFallbackNotice.corruptProfileData,
+      contains(KeyringFallbackNotice.corruptProfileData),
     );
 
     final malformedEntry = FakeStorage()..data['accounts'] = '[42]';

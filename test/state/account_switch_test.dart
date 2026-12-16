@@ -85,7 +85,7 @@ class _RecordingSocket extends PlankaSocket {
   void dispose() => disposed = true;
 }
 
-class _MemStore implements SecureKeyValueStore {
+class _MemStore extends SecureKeyValueStore {
   final Map<String, String> data = {};
   @override
   Future<String?> read(String key) async => data[key];
