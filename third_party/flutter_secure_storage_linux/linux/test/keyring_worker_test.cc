@@ -1,4 +1,5 @@
 #include <atomic>
+#include <memory>
 
 #include <glib.h>
 
@@ -47,6 +48,48 @@ void count_work(gpointer data, gpointer) {
 
 gboolean count_completion(gpointer data) {
   auto* state = static_cast<FailedStartState*>(data);
+  ++state->completion_count;
+  return G_SOURCE_REMOVE;
+}
+
+struct ShutdownState {
+  GMutex mutex;
+  GCond condition;
+  bool started = false;
+  bool cancelled = false;
+  bool finished = false;
+  guint completion_count = 0;
+};
+
+void mark_cancelled(GCancellable*, gpointer data) {
+  auto* state = static_cast<ShutdownState*>(data);
+  g_mutex_lock(&state->mutex);
+  state->cancelled = true;
+  g_cond_signal(&state->condition);
+  g_mutex_unlock(&state->mutex);
+}
+
+void wait_for_cancellation(gpointer data, gpointer cancellable_data) {
+  auto* state = static_cast<ShutdownState*>(data);
+  auto* cancellable = G_CANCELLABLE(cancellable_data);
+  g_mutex_lock(&state->mutex);
+  state->started = true;
+  g_cond_signal(&state->condition);
+  g_mutex_unlock(&state->mutex);
+
+  const gulong handler = g_cancellable_connect(
+      cancellable, G_CALLBACK(mark_cancelled), state, nullptr);
+  g_mutex_lock(&state->mutex);
+  while (!state->cancelled) {
+    g_cond_wait(&state->condition, &state->mutex);
+  }
+  state->finished = true;
+  g_mutex_unlock(&state->mutex);
+  if (handler != 0) g_cancellable_disconnect(cancellable, handler);
+}
+
+gboolean complete_shutdown_work(gpointer data) {
+  auto* state = static_cast<ShutdownState*>(data);
   ++state->completion_count;
   return G_SOURCE_REMOVE;
 }
@@ -132,6 +175,35 @@ void test_failed_worker_start_returns_one_error_without_running_work() {
   g_main_context_unref(context);
 }
 
+void test_shutdown_cancels_in_flight_work_before_joining() {
+  GMainContext* context = g_main_context_new();
+  auto worker = std::make_unique<KeyringWorker>(context);
+  ShutdownState state{};
+  g_mutex_init(&state.mutex);
+  g_cond_init(&state.condition);
+  g_autoptr(GError) error = nullptr;
+
+  g_assert_true(worker->submit(wait_for_cancellation, complete_shutdown_work,
+                               &state, &error));
+  g_assert_no_error(error);
+
+  g_mutex_lock(&state.mutex);
+  while (!state.started) {
+    g_cond_wait(&state.condition, &state.mutex);
+  }
+  g_mutex_unlock(&state.mutex);
+
+  worker.reset();
+
+  g_assert_true(state.cancelled);
+  g_assert_true(state.finished);
+  g_assert_true(g_main_context_iteration(context, FALSE));
+  g_assert_cmpuint(state.completion_count, ==, 1);
+  g_cond_clear(&state.condition);
+  g_mutex_clear(&state.mutex);
+  g_main_context_unref(context);
+}
+
 void test_keyring_decoder_distinguishes_missing_empty_and_wrong_type() {
   const auto missing =
       decode_keyring_value(nlohmann::json::object(), "accountRemovalFailures");
@@ -201,6 +273,9 @@ int main(int argc, char** argv) {
   g_test_add_func(
       "/keyring_worker/failed_worker_start_returns_one_error_without_running_work",
       test_failed_worker_start_returns_one_error_without_running_work);
+  g_test_add_func(
+      "/keyring_worker/shutdown_cancels_in_flight_work_before_joining",
+      test_shutdown_cancels_in_flight_work_before_joining);
   g_test_add_func(
       "/keyring_worker/decoder_distinguishes_missing_empty_and_wrong_type",
       test_keyring_decoder_distinguishes_missing_empty_and_wrong_type);

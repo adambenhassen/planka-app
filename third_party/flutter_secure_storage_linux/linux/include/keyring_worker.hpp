@@ -1,7 +1,7 @@
 #ifndef FLUTTER_SECURE_STORAGE_LINUX_KEYRING_WORKER_H_
 #define FLUTTER_SECURE_STORAGE_LINUX_KEYRING_WORKER_H_
 
-#include <glib.h>
+#include <gio/gio.h>
 
 class KeyringWorker {
  public:
@@ -11,7 +11,8 @@ class KeyringWorker {
   explicit KeyringWorker(GMainContext* context = g_main_context_default(),
                          ThreadStarter start_thread = g_thread_try_new)
       : context_(g_main_context_ref(context)),
-        queue_(g_async_queue_new()) {
+        queue_(g_async_queue_new()),
+        cancellable_(g_cancellable_new()) {
     thread_ = start_thread("libsecret-keyring", run_work, this,
                            &startup_error_);
     if (thread_ == nullptr && startup_error_ == nullptr) {
@@ -22,11 +23,13 @@ class KeyringWorker {
   }
 
   ~KeyringWorker() {
+    g_cancellable_cancel(cancellable_);
     if (thread_ != nullptr) {
       g_async_queue_push(queue_, stop_token());
       g_thread_join(thread_);
     }
     g_async_queue_unref(queue_);
+    g_object_unref(cancellable_);
     if (startup_error_ != nullptr) g_error_free(startup_error_);
     g_main_context_unref(context_);
   }
@@ -67,7 +70,7 @@ class KeyringWorker {
       if (queued == stop_token()) return nullptr;
 
       auto* item = static_cast<WorkItem*>(queued);
-      item->work(item->data, nullptr);
+      item->work(item->data, worker->cancellable_);
       GSource* source = g_idle_source_new();
       g_source_set_callback(source, item->completion, item->data, nullptr);
       g_source_attach(source, item->context);
@@ -79,6 +82,7 @@ class KeyringWorker {
 
   GMainContext* context_;
   GAsyncQueue* queue_;
+  GCancellable* cancellable_;
   GThread* thread_ = nullptr;
   GError* startup_error_ = nullptr;
 };

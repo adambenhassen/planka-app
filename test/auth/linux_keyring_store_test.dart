@@ -42,6 +42,9 @@ class _FakeKeyring extends SecureKeyValueStore {
   /// Keys whose reads always fail.
   final Set<String> unreadableKeys = {};
 
+  /// Keys whose reads fail until a write replaces their stored value.
+  final Set<String> unreadableUntilWrittenKeys = {};
+
   /// Keys whose reads fail after a successful delete.
   final Set<String> readFailsAfterDelete = {};
   final Set<String> deletedKeys = {};
@@ -66,7 +69,8 @@ class _FakeKeyring extends SecureKeyValueStore {
   Future<String?> read(String key) async {
     touched.add('read $key');
     _check();
-    if (unreadableKeys.contains(key)) {
+    if (unreadableKeys.contains(key) ||
+        unreadableUntilWrittenKeys.contains(key)) {
       throw PlatformException(code: 'keyring-read-failed');
     }
     if (readFailsAfterDelete.contains(key) && deletedKeys.contains(key)) {
@@ -95,6 +99,7 @@ class _FakeKeyring extends SecureKeyValueStore {
     data[key] = corruptWrites || corruptKeys.contains(key)
         ? '$value-corrupt'
         : value;
+    unreadableUntilWrittenKeys.remove(key);
   }
 
   @override
@@ -256,6 +261,38 @@ bool _fileDeletionPermissionsAreEnforced() {
 }
 
 final _canTestUndeletableFiles = _fileDeletionPermissionsAreEnforced();
+
+bool _fileSearchPermissionsAreEnforced() {
+  if (!Platform.isLinux && !Platform.isMacOS) return false;
+  final dir = Directory.systemTemp.createTempSync('planka_search_permission');
+  final file = File('${dir.path}/account-id')
+    ..writeAsStringSync('account-id');
+  try {
+    final chmod = Process.runSync('chmod', ['400', dir.path]);
+    if (chmod.exitCode != 0) return false;
+    try {
+      file.readAsStringSync();
+      return false;
+    } on FileSystemException {
+      return true;
+    }
+  } on ProcessException {
+    return false;
+  } finally {
+    try {
+      Process.runSync('chmod', ['700', dir.path]);
+    } on ProcessException {
+      // The test is skipped when permissions cannot be restored.
+    }
+    try {
+      dir.deleteSync(recursive: true);
+    } on FileSystemException {
+      // A runner that cannot restore permissions cannot run this test.
+    }
+  }
+}
+
+final _canTestDeniedDirectorySearch = _fileSearchPermissionsAreEnforced();
 
 /// Name of the file-store marker that records a fallback write for [key].
 String _markerKey(String key) => 'fallback.$key';
@@ -631,6 +668,21 @@ class _FailNextTemporaryCleanup extends FileKeyValueStore {
   }
 }
 
+class _FailFirstCurrentIdCleanupFiles extends FileKeyValueStore {
+  _FailFirstCurrentIdCleanupFiles(super.dir);
+
+  var _failFirstDelete = true;
+
+  @override
+  Future<void> delete(String key) async {
+    if (key == 'currentAccountId' && _failFirstDelete) {
+      _failFirstDelete = false;
+      throw FileSystemException('stale current ID cleanup failed', key);
+    }
+    await super.delete(key);
+  }
+}
+
 void main() {
   late Directory dir;
 
@@ -706,6 +758,44 @@ void main() {
           isEmpty,
         );
       },
+    );
+
+    test(
+      'sign-out keeps the keyring ID when its stale file is inaccessible',
+      () async {
+        final account = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([account.toJson()])
+          ..data['currentAccountId'] = account.id;
+        final files = _FailFirstCurrentIdCleanupFiles(dir);
+        await files.write('currentAccountId', account.id);
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+
+        expect(_tokens(await store.load()), [account.token]);
+        expect(await files.read('currentAccountId'), account.id);
+        expect(keyring.data['currentAccountId'], account.id);
+
+        keyring.touched.clear();
+        expect(Process.runSync('chmod', ['400', dir.path]).exitCode, 0);
+        try {
+          await expectLater(
+            store.writeCurrentId(null),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(keyring.data['currentAccountId'], account.id);
+          expect(
+            keyring.touched.where(
+              (call) => call.startsWith('write ') || call.startsWith('delete '),
+            ),
+            isEmpty,
+          );
+        } finally {
+          expect(Process.runSync('chmod', ['700', dir.path]).exitCode, 0);
+        }
+      },
+      skip: !_canTestDeniedDirectorySearch,
     );
 
     test('a plugin failure reports when file storage takes over', () async {
@@ -1907,6 +1997,42 @@ void main() {
         expect(notices, contains(KeyringFallbackNotice.corruptProfileData));
         expect(notices, isNot(contains(KeyringFallbackNotice.usingFileStorage)));
         expect(_fileExists(dir, _markerKey('accounts')), isTrue);
+      },
+    );
+
+    test(
+      'a staged account merge recovers from an unreadable main value',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = 'non-string value'
+          ..data['accounts.premerge'] =
+              jsonEncode([accountA.toJson()])
+          ..unreadableUntilWrittenKeys.add('accounts');
+        final files = FileKeyValueStore(dir);
+        await files.write('accounts', jsonEncode([accountC.toJson()]));
+        await files.write(_markerKey('accounts'), 'merge');
+        await files.write('staged.accounts', 'accounts');
+
+        final store = _launch(keyring, dir);
+        expect(_tokens(await store.load()), ['a-token', 'c-token']);
+        expect(keyring.data['accounts'], isNot('non-string value'));
+        expect(
+          _tokens(
+            (jsonDecode(keyring.data['accounts']!) as List)
+                .map((entry) => Account.fromJson(entry as Map<String, dynamic>))
+                .toList(),
+          ),
+          ['a-token', 'c-token'],
+        );
+        expect(
+          keyring.touched.indexOf('write accounts'),
+          lessThan(keyring.touched.lastIndexOf('read accounts')),
+        );
+        expect(await files.read('accounts'), isNull);
+        expect(await files.read(_markerKey('accounts')), isNull);
+        expect(await files.read('staged.accounts'), isNull);
       },
     );
 

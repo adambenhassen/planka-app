@@ -175,11 +175,23 @@ class FileKeyValueStore extends SecureKeyValueStore
     );
   }
 
+  static bool _isNotFound(FileSystemException error) {
+    // ENOENT and ERROR_FILE_NOT_FOUND are 2; Windows also uses 3 for a
+    // missing parent path. Other stat or access errors must remain failures.
+    final code = error.osError?.errorCode;
+    return code == 2 || (Platform.isWindows && code == 3);
+  }
+
   @override
   Future<String?> read(String key) async {
     await _tidy();
     final f = _fileFor(key);
-    return f.existsSync() ? f.readAsString() : null;
+    try {
+      return await f.readAsString();
+    } on FileSystemException catch (e) {
+      if (_isNotFound(e)) return null;
+      rethrow;
+    }
   }
 
   /// Writes beside the file and renames it into place, so a write that fails
@@ -210,7 +222,11 @@ class FileKeyValueStore extends SecureKeyValueStore
   Future<void> delete(String key) async {
     await _tidy();
     final f = _fileFor(key);
-    if (f.existsSync()) await f.delete();
+    try {
+      await f.delete();
+    } on FileSystemException catch (e) {
+      if (!_isNotFound(e)) rethrow;
+    }
   }
 
   // ponytail: Dart's stdlib has no chmod, so shell out. Best-effort — a failure
@@ -681,9 +697,24 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   Future<void> _migrate() async {
     _flagged = await _readFlag();
     final probeKey = _AccountStorageKey.accounts.storageKey;
+    var probeStorageKey = probeKey;
     try {
-      final probeValue = await _keyring.read(probeKey);
-      _rememberKeyringRead(probeKey, probeValue);
+      if (await _markerKind(probeKey) == _mergeKind &&
+          await _files.read(_stagedKey(probeKey)) != null) {
+        probeStorageKey = _preMergeKey(probeKey);
+      }
+    } on FormatException catch (e) {
+      _reportCorruptProfileData('probe', probeKey, e);
+      return;
+    } on FileSystemException catch (e) {
+      _reportFileStorageFailure('probe', probeKey, e);
+      return;
+    }
+    try {
+      final probeValue = await _keyring.read(probeStorageKey);
+      if (probeStorageKey == probeKey) {
+        _rememberKeyringRead(probeKey, probeValue);
+      }
       _rememberKeyringAccountIds(probeValue);
     } on PlatformException catch (e) {
       _reportKeyringFailure('probe', probeKey, e);

@@ -47,27 +47,29 @@ void respond_immediately(FlMethodCall* method_call,
   fl_method_call_respond(method_call, response, nullptr);
 }
 
-void run_keyring_operation(gpointer data, gpointer) {
+void run_keyring_operation(gpointer data, gpointer user_data) {
   auto* task = static_cast<MethodTask*>(data);
+  auto* cancellable = G_CANCELLABLE(user_data);
   try {
     if (task->method == "write") {
-      keyring.addItem(task->key.c_str(), task->value.c_str());
+      keyring.addItem(task->key.c_str(), task->value.c_str(), cancellable);
     } else if (task->method == "read") {
-      const KeyringValue value = keyring.getItem(task->key.c_str());
+      const KeyringValue value =
+          keyring.getItem(task->key.c_str(), cancellable);
       if (value.present) {
         task->string_result = value.value;
         task->result_type = ResultType::string;
       }
     } else if (task->method == "readAll") {
-      task->map_result = keyring.readFromKeyring();
+      task->map_result = keyring.readFromKeyring(cancellable);
       task->result_type = ResultType::map;
     } else if (task->method == "delete") {
-      keyring.deleteItem(task->key.c_str());
+      keyring.deleteItem(task->key.c_str(), cancellable);
     } else if (task->method == "deleteAll") {
-      keyring.deleteKeyring();
+      keyring.deleteKeyring(cancellable);
     } else if (task->method == "containsKey") {
       task->boolean_result =
-          keyring.readFromKeyring().contains(task->key.c_str());
+          keyring.readFromKeyring(cancellable).contains(task->key.c_str());
       task->result_type = ResultType::boolean;
     }
   } catch (const SecretServiceError& error) {
