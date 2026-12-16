@@ -101,8 +101,7 @@ class FileProfileLock implements ProfileLock {
       _ => '${error.runtimeType}',
     };
     log?.call(
-      'FileProfileLock $operation failed for ${p.basename(path)}: '
-      kind,
+      'FileProfileLock $operation failed for ${p.basename(path)}: $kind',
     );
   }
 }
