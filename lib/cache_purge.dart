@@ -59,7 +59,7 @@ class CachePurgeException implements Exception {
   final RedactedCacheCause cause;
 
   @override
-  String toString() => 'CachePurgeException($cacheName)';
+  String toString() => 'CachePurgeException($cacheName): $cause';
 
   static String _safeName(String value) => switch (value) {
     'account' || 'envelopes' || 'legacy' || 'media' => value,

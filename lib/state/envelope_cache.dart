@@ -29,6 +29,10 @@ const _ownerOnlyMarker = '.owner-only';
 /// at the default mode, so its whole tree is restricted before it is used.
 const _bucketMarkerPrefix = '.prepared-';
 
+// A failed sweep stays failed for this process. Repeating a partially failed
+// permission walk on every read is expensive and can never make that read safe.
+final Map<String, Future<void>> _rootSweeps = {};
+
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
 /// servers never see each other's data.
@@ -44,9 +48,7 @@ class EnvelopeCache {
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
   final Set<String> _restrictedRoots = {};
-  // Root sweeps and bucket preparations in progress. Concurrent first reads
-  // share one walk instead of each walking the same tree.
-  final Map<String, Future<void>> _rootSweeps = {};
+  // Bucket preparations in progress. Concurrent first writes share one walk.
   final Map<String, Future<void>> _bucketPreparations = {};
   // Account buckets this instance has created or verified owner-only. A purge
   // removes its bucket and forgets it here, so the next write checks it again.
@@ -239,18 +241,25 @@ class EnvelopeCache {
   Future<void> _sweepRoot(Directory root) {
     final existing = _rootSweeps[root.path];
     if (existing != null) return existing;
-    final sweep = _walkRoot(root);
-    _rootSweeps[root.path] = sweep;
-    return sweep.then<void>(
+    late final Future<void> sweep;
+    sweep = _walkRoot(root).then<void>(
       (_) {
-        _rootSweeps.remove(root.path);
+        if (identical(_rootSweeps[root.path], sweep)) {
+          _rootSweeps.remove(root.path);
+        }
         _restrictedRoots.add(root.path);
       },
       onError: (Object error, StackTrace stackTrace) {
-        _rootSweeps.remove(root.path);
+        logCacheFailure(
+          'Envelope cache root sweep failed at ${redactDiagnostic(root.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
         Error.throwWithStackTrace(error, stackTrace);
       },
     );
+    _rootSweeps[root.path] = sweep;
+    return sweep;
   }
 
   Future<void> _walkRoot(Directory root) async {
@@ -542,6 +551,7 @@ class EnvelopeCache {
     Object? firstFailure;
     StackTrace? firstFailureStack;
     Directory? directory;
+    var legacyPurgeSucceeded = false;
 
     if (_override == null) {
       try {
@@ -554,6 +564,7 @@ class EnvelopeCache {
       }
       try {
         await purgeLegacyBoardCache(accountId);
+        legacyPurgeSucceeded = true;
       } catch (e, s) {
         firstFailure ??= e;
         firstFailureStack ??= s;
@@ -563,8 +574,20 @@ class EnvelopeCache {
     try {
       directory = await _directory();
     } catch (e, s) {
-      firstFailure = e;
-      firstFailureStack = s;
+      final failedMigrationWasAlreadyPurged =
+          legacyPurgeSucceeded &&
+          e is CachePermissionException &&
+          e.message == 'Shared cache migration could not verify all cache entries';
+      if (!failedMigrationWasAlreadyPurged) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
+      }
+    }
+
+    if (directory == null && legacyPurgeSucceeded) {
+      _forgetPreparedBuckets(
+        'account-${sha256.convert(utf8.encode(accountId))}',
+      );
     }
 
     if (directory != null) {

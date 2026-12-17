@@ -424,6 +424,54 @@ void main() {
     );
   });
 
+  test('a failed legacy root sweep is attempted once per process', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    final root = Directory('${dir.path}/envelope_cache')..createSync();
+    final bucket = Directory('${root.path}/unscoped')..createSync();
+    final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
+    await chmod('644', legacy.path);
+
+    final previousDebugPrint = debugPrint;
+    final messages = <String>[];
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
+    var rootWalks = 0;
+    final previousObserver = permissionCheckObserver;
+    permissionCheckObserver = (path) {
+      if (path == root.path) rootWalks++;
+    };
+    addTearDown(() => permissionCheckObserver = previousObserver);
+    var failedChmods = 0;
+    final previousChmod = chmodProcess;
+    chmodProcess = (executable, arguments) async {
+      if (arguments.contains(legacy.path)) {
+        failedChmods++;
+        return ProcessResult(0, 1, '', 'chmod denied');
+      }
+      return previousChmod(executable, arguments);
+    };
+    addTearDown(() => chmodProcess = previousChmod);
+
+    for (var index = 0; index < 5; index++) {
+      expect(await cache.get('failed-sweep-$index'), isNull);
+    }
+    final anotherCache = EnvelopeCache(
+      directory: dir,
+      lifecycle: AccountCacheLifecycle(),
+    );
+    expect(await anotherCache.get('failed-sweep-another-instance'), isNull);
+
+    expect(rootWalks, 1);
+    expect(failedChmods, 1);
+    final sweepFailures = messages.where(
+      (message) => message.startsWith('Envelope cache root sweep failed'),
+    );
+    expect(sweepFailures, hasLength(1));
+    expect(sweepFailures.single, contains(root.path));
+  });
+
   test('a failed write is logged and reported as not written', () async {
     if (Platform.isWindows) return;
     await chmod('755', dir.path);
@@ -1008,7 +1056,88 @@ void main() {
     },
   );
 
-  test('a board stays unreadable until its pending marker migrates', () async {
+  test(
+    'a failed shared migration is attempted once across repeated reads',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#failed-migration-memo';
+      final key = '$account-projects';
+      final testHome = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+      )..createSync(recursive: true);
+      final sharedRoot = await testHome.createTemp('envelope_failed_memo');
+      addTearDown(() => sharedRoot.delete(recursive: true));
+      final shared = Directory(p.join(sharedRoot.path, 'support'))..createSync();
+      final fallback = Directory(
+        p.join(testHome.path, 'failed-memo-fallback-$pid'),
+      );
+      addTearDown(() {
+        if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      });
+      final bucket = Directory(
+        p.join(
+          shared.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+        ),
+      )..createSync(recursive: true);
+      File(p.join(bucket.path, 'legacy.json')).writeAsStringSync('{}');
+
+      final realFallback = cacheFallbackDirectory;
+      final realOwnership = cacheOwnershipProcess;
+      final realSharedRoots = cacheSharedTemporaryRoots;
+      final realObserver = permissionCheckObserver;
+      addTearDown(() {
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnership;
+        cacheSharedTemporaryRoots = realSharedRoots;
+        permissionCheckObserver = realObserver;
+      });
+      cacheSharedTemporaryRoots = () => [sharedRoot.path];
+      cacheFallbackDirectory = (appName) async => fallback;
+      var ownershipCalls = 0;
+      cacheOwnershipProcess = (executable, arguments) async {
+        ownershipCalls++;
+        if (executable == 'id') return ProcessResult(0, 0, '12345', '');
+        return ProcessResult(0, 1, '', 'stat denied');
+      };
+      var fallbackChecks = 0;
+      permissionCheckObserver = (path) {
+        if (path == fallback.path) fallbackChecks++;
+      };
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? shared.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final previousDebugPrint = debugPrint;
+      final messages = <String>[];
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
+      final reader = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+
+      for (var index = 0; index < 5; index++) {
+        expect(await reader.get('$key-$index'), isNull);
+      }
+
+      expect(ownershipCalls, 2);
+      expect(fallbackChecks, 1);
+      final migrationFailures = messages.where(
+        (message) => message.startsWith('shared cache migration incomplete'),
+      );
+      expect(migrationFailures, hasLength(1));
+      expect(migrationFailures.single, contains(shared.path));
+    },
+  );
+
+  test('failed marker migration is memoized', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#marker-migration-gate';
@@ -1093,8 +1222,8 @@ void main() {
     cacheOwnershipProcess = realOwnership;
     final recovered = EnvelopeCache(lifecycle: AccountCacheLifecycle());
     expect(await recovered.get(key), isNull);
-    expect(board.existsSync(), isFalse);
-    expect(pending.existsSync(), isFalse);
+    expect(board.existsSync(), isTrue);
+    expect(pending.existsSync(), isTrue);
     expect(
       File(
         p.join(
@@ -1104,7 +1233,7 @@ void main() {
           '$keyHash.json',
         ),
       ).existsSync(),
-      isTrue,
+      isFalse,
     );
     expect(
       File(
@@ -1115,7 +1244,7 @@ void main() {
           '$keyHash.pending',
         ),
       ).existsSync(),
-      isTrue,
+      isFalse,
     );
   });
 

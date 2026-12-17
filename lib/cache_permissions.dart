@@ -301,8 +301,13 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   late final Future<void> migration;
   migration = _migrateSharedSupport(from, to).then<void>(
     (complete) {
-      if (!complete && identical(_sharedSupportMigrations[key], migration)) {
-        _sharedSupportMigrations.remove(key);
+      if (!complete) {
+        logCacheFailure(
+          'shared cache migration incomplete '
+          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+          error: StateError('Shared cache migration was incomplete'),
+          stackTrace: StackTrace.current,
+        );
         throw CachePermissionException(
           'Shared cache migration could not verify all cache entries',
           cause: RedactedCacheCause(
@@ -313,9 +318,6 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
       }
     },
     onError: (Object error, StackTrace stackTrace) {
-      if (identical(_sharedSupportMigrations[key], migration)) {
-        _sharedSupportMigrations.remove(key);
-      }
       Error.throwWithStackTrace(error, stackTrace);
     },
   );
@@ -330,12 +332,14 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
 /// before their source roots are removed. Only valid image cache names are
 /// deleted, and links are never followed.
 ///
-/// A board migration failure is logged and fails cache preparation closed. A
-/// later call retries it. Image cleanup failures are logged independently, so
-/// they do not block board-cache use and are retried on the next launch.
+/// A board migration failure is logged and fails cache preparation closed for
+/// the process. The next launch retries it. Image cleanup failures are logged
+/// independently, so they do not block board-cache use and retry next launch.
 Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
+  var sourceRoot = from.path;
   try {
     final resolvedFrom = await _resolveLinks(from.path);
+    sourceRoot = resolvedFrom;
     final sourceIsShared = await _isSharedOrWritableCacheDirectory(
       resolvedFrom,
     );
@@ -369,12 +373,20 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
             )) {
           complete = false;
           markersComplete = false;
+          if (type != FileSystemEntityType.directory) {
+            _logSharedBoardRootRejection(
+              path,
+              'expected a directory, found $type',
+              entryPath: path,
+            );
+          }
         }
       } catch (error, stackTrace) {
         complete = false;
         markersComplete = false;
         logCacheFailure(
-          'shared cache invalidation not migrated',
+          'shared cache invalidation not migrated '
+          'root=${redactDiagnostic(path)} reason=migration threw',
           error: error,
           stackTrace: stackTrace,
         );
@@ -404,15 +416,25 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
             if (!await _moveBoardRoot(entry.path, to)) complete = false;
           } else {
             complete = false;
+            _logSharedBoardRootRejection(
+              entry.path,
+              'invalidation marker migration was rejected',
+            );
           }
         } else if (name == _envelopeBoardRoot &&
             entryType != FileSystemEntityType.notFound) {
           complete = false;
+          _logSharedBoardRootRejection(
+            entry.path,
+            'expected a directory, found $entryType',
+            entryPath: entry.path,
+          );
         }
       } catch (error, stackTrace) {
         complete = false;
         logCacheFailure(
-          'shared cache entry not migrated',
+          'shared cache entry not migrated '
+          'root=${redactDiagnostic(entry.path)} reason=migration threw',
           error: error,
           stackTrace: stackTrace,
         );
@@ -421,7 +443,8 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
     return complete;
   } catch (error, stackTrace) {
     logCacheFailure(
-      'shared cache migration incomplete',
+      'shared cache migration failed '
+      'root=${redactDiagnostic(sourceRoot)} reason=migration threw',
       error: error,
       stackTrace: stackTrace,
     );
@@ -474,7 +497,7 @@ Future<bool> _moveBoardRoot(
 }) async {
   final directories = <String>[];
   final files = <String>[];
-  var containsUnsupportedEntry = false;
+  String? unsupportedEntry;
   final links = <String>[];
   await for (final entry in Directory(
     rootPath,
@@ -486,18 +509,45 @@ Future<bool> _moveBoardRoot(
     } else if (entry is Link) {
       links.add(entry.path);
     } else {
-      containsUnsupportedEntry = true;
+      unsupportedEntry ??= entry.path;
     }
   }
-  if (containsUnsupportedEntry ||
-      (requireAllEntriesSafe && links.isNotEmpty)) {
+  if (unsupportedEntry != null) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      'unsupported filesystem entry',
+      entryPath: unsupportedEntry,
+    );
+    return false;
+  }
+  if (requireAllEntriesSafe && links.isNotEmpty) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      'symbolic links are not allowed in marker roots',
+      entryPath: links.first,
+    );
     return false;
   }
   for (final link in links) {
     await _removeWithoutFollowing(link);
   }
   final owned = await _filesOwnedByCurrentUser(files);
-  if (owned == null || owned.length != files.length) return false;
+  if (owned == null) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      'file ownership could not be verified',
+    );
+    return false;
+  }
+  if (owned.length != files.length) {
+    final rejectedFile = files.firstWhere((path) => !owned.contains(path));
+    _logSharedBoardRootRejection(
+      rootPath,
+      'file is not owned by the current user',
+      entryPath: rejectedFile,
+    );
+    return false;
+  }
   final destination = p.join(to.path, p.basename(rootPath));
   await _createRestrictedDirectory(destination);
   directories.sort();
@@ -511,21 +561,55 @@ Future<bool> _moveBoardRoot(
     final target = p.join(destination, p.relative(file, from: rootPath));
     final targetType = await FileSystemEntity.type(target, followLinks: false);
     if (targetType != FileSystemEntityType.notFound) {
-      if (targetType != FileSystemEntityType.file) return false;
+      if (targetType != FileSystemEntityType.file) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'destination entry is not a regular file',
+          entryPath: file,
+        );
+        return false;
+      }
       if (verifyCopiedFiles &&
           !await _sameFileBytes(File(file), File(target))) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'destination contents differ',
+          entryPath: file,
+        );
         return false;
       }
       continue;
     }
     await writeCacheFile(File(target), await File(file).readAsString());
     if (verifyCopiedFiles && !await _sameFileBytes(File(file), File(target))) {
+      _logSharedBoardRootRejection(
+        rootPath,
+        'copied contents differ',
+        entryPath: file,
+      );
       return false;
     }
   }
   await Directory(rootPath).delete(recursive: true);
-  if (await Directory(rootPath).exists()) return false;
+  if (await Directory(rootPath).exists()) {
+    _logSharedBoardRootRejection(rootPath, 'source root remains after move');
+    return false;
+  }
   return true;
+}
+
+void _logSharedBoardRootRejection(
+  String rootPath,
+  String reason, {
+  String? entryPath,
+}) {
+  final entry = entryPath == null
+      ? ''
+      : ' entry=${redactDiagnostic(entryPath)}';
+  logCacheFailure(
+    'shared cache migration rejected '
+    'root=${redactDiagnostic(rootPath)}$entry reason=$reason',
+  );
 }
 
 Future<bool> _sameFileBytes(File left, File right) async {

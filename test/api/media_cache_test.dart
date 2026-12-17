@@ -275,6 +275,59 @@ class _OpenReturnsFalseRepository extends JsonCacheInfoRepository {
   Future<bool> open() async => false;
 }
 
+class _ConcurrentOpenRepository extends JsonCacheInfoRepository {
+  _ConcurrentOpenRepository(
+    String path, {
+    required this.failedOpenStarted,
+    required this.successfulOpenStarted,
+    required this.failedOpen,
+    required this.successfulOpen,
+  }) : super.withFile(File(path));
+
+  final Completer<void> failedOpenStarted;
+  final Completer<void> successfulOpenStarted;
+  final Completer<bool> failedOpen;
+  final Completer<bool> successfulOpen;
+  var opens = 0;
+
+  @override
+  Future<bool> open() {
+    opens++;
+    if (opens == 2) {
+      failedOpenStarted.complete();
+      return failedOpen.future;
+    }
+    if (opens == 3) {
+      successfulOpenStarted.complete();
+      return successfulOpen.future;
+    }
+    return super.open();
+  }
+}
+
+class _CloseFailsOnceRepository extends JsonCacheInfoRepository {
+  _CloseFailsOnceRepository(this._path) : super.withFile(File(_path));
+
+  final String _path;
+  var opens = 0;
+  var closes = 0;
+
+  @override
+  Future<bool> open() async {
+    opens++;
+    final opened = await super.open();
+    if (opens == 1) await Process.run('chmod', ['644', _path]);
+    return opened;
+  }
+
+  @override
+  Future<bool> close() async {
+    closes++;
+    if (closes == 1) throw StateError('close failed');
+    return super.close();
+  }
+}
+
 class _RecordingFileService extends FileService {
   String? url;
   Map<String, String>? headers;
@@ -2639,6 +2692,48 @@ void main() {
     },
   );
 
+  test('a concurrent success preserves a failed open report', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_open_race');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    _mockPathProvider(support, root);
+    final failedOpenStarted = Completer<void>();
+    final successfulOpenStarted = Completer<void>();
+    final failedOpen = Completer<bool>();
+    final successfulOpen = Completer<bool>();
+    final repository = _ConcurrentOpenRepository(
+      p.join(support.path, 'concurrent-open.json'),
+      failedOpenStarted: failedOpenStarted,
+      successfulOpenStarted: successfulOpenStarted,
+      failedOpen: failedOpen,
+      successfulOpen: successfulOpen,
+    );
+    final realFactory = indexStoreFactory;
+    addTearDown(() => indexStoreFactory = realFactory);
+    indexStoreFactory = (_) => repository;
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final ownerOnly = ownerOnlyCacheInfoRepositoryForTesting('concurrent-open');
+
+    expect(await ownerOnly.open(), isTrue);
+    final failed = ownerOnly.open();
+    final succeeded = ownerOnly.open();
+    await Future.wait([failedOpenStarted.future, successfulOpenStarted.future]);
+    failedOpen.complete(false);
+    successfulOpen.complete(true);
+
+    expect(await Future.wait([failed, succeeded]), [false, true]);
+    expect(
+      messages.where((message) => message.startsWith('cache index not opened')),
+      hasLength(1),
+    );
+  });
+
   test(
     'a fetch right after the manager is built keeps connections balanced',
     () async {
@@ -2737,6 +2832,49 @@ void main() {
 
     expect(fixture.checks.length, greaterThan(afterFailure));
     expect(FileStat.statSync(fixture.index).mode & 0x1FF, 0x180);
+  });
+
+  test('a close failure releases the index connection for a retry', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#close-failure-release';
+    final fixture = await _indexReadinessFixture(account);
+    final repository = _CloseFailsOnceRepository(fixture.index);
+    final realFactory = indexStoreFactory;
+    addTearDown(() => indexStoreFactory = realFactory);
+    indexStoreFactory = (_) => repository;
+    final realChmod = chmodProcess;
+    var denyWideIndex = true;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      if (denyWideIndex && arguments.contains(fixture.index)) {
+        final mode = FileStat.statSync(fixture.index).mode & 0x1FF;
+        if (mode == 0x1A4) return ProcessResult(0, 1, '', 'chmod denied');
+      }
+      return realChmod(executable, arguments);
+    };
+    Future<File> fetch(int id) => fixture.cache
+        .forAccount(account)
+        .getSingleFile(
+          'https://planka.example/attachments/$id/cover.png',
+          key: plankaImageCacheKey(
+            account,
+            'https://planka.example/attachments/$id/cover.png',
+          ),
+        );
+
+    await expectLater(
+      fetch(22),
+      throwsA(isA<CacheOperationException>()),
+    );
+    expect(repository.opens, 1);
+    expect(repository.closes, 1);
+
+    denyWideIndex = false;
+    await fetch(23);
+
+    expect(repository.opens, greaterThan(1));
+    expect(FileStat.statSync(fixture.index).mode & 0x1FF, 0x180);
+    await fixture.cache.forAccount(account).dispose();
   });
 
   test('reopening the index after a close checks it again', () async {
@@ -2869,6 +3007,12 @@ void main() {
     const imageUrl = 'https://planka.example/attachments/41/cover.png';
     final fixture = await _indexReadinessFixture(account);
     final namespace = fixture.namespace;
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = previousDebugPrint);
     _forceModeAtPermissionCheck(
       (path) =>
           p.isWithin(namespace.path, path) &&
@@ -2906,6 +3050,16 @@ void main() {
               .where((entry) => !p.basename(entry.path).startsWith('.'))
               .toList();
     expect(written.every((file) => file.lengthSync() == 0), isTrue);
+    expect(
+      messages.where((message) => message.startsWith('cache file permissions not set')),
+      hasLength(1),
+    );
+    expect(
+      messages.where(
+        (message) => message.startsWith('cache delegate reported a failed write'),
+      ),
+      isEmpty,
+    );
   });
 
   test(

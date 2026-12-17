@@ -906,6 +906,98 @@ void main() {
     );
 
     test(
+      'a mismatched destination marker keeps the board unreadable',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const account = 'https://planka.example#destination-marker-mismatch';
+        final key = '$account-projects';
+        final source = Directory(
+          p.join(shared.path, 'destination-marker-mismatch'),
+        )..createSync();
+        final accountBucket =
+            'account-${sha256.convert(utf8.encode(account))}';
+        final keyHash = sha256.convert(utf8.encode(key));
+        final board = File(
+          p.join(
+            source.path,
+            'envelope_cache',
+            accountBucket,
+            '$keyHash.json',
+          ),
+        )..createSync(recursive: true);
+        board.writeAsStringSync(
+          '{"item":{"id":"board-1","name":"stale board"}}',
+        );
+        final markerRoot = Directory(
+          p.join(source.path, 'envelope_cache_delete_intents'),
+        );
+        final sharedMarker = File(
+          p.join(markerRoot.path, accountBucket, '$keyHash.pending'),
+        )..createSync(recursive: true);
+        sharedMarker.writeAsStringSync('pending');
+
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-marker-mismatch'),
+        );
+        final destinationMarker = File(
+          p.join(
+            fallback.path,
+            'envelope_cache_delete_intents',
+            accountBucket,
+            '$keyHash.pending',
+          ),
+        )..createSync(recursive: true);
+        destinationMarker.writeAsStringSync('different destination data');
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? source.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final previousDebugPrint = debugPrint;
+        final messages = <String>[];
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = previousDebugPrint);
+
+        final reader = EnvelopeCache();
+        expect(await reader.get(key), isNull);
+
+        expect(sharedMarker.existsSync(), isTrue);
+        expect(board.existsSync(), isTrue);
+        expect(
+          File(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              accountBucket,
+              '$keyHash.json',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(
+          messages.any(
+            (message) =>
+                message.contains(source.path) &&
+                message.contains(sharedMarker.path) &&
+                message.contains('destination contents differ'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
       'a leaf symlink into shared storage migrates legacy board data',
       () async {
         if (!posix) return;
@@ -1085,7 +1177,7 @@ void main() {
 
     for (final failedCommand in ['id', 'stat']) {
       test(
-        'a failed $failedCommand ownership check keeps the legacy root for retry',
+        'a failed $failedCommand ownership check stays failed for this process',
         () async {
           if (!posix) return;
           final source = Directory(
@@ -1147,15 +1239,18 @@ void main() {
           );
 
           cacheOwnershipProcess = realOwnershipProcess;
-          await prepareCacheSupportDirectory();
+          await expectLater(
+            prepareCacheSupportDirectory(),
+            throwsA(isA<CachePermissionException>()),
+          );
 
+          expect(bucket.existsSync(), isTrue);
           expect(
             File(
               p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
-            ).readAsStringSync(),
-            'board',
+            ).existsSync(),
+            isFalse,
           );
-          expect(bucket.existsSync(), isFalse);
         },
       );
     }

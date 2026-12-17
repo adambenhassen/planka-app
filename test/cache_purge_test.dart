@@ -36,6 +36,18 @@ void main() {
     expect(error.cause.stackTrace.toString(), isNotEmpty);
   });
 
+  test('a purge exception reports its redacted cause', () {
+    final error = CachePurgeException.withCause(
+      'account',
+      StateError('purge failed token=s3cretvalue'),
+      StackTrace.current,
+    );
+
+    expect(error.toString(), contains('CachePurgeException(account)'));
+    expect(error.toString(), contains('[REDACTED]'));
+    expect(error.toString(), isNot(contains('s3cretvalue')));
+  });
+
   test('wrapping a cache operation keeps the original error type', () {
     final inner = CacheOperationException.withCause(
       CacheOperation.cache,

@@ -967,13 +967,13 @@ class AccountImageCacheManager {
     }
   }
 
-  Future<List<file.File>?> _mediaFiles(
+  Future<List<_CacheDeleteTarget>?> _mediaFiles(
     BaseCacheManager manager,
     void Function(Object, StackTrace) onFailure,
   ) async {
     if (manager case CacheManager concrete) {
       final repository = concrete.config.repo;
-      final targets = <file.File>[];
+      final targets = <_CacheDeleteTarget>[];
       final fileSystem = _rawFileSystem(concrete.config.fileSystem);
       // Resolved once for the whole purge. Each resolution reads the platform
       // directories, so resolving it per entry repeats that work for every image.
@@ -991,9 +991,13 @@ class AccountImageCacheManager {
         for (final object in objects) {
           try {
             final target = namespace != null
-                ? namespace.childFile(_safeRelativePath(object.relativePath))
-                : await concrete.config.fileSystem.createFile(
-                    object.relativePath,
+                ? namespace.childFileForDeletion(
+                    _safeRelativePath(object.relativePath),
+                  )
+                : _CacheDeleteTarget(
+                    await concrete.config.fileSystem.createFile(
+                      object.relativePath,
+                    ),
                   );
             targets.add(target);
           } catch (e, s) {
@@ -1017,11 +1021,11 @@ class AccountImageCacheManager {
       // so that orphan files are still deleted and verified on retry.
       try {
         if (namespace != null && await namespace.exists()) {
-          await for (final entry in namespace.list(
+          await for (final entry in namespace.filesForDeletion(
             recursive: true,
             followLinks: false,
           )) {
-            if (entry is file.File) targets.add(entry);
+            targets.add(entry);
           }
         }
       } catch (e, s) {
@@ -1050,12 +1054,11 @@ class AccountImageCacheManager {
       if (fileSystem case _AccountDirectoryFileSystem fs) {
         final directory = await fs.prepareExisting();
         if (directory != null && await directory.exists()) {
-          await for (final entry in directory.list(
+          await for (final entry in directory.filesForDeletion(
             recursive: true,
             followLinks: false,
           )) {
-            if (entry is file.File &&
-                p.basename(entry.path) != _ownerOnlyMarker) {
+            if (p.basename(entry.path) != _ownerOnlyMarker) {
               throw StateError('Media cache files remain');
             }
           }
@@ -1097,9 +1100,36 @@ final class _IndexStoreReady extends _IndexStoreState {
 /// Connection counts and their memos belong to one ready store. Replacing or
 /// discarding the store therefore also discards every memo tied to it.
 final class _IndexOpenState {
-  var connections = 0;
-  Future<bool>? opening;
-  Future<void>? ready;
+  var _connections = 0;
+  Future<void>? _opening;
+  Future<void>? _ready;
+
+  int get connections => _connections;
+  Future<void>? get opening => _opening;
+  Future<void>? get ready => _ready;
+
+  void acquire() => _connections++;
+
+  Future<T> release<T>(Future<T> Function() close) async {
+    try {
+      return await close();
+    } finally {
+      if (_connections > 0) _connections--;
+      if (_connections == 0) _ready = null;
+    }
+  }
+
+  void setOpening(Future<void> attempt) => _opening = attempt;
+
+  void clearOpening(Future<void> attempt) {
+    if (identical(_opening, attempt)) _opening = null;
+  }
+
+  void setReady(Future<void> attempt) => _ready = attempt;
+
+  void clearReady(Future<void> attempt) {
+    if (identical(_ready, attempt)) _ready = null;
+  }
 }
 
 /// Opens [repository] for a purge or verify. Each failure is thrown, so the
@@ -1155,7 +1185,6 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   final String _namespace;
   _IndexStoreState _storeState = const _IndexStoreAbsent();
-  RedactedCacheCause? _lastOpenFailure;
 
   _IndexStoreReady? get _readyStore {
     final state = _storeState;
@@ -1222,7 +1251,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// fails, [store] is discarded when it has no other open connections: a store
   /// whose open threw can leave its own connection pending, so a later open
   /// would wait forever.
-  Future<bool> _connect(CacheInfoRepository store) async {
+  Future<void> _connect(CacheInfoRepository store) async {
     final openState = _readyStore?.openState;
     if (openState == null) throw StateError('Cache index store is not ready');
     // Validate the index path before the repository opens it. Closing a store
@@ -1231,27 +1260,20 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     final bool opened;
     try {
       opened = await store.open();
-    } catch (error, stackTrace) {
-      _lastOpenFailure = RedactedCacheCause(error, stackTrace);
+    } catch (_) {
       if (openState.connections == 0) _discard(store);
       rethrow;
     }
     if (!opened) {
-      _lastOpenFailure = RedactedCacheCause(
-        StateError('The cache info repository reported a failed open'),
-        StackTrace.current,
-      );
-      return false;
+      if (openState.connections == 0) _discard(store);
+      throw _cacheInfoOpenFailure();
     }
-    _lastOpenFailure = null;
-    openState.connections++;
+    openState.acquire();
     try {
       await _restrictIndex();
-    } catch (_) {
+    } catch (error, stackTrace) {
       try {
-        await store.close();
-        openState.connections--;
-        if (openState.connections == 0) openState.ready = null;
+        await openState.release(store.close);
       } catch (closeError, closeStack) {
         logCacheFailure(
           'cache index close failed after restriction',
@@ -1259,9 +1281,8 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
           stackTrace: closeStack,
         );
       }
-      rethrow;
+      Error.throwWithStackTrace(error, stackTrace);
     }
-    return opened;
   }
 
   /// Forgets [store] after its open failed. The next request creates a new
@@ -1283,12 +1304,12 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     final existing = openState.ready;
     if (existing != null) return existing;
     final attempt = _prepare(store, openState);
-    openState.ready = attempt;
+    openState.setReady(attempt);
     unawaited(
       attempt.then<void>(
         (_) {},
         onError: (Object _, StackTrace _) {
-          if (identical(openState.ready, attempt)) openState.ready = null;
+          openState.clearReady(attempt);
         },
       ),
     );
@@ -1303,9 +1324,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       await _restrictIndex();
     } else {
       try {
-        if (!await _ensureOpen(store, openState)) {
-          throw _cacheInfoOpenFailure(_lastOpenFailure);
-        }
+        await _ensureOpen(store, openState);
       } on CacheOperationException {
         rethrow;
       } catch (error, stackTrace) {
@@ -1321,23 +1340,20 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// Joins the library's initial open, or opens after a failed attempt.
   /// Explicit purge opens use [_connect] directly because each one has its own
   /// matching close.
-  Future<bool> _ensureOpen(
+  Future<void> _ensureOpen(
     CacheInfoRepository store,
     _IndexOpenState openState,
   ) {
-    if (openState.connections > 0) return Future.value(true);
+    if (openState.connections > 0) return Future.value();
     final existing = openState.opening;
     if (existing != null) return existing;
     final attempt = _connect(store);
-    openState.opening = attempt;
-    void settle() {
-      if (identical(openState.opening, attempt)) openState.opening = null;
-    }
+    openState.setOpening(attempt);
 
     unawaited(
       attempt.then<void>(
-        (_) => settle(),
-        onError: (Object _, StackTrace _) => settle(),
+        (_) => openState.clearOpening(attempt),
+        onError: (Object _, StackTrace _) => openState.clearOpening(attempt),
       ),
     );
     return attempt;
@@ -1353,9 +1369,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// on the next request.
   Future<void> openOrThrow() async {
     try {
-      if (!await _connect(await _store)) {
-        throw _cacheInfoOpenFailure(_lastOpenFailure);
-      }
+      await _connect(await _store);
     } on CacheOperationException {
       rethrow;
     } catch (error, stackTrace) {
@@ -1371,18 +1385,12 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> open() async {
     try {
       final store = await _store;
-      final opened = _connected
-          ? await _connect(store)
-          : await _ensureOpen(store, _readyStore!.openState);
-      final failure = _lastOpenFailure;
-      if (!opened && failure != null) {
-        logCacheFailure(
-          'cache index not opened',
-          error: failure,
-          stackTrace: failure.stackTrace,
-        );
+      if (_connected) {
+        await _connect(store);
+      } else {
+        await _ensureOpen(store, _readyStore!.openState);
       }
-      return opened;
+      return true;
     } catch (e, stackTrace) {
       logCacheFailure(
         'cache index not opened',
@@ -1436,12 +1444,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   @override
   Future<bool> close() async {
     final store = await _store;
-    final closed = await store.close();
     final openState = _readyStore?.openState;
-    if (openState != null && openState.connections > 0) {
-      openState.connections--;
-      if (openState.connections == 0) openState.ready = null;
-    }
+    final closed = openState != null && openState.connections > 0
+        ? await openState.release(store.close)
+        : await store.close();
     await _restrictIndex();
     return closed;
   }
@@ -1642,6 +1648,11 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
 CacheInfoRepository trackCacheInfoRepositoryForTesting(
   CacheInfoRepository delegate,
 ) => _TrackedCacheInfoRepository(delegate);
+
+/// Creates the owner-only index repository used to exercise concurrent opens.
+@visibleForTesting
+CacheInfoRepository ownerOnlyCacheInfoRepositoryForTesting(String namespace) =>
+    _OwnerOnlyCacheInfoRepository(namespace);
 
 class _TrackedRepositoryFailure {
   _TrackedRepositoryFailure(this.error, this.stackTrace);
@@ -2483,10 +2494,18 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
   Future<void> _releaseAfterDelegateDone() async {
     final state = _state;
     if (state case _LifecycleSinkOpening(:final future)) {
+      io.IOSink? sink;
       try {
-        await (await future).done;
-      } catch (error, stackTrace) {
-        _logDelegateFailure(error, stackTrace);
+        sink = await future;
+      } catch (_) {
+        // The owner-only setup failure was already logged by `ready`.
+      }
+      if (sink != null && _state is _LifecycleSinkOpen) {
+        try {
+          await sink.done;
+        } catch (error, stackTrace) {
+          _logDelegateFailure(error, stackTrace);
+        }
       }
     } else if (state case _LifecycleSinkOpen(:final sink)) {
       try {
@@ -2702,12 +2721,35 @@ final class _PreparedCacheNamespace {
     await _directory.delete(recursive: recursive);
   }
 
-  file.File childFile(String name) => _directory.childFile(name);
+  _CacheDeleteTarget childFileForDeletion(String name) =>
+      _CacheDeleteTarget(_directory.childFile(name));
 
-  Stream<file.FileSystemEntity> list({
+  Stream<_CacheDeleteTarget> filesForDeletion({
     bool recursive = false,
     bool followLinks = true,
-  }) => _directory.list(recursive: recursive, followLinks: followLinks);
+  }) async* {
+    await for (final entry in _directory.list(
+      recursive: recursive,
+      followLinks: followLinks,
+    )) {
+      if (entry is file.File) yield _CacheDeleteTarget(entry);
+    }
+  }
+}
+
+/// A purge handle exposes deletion operations without a writer or open method.
+final class _CacheDeleteTarget {
+  _CacheDeleteTarget(this._target);
+
+  final file.File _target;
+
+  String get path => _target.path;
+
+  Future<bool> exists() => _target.exists();
+
+  Future<void> delete() async {
+    await _target.delete();
+  }
 }
 
 class _AccountDirectoryFileSystem implements FileSystem {
