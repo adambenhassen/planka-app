@@ -119,11 +119,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeSignInBlocked =>
-      'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.';
+      'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions. On Linux, inspect and repair the rollback.<key> file in ~/.planka_app/ before restarting Planka.';
 
   @override
   String get noticeExpiredAccountPruningFailed =>
       'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.';
+
+  @override
+  String get noticeExpiredAccountSelectionFailed =>
+      'Planka signed you out after the session expired but could not clear the saved current account. Check profile storage before restarting Planka.';
 
   @override
   String get loginSubtitle => 'Sign in to your server';

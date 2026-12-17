@@ -1158,8 +1158,13 @@ void main() {
   );
 
   test(
-    'a failed expired current-id delete reports persistence failure after pruning',
+    'a failed expired current-id delete reports selection failure separately',
     () async {
+      final logged = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+      addTearDown(() => debugPrint = previousDebugPrint);
+
       final server = await HttpServer.bind('127.0.0.1', 0);
       server.listen((request) {
         request.response.statusCode = 401;
@@ -1213,7 +1218,24 @@ void main() {
       expect(files.data['currentAccountId'], accountC.id);
       expect(
         container.read(keyringFallbackNoticeProvider),
-        contains(KeyringFallbackNotice.expiredAccountPruningFailed),
+        contains(KeyringFallbackNotice.expiredAccountSelectionFailed),
+      );
+      expect(
+        container.read(keyringFallbackNoticeProvider),
+        isNot(contains(KeyringFallbackNotice.expiredAccountPruningFailed)),
+      );
+      expect(
+        logged.join('\n'),
+        contains(
+          'CurrentAccountNotifier expired-account selection failed: '
+          'FileSystemException',
+        ),
+      );
+      expect(
+        logged.join('\n'),
+        isNot(
+          contains('CurrentAccountNotifier expired-account pruning failed'),
+        ),
       );
 
       keyring.reachable = true;

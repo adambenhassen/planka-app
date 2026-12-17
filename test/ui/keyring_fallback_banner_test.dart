@@ -164,7 +164,36 @@ void main() {
     final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
     expect(find.text(l10n.noticeSignInBlocked), findsOneWidget);
     expect(find.textContaining('restart Planka'), findsOneWidget);
+    expect(find.textContaining('rollback.<key>'), findsOneWidget);
   });
+
+  testWidgets(
+    'expired account selection failures have a distinct recovery notice',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(KeyringFallbackNotice.expiredAccountSelectionFailed);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: KeyringFallbackBanner(child: const Scaffold()),
+          ),
+        ),
+      );
+
+      final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
+      expect(
+        find.text(l10n.noticeExpiredAccountSelectionFailed),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('profile and saved account failures explain how to recover', (
     tester,

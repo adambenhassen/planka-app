@@ -298,10 +298,10 @@ abstract class AppLocalizations {
   /// **'Some saved profile data could not be verified. Sign in again to restore access.'**
   String get noticeCorruptProfileData;
 
-  /// Banner and error message explaining that unverified removal or current-account state blocks sign-in for this launch and how to recover
+  /// Banner and error message explaining that unverified removal, current-account state or a malformed rollback.<key> file blocks sign-in for this launch and how to recover
   ///
   /// In en, this message translates to:
-  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.'**
+  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions. On Linux, inspect and repair the rollback.<key> file in ~/.planka_app/ before restarting Planka.'**
   String get noticeSignInBlocked;
 
   /// Persistent banner explaining that an expired account could not be removed from partial Linux profile storage
@@ -309,6 +309,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.'**
   String get noticeExpiredAccountPruningFailed;
+
+  /// Persistent banner explaining that Planka signed out after an expired session but could not clear the saved current account
+  ///
+  /// In en, this message translates to:
+  /// **'Planka signed you out after the session expired but could not clear the saved current account. Check profile storage before restarting Planka.'**
+  String get noticeExpiredAccountSelectionFailed;
 
   /// Subtitle under the app name on the login screen
   ///

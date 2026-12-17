@@ -476,22 +476,32 @@ class CurrentAccountNotifier extends Notifier<Account?> {
                 ref.read(authExpiredProvider.notifier).expire(expected),
           );
         } on PlatformException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on MissingPluginException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on FileSystemException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on ProcessException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on AppAlreadyOpenException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on AccountStorageUnavailableException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         } on CorruptProfileStateException catch (error) {
-          _reportPruningFailure(error);
+          _reportExpiredAccountSelectionFailure(error);
         }
       }
     });
+  }
+
+  void _reportExpiredAccountSelectionFailure(Object error) {
+    debugPrint(
+      'CurrentAccountNotifier expired-account selection failed: '
+      '${_expiryStorageFailureKind(error)}',
+    );
+    ref
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.expiredAccountSelectionFailed);
   }
 
   void _reportPruningFailure(Object error) {

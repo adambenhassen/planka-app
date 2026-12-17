@@ -140,13 +140,17 @@
   "@noticeCorruptProfileData": {
     "description": "Persistent banner explaining that an unreadable saved account list is replaced during sign-in after a recovery copy is saved"
   },
-  "noticeSignInBlocked": "Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions, then restart Planka.",
+  "noticeSignInBlocked": "Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions. On Linux, inspect and repair the rollback.<key> file in ~/.planka_app/ before restarting Planka.",
   "@noticeSignInBlocked": {
-    "description": "Banner and error message explaining that unverified removal or current-account state blocks sign-in for this launch and how to recover"
+    "description": "Banner and error message explaining that unverified removal, current-account state or a malformed rollback.<key> file blocks sign-in for this launch and how to recover"
   },
   "noticeExpiredAccountPruningFailed": "Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.",
   "@noticeExpiredAccountPruningFailed": {
     "description": "Persistent banner explaining that an expired account could not be removed from partial Linux profile storage"
+  },
+  "noticeExpiredAccountSelectionFailed": "Planka signed you out after the session expired but could not clear the saved current account. Check profile storage before restarting Planka.",
+  "@noticeExpiredAccountSelectionFailed": {
+    "description": "Persistent banner explaining that Planka signed out after an expired session but could not clear the saved current account"
   },
 
   "loginSubtitle": "Sign in to your server",

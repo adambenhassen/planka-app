@@ -32,6 +32,7 @@ abstract interface class TemporaryFileCleaner implements SecureKeyValueStore {
 enum KeyringFallbackNotice {
   usingFileStorage(0),
   expiredAccountPruningFailed(1),
+  expiredAccountSelectionFailed(1),
   profileStorageUnavailable(2),
   savedAccountsUnavailable(3),
   corruptProfileData(4),
