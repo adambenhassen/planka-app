@@ -387,29 +387,29 @@ void main() {
     );
   });
 
-  test('a group-writable support ancestor selects a private fallback', () async {
+  test('group-writable support uses the default fallback', () async {
     if (!Platform.isLinux) return;
     final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))
       ..createSync();
-    await Process.run('chmod', ['775', home.path]);
+    await Process.run('chmod', ['755', home.path]);
     final dataHome = Directory(p.join(home.path, '.local', 'share'))
       ..createSync(recursive: true);
     await Process.run('chmod', ['775', dataHome.path]);
-    final fallback = Directory(p.join(pathFixtures.path, 'private-fallback'));
     final realPlatform = cachePlatformName;
     final realDataHome = linuxXdgDataHomePath;
+    final realHome = homeDirectory;
     final realFallback = cacheFallbackDirectory;
     addTearDown(() {
       cachePlatformName = realPlatform;
       linuxXdgDataHomePath = realDataHome;
+      homeDirectory = realHome;
       cacheFallbackDirectory = realFallback;
     });
     TestWidgetsFlutterBinding.ensureInitialized();
     cachePlatformName = () => 'linux';
     linuxXdgDataHomePath = () => dataHome.path;
-    cacheFallbackDirectory = (appName) async => Directory(
-      p.join(fallback.path, appName),
-    );
+    homeDirectory = () => home.path;
+    cacheFallbackDirectory = defaultFallbackDirectory;
     const channel = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -425,12 +425,12 @@ void main() {
 
     final location = await resolveCacheSupportLocation();
 
-    expect(
-      await location.matchesPath(
-        p.join(fallback.path, 'app.planka.planka_app'),
-      ),
-      isTrue,
+    final fallbackPath = p.join(
+      home.path,
+      '.cache',
+      'app.planka.planka_app',
     );
+    expect(await location.matchesPath(fallbackPath), isTrue);
     expect(providerCalls, 0);
   });
 
@@ -453,7 +453,7 @@ void main() {
     expect(chmods, 0);
   });
 
-  test('the fallback is the data directory under HOME', () async {
+  test('the fallback directory is under HOME', () async {
     // Not under the system temporary directory, which is shared on Linux.
     final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');
     final realHome = homeDirectory;
@@ -467,7 +467,10 @@ void main() {
 
     final fallback = await cacheFallbackDirectory('planka');
 
-    expect(fallback.path, p.join(home, '.local', 'share', 'planka'));
+    final expectedPath = cachePlatformName() == 'linux'
+        ? p.join(home, '.cache', 'planka')
+        : p.join(home, '.local', 'share', 'planka');
+    expect(fallback.path, expectedPath);
   });
 
   test('the fallback fails without a home directory', () async {
@@ -731,7 +734,10 @@ void main() {
     test('a fallback reached through a symlinked ancestor is refused', () async {
       if (!posix) return;
       final home = Directory(p.join(privateRoot.path, 'home'))..createSync();
-      Link(p.join(home.path, '.local')).createSync('/tmp');
+      final privateCacheParent = cachePlatformName() == 'linux'
+          ? '.cache'
+          : '.local';
+      Link(p.join(home.path, privateCacheParent)).createSync('/tmp');
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
       addTearDown(() {

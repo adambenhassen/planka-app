@@ -158,18 +158,24 @@ Future<Directory> prepareCacheSupportDirectory() async {
 /// Resolves the private fallback for [appName]. Replaced in tests so they do
 /// not write into the real home directory.
 Future<Directory> Function(String appName) cacheFallbackDirectory =
-    _userDataDirectory;
+    _userCacheDirectory;
 
 /// The home directory the fallback is built from. Replaced in tests, which
 /// cannot change the process environment.
 String? Function() homeDirectory = () => Platform.environment['HOME'];
 
-Future<Directory> _userDataDirectory(String appName) async {
+/// Keeps Linux's fallback outside the default XDG data home, which may be
+/// group-writable and unsafe to use for owner-only caches.
+Future<Directory> _userCacheDirectory(String appName) async {
   final home = homeDirectory();
   if (home == null || home.isEmpty) {
     throw CachePermissionException('No home directory for the cache fallback');
   }
-  final directory = Directory(p.join(home, '.local', 'share', appName));
+  final directory = Directory(
+    cachePlatformName() == 'linux'
+        ? p.join(home, '.cache', appName)
+        : p.join(home, '.local', 'share', appName),
+  );
   if (await isSharedTemporaryLocation(directory.path)) {
     throw CachePermissionException(
       'Cache fallback ${redactDiagnostic(directory.path)} is in a shared '
