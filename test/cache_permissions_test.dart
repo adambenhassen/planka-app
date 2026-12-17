@@ -939,7 +939,7 @@ void main() {
 
         await prepareCacheSupportDirectory();
 
-        expect(statBatchSizes, [1, 1, 64, 64, 2, 1, 1, 64, 64, 2]);
+        expect(statBatchSizes, [1, 1, 64, 64, 2, 1, 1, 1, 64, 64, 2]);
         expect(
           Directory(
             p.join(fallback.path, 'envelope_cache', 'account-a'),

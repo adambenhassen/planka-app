@@ -2089,11 +2089,20 @@ void main() {
       cacheSharedTemporaryRoots = () => [sharedDataHome.path];
       cacheFallbackDirectory = (appName) async => fallback;
       final uid = (await Process.run('id', ['-u'])).stdout as String;
-      var statCalls = 0;
+      final statPaths = <String>[];
       cacheOwnershipProcess = (executable, arguments) async {
         if (executable == 'id') return ProcessResult(0, 0, uid, '');
-        statCalls++;
-        return ProcessResult(0, 1, '', 'stat denied');
+        final paths = arguments.skip(3).toList();
+        statPaths.addAll(paths);
+        if (paths.contains(p.join(support.path, 'envelope_cache'))) {
+          return ProcessResult(0, 1, '', 'stat denied');
+        }
+        return ProcessResult(
+          0,
+          0,
+          List.filled(paths.length, uid.trim()).join('\n'),
+          '',
+        );
       };
 
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -2111,12 +2120,16 @@ void main() {
         prepareCacheSupportDirectory(),
         throwsA(isA<CachePermissionException>()),
       );
-      expect(statCalls, 1);
+      expect(
+        statPaths,
+        contains(p.join(support.path, 'envelope_cache')),
+      );
       expect(oldImage.existsSync(), isTrue);
 
       await purgeLegacyLinuxImageCache();
 
-      expect(statCalls, 1);
+      expect(statPaths, contains(oldNamespace.path));
+      expect(statPaths, contains(oldImage.path));
       expect(oldImage.existsSync(), isFalse);
       expect(oldNamespace.existsSync(), isFalse);
     },
