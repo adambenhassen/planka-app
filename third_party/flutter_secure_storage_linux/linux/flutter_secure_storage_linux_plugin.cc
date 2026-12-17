@@ -1,6 +1,7 @@
 #include "include/flutter_secure_storage_linux/flutter_secure_storage_linux_plugin.h"
 #include "include/Secret.hpp"
 #include "include/json.hpp"
+#include "include/keyring_value.hpp"
 #include "include/keyring_worker.hpp"
 
 #include <cstring>
@@ -63,6 +64,7 @@ void run_keyring_operation(gpointer data, gpointer user_data) {
       }
     } else if (task->method == "readAll") {
       task->map_result = keyring.readFromKeyring(cancellable);
+      validate_keyring_values(task->map_result);
       task->result_type = ResultType::map;
     } else if (task->method == "delete") {
       keyring.deleteItem(task->key.c_str(), cancellable);

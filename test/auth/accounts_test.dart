@@ -1916,6 +1916,19 @@ void main() {
       );
       expect(output, isNot(contains('private marker restore detail')));
       expect(output, isNot(contains('private account restore detail')));
+      expect(
+        container.read(keyringFallbackNoticeProvider),
+        contains(KeyringFallbackNotice.profileStorageUnavailable),
+      );
+      final persistedAccounts = await store.load();
+      expect(
+        container
+            .read(accountsProvider)
+            .requireValue
+            .map((savedAccount) => savedAccount.id)
+            .toList(),
+        persistedAccounts.map((savedAccount) => savedAccount.id).toList(),
+      );
     },
   );
 

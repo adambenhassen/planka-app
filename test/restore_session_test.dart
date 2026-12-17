@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planka_app/auth/accounts.dart';
+import 'package:planka_app/auth/auth_providers.dart';
 import 'package:planka_app/main.dart';
 import 'package:planka_app/ui/error_handling.dart';
 
@@ -15,12 +17,14 @@ void main() {
     final finishRestore = Completer<void>();
 
     await tester.pumpWidget(
-      StartupRestoreGate(
-        restore: () async {
-          restoreStarted.complete();
-          await finishRestore.future;
-        },
-        app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+      ProviderScope(
+        child: StartupRestoreGate(
+          restore: () async {
+            restoreStarted.complete();
+            await finishRestore.future;
+          },
+          app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+        ),
       ),
     );
 
@@ -37,9 +41,11 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(
-      StartupRestoreGate(
-        restore: () async => throw const AppAlreadyOpenException(),
-        app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+      ProviderScope(
+        child: StartupRestoreGate(
+          restore: () async => throw const AppAlreadyOpenException(),
+          app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+        ),
       ),
     );
 
@@ -51,6 +57,31 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Ready'), findsNothing);
+  });
+
+  testWidgets('corrupt profile restore blocks sign-in and shows its notice', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: StartupRestoreGate(
+          restore: () async => throw const CorruptProfileStateException(),
+          app: const MaterialApp(home: Scaffold(body: Text('Ready'))),
+        ),
+      ),
+    );
+
+    await tester.pumpAndSettle();
+    expect(find.text('Ready'), findsOneWidget);
+    expect(container.read(signInBlockedProvider), isTrue);
+    expect(
+      container.read(keyringFallbackNoticeProvider),
+      contains(KeyringFallbackNotice.signInBlocked),
+    );
   });
 
   test('a successful restore starts the app with no startup error', () async {
@@ -65,12 +96,12 @@ void main() {
     expect(error, isA<AppAlreadyOpenException>());
   });
 
-  test('corrupt profile data starts the app so the user can sign in', () async {
+  test('corrupt profile data is returned for startup recovery handling', () async {
     final error = await restoreSession(
       () async => throw const CorruptProfileStateException(),
     );
 
-    expect(error, isNull);
+    expect(error, isA<CorruptProfileStateException>());
   });
 
   test('corrupt profile restore logs only the exception type', () async {

@@ -27,4 +27,15 @@ inline KeyringValue decode_keyring_value(const nlohmann::json& root,
   return {true, entry->get<std::string>()};
 }
 
+inline void validate_keyring_values(const nlohmann::json& values) {
+  if (!values.is_object()) {
+    throw std::runtime_error("keyring data is not an object");
+  }
+  for (const auto& entry : values.items()) {
+    if (!entry.value().is_string()) {
+      throw std::runtime_error("keyring value is not a string");
+    }
+  }
+}
+
 #endif  // FLUTTER_SECURE_STORAGE_LINUX_KEYRING_VALUE_H_

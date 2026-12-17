@@ -164,7 +164,9 @@ void main() {
     final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold)));
     expect(find.text(l10n.noticeSignInBlocked), findsOneWidget);
     expect(find.textContaining('restart Planka'), findsOneWidget);
-    expect(find.textContaining('rollback.<key>'), findsOneWidget);
+    expect(find.textContaining('system keyring'), findsOneWidget);
+    expect(find.textContaining('profile folder permissions'), findsOneWidget);
+    expect(find.textContaining('rollback.<key>'), findsNothing);
   });
 
   testWidgets(

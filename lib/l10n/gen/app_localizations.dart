@@ -298,10 +298,10 @@ abstract class AppLocalizations {
   /// **'Some saved profile data could not be verified. Sign in again to restore access.'**
   String get noticeCorruptProfileData;
 
-  /// Banner and error message explaining that unverified removal, current-account state or a malformed rollback.<key> file blocks sign-in for this launch and how to recover
+  /// Banner and error message explaining that unverified profile data blocks sign-in for this launch and how to recover
   ///
   /// In en, this message translates to:
-  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile file permissions. On Linux, inspect and repair the rollback.<key> file in ~/.planka_app/, then restart Planka.'**
+  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile folder permissions, then restart Planka.'**
   String get noticeSignInBlocked;
 
   /// Persistent banner explaining that an expired account could not be removed from partial Linux profile storage

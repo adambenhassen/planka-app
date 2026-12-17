@@ -338,6 +338,9 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
             'CurrentAccountNotifier account removal marker restore failed: '
             '${_expiryStorageFailureKind(markerError)}',
           );
+          ref
+              .read(keyringFallbackNoticeProvider.notifier)
+              .report(KeyringFallbackNotice.profileStorageUnavailable);
         }
         if (accountListSaved) {
           try {
@@ -347,6 +350,23 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
               'CurrentAccountNotifier account removal account list restore failed: '
               '${_expiryStorageFailureKind(restoreError)}',
             );
+            ref
+                .read(keyringFallbackNoticeProvider.notifier)
+                .report(KeyringFallbackNotice.profileStorageUnavailable);
+            try {
+              state = AsyncData(await store.load());
+            } on CorruptProfileStateException catch (stateError, stackTrace) {
+              _handleProfileStateException(ref, stateError);
+              state = stateError.blocksSignIn
+                  ? AsyncError<List<Account>>(stateError, stackTrace)
+                  : const AsyncData<List<Account>>([]);
+            } catch (stateError, stackTrace) {
+              debugPrint(
+                'CurrentAccountNotifier account removal account list reload '
+                'failed: ${_expiryStorageFailureKind(stateError)}',
+              );
+              state = AsyncError<List<Account>>(stateError, stackTrace);
+            }
           }
         }
         throw CachePurgeException('account', e, s);

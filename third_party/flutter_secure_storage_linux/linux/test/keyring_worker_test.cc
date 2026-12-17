@@ -242,6 +242,19 @@ void test_keyring_decoder_distinguishes_missing_empty_and_wrong_type() {
   g_assert_not_reached();
 }
 
+void test_read_all_rejects_non_string_values_as_storage_errors() {
+  const nlohmann::json values{{"valid", "token"}, {"invalid", 7}};
+  try {
+    validate_keyring_values(values);
+  } catch (const std::runtime_error& error) {
+    const KeyringStorageError mapped = map_storage_exception(error);
+    g_assert_cmpstr(mapped.code.c_str(), ==, "StorageError");
+    g_assert_cmpstr(mapped.message.c_str(), ==, "Keyring operation failed");
+    return;
+  }
+  g_assert_not_reached();
+}
+
 void test_schema_name_stays_stable_after_label_registration() {
   SecretStorage storage;
   storage.setLabel("app.planka.planka_app/FlutterSecureStorage");
@@ -300,6 +313,9 @@ int main(int argc, char** argv) {
   g_test_add_func(
       "/keyring_worker/decoder_distinguishes_missing_empty_and_wrong_type",
       test_keyring_decoder_distinguishes_missing_empty_and_wrong_type);
+  g_test_add_func(
+      "/keyring_worker/read_all_rejects_non_string_values_as_storage_errors",
+      test_read_all_rejects_non_string_values_as_storage_errors);
   g_test_add_func(
       "/keyring_worker/schema_name_stays_stable_after_label_registration",
       test_schema_name_stays_stable_after_label_registration);

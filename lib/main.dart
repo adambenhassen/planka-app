@@ -36,7 +36,7 @@ void main() {
 
 /// Paints a loading frame before [restore] calls the keyring, then opens the
 /// app or its existing startup error screen when session recovery completes.
-class StartupRestoreGate extends StatefulWidget {
+class StartupRestoreGate extends ConsumerStatefulWidget {
   const StartupRestoreGate({
     super.key,
     required this.restore,
@@ -47,10 +47,10 @@ class StartupRestoreGate extends StatefulWidget {
   final Widget app;
 
   @override
-  State<StartupRestoreGate> createState() => _StartupRestoreGateState();
+  ConsumerState<StartupRestoreGate> createState() => _StartupRestoreGateState();
 }
 
-class _StartupRestoreGateState extends State<StartupRestoreGate> {
+class _StartupRestoreGateState extends ConsumerState<StartupRestoreGate> {
   Object? _startupError;
   var _restored = false;
 
@@ -66,6 +66,23 @@ class _StartupRestoreGateState extends State<StartupRestoreGate> {
   Future<void> _restore() async {
     final error = await restoreSession(widget.restore);
     if (!mounted) return;
+    if (error is CorruptProfileStateException) {
+      if (error.blocksSignIn) {
+        ref.read(signInBlockedProvider.notifier).block();
+      }
+      ref
+          .read(keyringFallbackNoticeProvider.notifier)
+          .report(
+            error.blocksSignIn
+                ? KeyringFallbackNotice.signInBlocked
+                : KeyringFallbackNotice.corruptProfileData,
+          );
+      setState(() {
+        _startupError = null;
+        _restored = true;
+      });
+      return;
+    }
     setState(() {
       _startupError = error;
       _restored = true;
@@ -92,9 +109,9 @@ class _StartupLoadingApp extends StatelessWidget {
   );
 }
 
-/// Runs [restore] and returns the error that keeps the app on the startup error
-/// screen, or null when the session is restored or the user should sign in.
-/// Corrupt profile data fails closed and starts the app without a session.
+/// Runs [restore] and returns the error that the startup gate must handle, or
+/// null when the session is restored. Corrupt profile data is returned so the
+/// gate can report the recovery notice and start without a session.
 /// [AppAlreadyOpenException] is returned directly because another instance
 /// holds this profile. Other failures are logged with a redacted error and
 /// stack, then returned as a safe generic startup error.
@@ -105,10 +122,8 @@ Future<Object?> restoreSession(Future<void> Function() restore) async {
   } on AppAlreadyOpenException catch (error) {
     return error;
   } on CorruptProfileStateException catch (error) {
-    // No saved account is safe to open. Start normally with no current account
-    // so the router takes the user to sign-in for recovery.
     debugPrint('Session restore failed (${error.runtimeType})');
-    return null;
+    return error;
   } on Object catch (error, stack) {
     final path = error is FileSystemException ? error.path : null;
     final file = path == null || path.isEmpty ? 'unknown' : p.basename(path);
