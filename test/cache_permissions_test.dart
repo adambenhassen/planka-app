@@ -846,6 +846,66 @@ void main() {
     });
 
     test(
+      'shared cache migration batches ownership checks for board files',
+      () async {
+        if (!posix) return;
+        const fileCount = 130;
+        final bucket = Directory(
+          p.join(shared.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        for (var index = 0; index < fileCount; index++) {
+          File(
+            p.join(bucket.path, 'board-$index.json'),
+          ).writeAsStringSync('{}');
+        }
+
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => shared.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(p.join(privateRoot.path, 'private-batched'));
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        final realOwnershipProcess = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+        const uid = '12345';
+        final statBatchSizes = <int>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') return ProcessResult(0, 0, uid, '');
+          final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+          final pathCount = arguments.length - firstPathArgument;
+          statBatchSizes.add(pathCount);
+          return ProcessResult(
+            0,
+            0,
+            List.filled(pathCount, uid).join('\n'),
+            '',
+          );
+        };
+
+        await prepareCacheSupportDirectory();
+
+        expect(statBatchSizes, [64, 64, 2]);
+        expect(
+          Directory(
+            p.join(fallback.path, 'envelope_cache', 'account-a'),
+          ).listSync().whereType<File>(),
+          hasLength(fileCount),
+        );
+        expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
       'a leaf symlink into shared storage migrates legacy board data',
       () async {
         if (!posix) return;

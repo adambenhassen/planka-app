@@ -656,6 +656,10 @@ Future<void> _createRestrictedDirectory(String path) async {
 /// The files that the current user owns. Dart does not expose an owner, so
 /// `stat` reports it. A failed check is unknown, not unowned, so callers keep
 /// the legacy root for a later retry.
+// Keep each ownership subprocess bounded by path count and argument size.
+const _ownershipBatchSize = 64;
+const _ownershipBatchMaxPathBytes = 32 * 1024;
+
 Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
   final owned = <String>{};
   if (paths.isEmpty) return owned;
@@ -684,10 +688,36 @@ Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
     );
     return null;
   }
-  for (final path in paths) {
-    final arguments = cachePlatformName() == 'macos'
-        ? ['-f', '%u', path]
-        : ['-c', '%u', '--', path];
+
+  final isMacOS = cachePlatformName() == 'macos';
+  var batchStart = 0;
+  while (batchStart < paths.length) {
+    var batchEnd = batchStart;
+    var batchPathBytes = 0;
+    while (batchEnd < paths.length &&
+        batchEnd - batchStart < _ownershipBatchSize) {
+      final pathBytes = utf8.encode(paths[batchEnd]).length;
+      if (pathBytes > _ownershipBatchMaxPathBytes) {
+        logCacheFailure(
+          'legacy cache ownership check failed',
+          error: StateError(
+            'cache ownership path exceeds the stat batch limit',
+          ),
+          stackTrace: StackTrace.current,
+        );
+        return null;
+      }
+      if (batchEnd > batchStart &&
+          batchPathBytes + pathBytes > _ownershipBatchMaxPathBytes) {
+        break;
+      }
+      batchPathBytes += pathBytes;
+      batchEnd++;
+    }
+    final batch = paths.sublist(batchStart, batchEnd);
+    final arguments = isMacOS
+        ? ['-f', '%u', ...batch]
+        : ['-c', '%u', '--', ...batch];
     final ProcessResult stat;
     try {
       stat = await cacheOwnershipProcess('stat', arguments);
@@ -703,18 +733,22 @@ Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
       _logOwnershipProcessFailure('stat', arguments, stat);
       return null;
     }
-    final owner = (stat.stdout as String).trim();
-    if (!RegExp(r'^\d+$').hasMatch(owner)) {
+    final owners = const LineSplitter().convert(stat.stdout as String);
+    final hasInvalidOwner = owners.any(
+      (owner) => !RegExp(r'^\d+$').hasMatch(owner),
+    );
+    if (owners.length != batch.length || hasInvalidOwner) {
       logCacheFailure(
         'legacy cache ownership check failed',
-        error: StateError('stat returned an invalid user id'),
+        error: StateError('stat returned an invalid owner list'),
         stackTrace: StackTrace.current,
       );
       return null;
     }
-    if (owner == uid) {
-      owned.add(path);
+    for (var index = 0; index < batch.length; index++) {
+      if (owners[index] == uid) owned.add(batch[index]);
     }
+    batchStart = batchEnd;
   }
   return owned;
 }
