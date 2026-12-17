@@ -58,7 +58,9 @@ screen_is_sign_in() {
 
 screen_is_already_open() {
   capture_window_text "$1" second || return 1
-  grep -qi 'already open for this profile' <<<"$OCR_TEXT"
+  # Sparse OCR can split the centered notice into separate text blocks.
+  grep -qi 'already' <<<"$OCR_TEXT" &&
+    grep -qi 'this profile' <<<"$OCR_TEXT"
 }
 
 FIRST_WINDOW=
