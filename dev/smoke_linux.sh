@@ -38,7 +38,7 @@ window_for_pid() {
 capture_window_text() {
   local window_id=$1 name=$2
   xdotool windowraise "$window_id" 2>>"$TOOLS_LOG" || return 1
-  import -window root "$WORK/$name-screen.png" 2>>"$TOOLS_LOG" ||
+  import -window "$window_id" "$WORK/$name-screen.png" 2>>"$TOOLS_LOG" ||
     return 1
   convert "$WORK/$name-screen.png" -colorspace Gray -resize 200% \
     "$WORK/$name-ocr.png" ||
