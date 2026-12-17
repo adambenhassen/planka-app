@@ -2550,33 +2550,6 @@ void main() {
       const account = 'https://planka.example#location-resolution';
       const imageUrl = 'https://planka.example/attachments/7/cover.png';
       final key = plankaImageCacheKey(account, imageUrl);
-      final namespace = p.join(
-        support.path,
-        'planka-images-${sha256.convert(utf8.encode(account))}',
-      );
-      final seedRepository = JsonCacheInfoRepository.withFile(
-        File(indexPath),
-      );
-      final seedCache = AccountImageCacheManager(
-        lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => support,
-        createRepository: (_) => seedRepository,
-        fileService: _RecordingFileService(),
-      );
-      addTearDown(seedCache.dispose);
-      await seedCache.forAccount(account).getSingleFile(imageUrl, key: key);
-      final cacheObject = await seedRepository.get(key);
-      expect(cacheObject, isNotNull);
-      await seedCache.dispose();
-
-      expect(p.isAbsolute(cacheObject!.relativePath), isFalse);
-      final relativeFile = File(cacheObject.relativePath);
-      expect(relativeFile.existsSync(), isFalse);
-      relativeFile.writeAsStringSync('wrong working-directory file');
-      addTearDown(() async {
-        if (await relativeFile.exists()) await relativeFile.delete();
-      });
-
       final resolutionError = CachePermissionException(
         'Image cache location cannot be resolved',
       );
@@ -2586,29 +2559,38 @@ void main() {
         () => failBasePath,
         resolutionError,
       );
-      final previousObserver = permissionCheckObserver;
-      addTearDown(() => permissionCheckObserver = previousObserver);
-      permissionCheckObserver = (path) {
-        previousObserver(path);
-        if (path == namespace) failBasePath = true;
-      };
+      final seedRepository = JsonCacheInfoRepository.withFile(
+        File(indexPath),
+      );
       final fileService = _RecordingFileService();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
         cacheBaseDirectory: () async => failingSupport,
-        createRepository: (_) => JsonCacheInfoRepository.withFile(
-          File(indexPath),
-        ),
+        createRepository: (_) => seedRepository,
         fileService: fileService,
       );
       addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      await handle.getSingleFile(imageUrl, key: key);
+      final cacheObject = await seedRepository.get(key);
+      expect(cacheObject, isNotNull);
 
-      final cached = await cache.forAccount(account).getFileFromCache(
-        key,
-        ignoreMemCache: true,
+      expect(p.isAbsolute(cacheObject!.relativePath), isFalse);
+      final relativeFile = File(cacheObject.relativePath);
+      expect(relativeFile.existsSync(), isFalse);
+      relativeFile.writeAsStringSync('wrong working-directory file');
+      addTearDown(() async {
+        if (await relativeFile.exists()) await relativeFile.delete();
+      });
+
+      failBasePath = true;
+      final cached = await handle.getFileFromMemory(key);
+      expect(cached, isNotNull);
+      await expectLater(
+        () async => await cached!.file.readAsString(),
+        throwsA(isA<CachePermissionException>()),
       );
-      expect(cached, isNull);
-      expect(fileService.requests, 0);
+      expect(fileService.requests, 1);
     },
   );
 
