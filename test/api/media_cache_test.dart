@@ -527,10 +527,14 @@ class _FilesystemPhases {
 }
 
 class _PhasedFileSystem extends file.ForwardingFileSystem {
-  _PhasedFileSystem(this.phases) : super(local.LocalFileSystem());
+  _PhasedFileSystem(this.phases, {this.failFirstDirectoryCreateAt})
+    : super(local.LocalFileSystem());
 
   final _FilesystemPhases phases;
+  final String? failFirstDirectoryCreateAt;
   var armed = false;
+  var directoryCreateAttempts = 0;
+  var failedFirstDirectoryCreate = false;
 
   bool isMediaPath(String path) => path.contains('planka-images-');
 
@@ -574,6 +578,18 @@ class _PhasedDirectory
 
   @override
   fs.Link wrapLink(io.Link delegate) => _fileSystem.link(delegate.path);
+
+  @override
+  Future<fs.Directory> create({bool recursive = false}) async {
+    if (path == _fileSystem.failFirstDirectoryCreateAt) {
+      _fileSystem.directoryCreateAttempts++;
+      if (!_fileSystem.failedFirstDirectoryCreate) {
+        _fileSystem.failedFirstDirectoryCreate = true;
+        throw FileSystemException('temporary directory create failure', path);
+      }
+    }
+    return super.create(recursive: recursive);
+  }
 
   @override
   fs.Directory childDirectory(String basename) =>
@@ -2563,6 +2579,50 @@ void main() {
     );
 
     expect(legacyChmodAttempts, 1);
+  });
+
+  test('a transient namespace create failure is retried', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_retry_namespace_create');
+    addTearDown(() => root.delete(recursive: true));
+    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'android';
+    final fileSystem = _PhasedFileSystem(
+      _FilesystemPhases(),
+      failFirstDirectoryCreateAt: root.path,
+    );
+    final cache = AccountImageCacheManager(
+      lifecycle: AccountCacheLifecycle(),
+      cacheBaseDirectory: () async => root,
+      createRepository: (name) => JsonCacheInfoRepository.withFile(
+        File(p.join(metadata.path, '$name.json')),
+      ),
+      fileSystem: fileSystem,
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
+    const account = 'https://planka.example#retry-namespace-create';
+    final firstUrl = 'https://planka.example/attachments/1/retry.png';
+
+    await expectLater(
+      cache.forAccount(account).getSingleFile(
+        firstUrl,
+        key: plankaImageCacheKey(account, firstUrl),
+      ),
+      throwsA(isA<CacheOperationException>()),
+    );
+    expect(fileSystem.directoryCreateAttempts, 1);
+
+    final secondUrl = 'https://planka.example/attachments/2/retry.png';
+    final recovered = await cache.forAccount(account).getSingleFile(
+      secondUrl,
+      key: plankaImageCacheKey(account, secondUrl),
+    );
+
+    expect(recovered.readAsStringSync(), 'media');
+    expect(fileSystem.directoryCreateAttempts, 2);
   });
 
   test(
