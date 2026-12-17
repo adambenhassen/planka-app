@@ -2543,7 +2543,13 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
             throw AccountCacheClosedException();
           }
           _lease.ensureOpen();
-          final sink = _openDelegate();
+          final io.IOSink sink;
+          try {
+            sink = _openDelegate();
+          } catch (error, stackTrace) {
+            _logDelegateFailure(error, stackTrace);
+            rethrow;
+          }
           _state = _LifecycleSinkOpen(sink);
           return sink;
         });
@@ -2559,8 +2565,7 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
       try {
         sink = await future;
       } catch (error, stackTrace) {
-        // `ready` logs setup failures; this also records delegate-open errors
-        // that happen after setup has succeeded.
+        // Keep failures visible even when the owner sink is the only observer.
         _logDelegateFailure(error, stackTrace);
       }
       if (sink != null && _state is _LifecycleSinkOpen) {

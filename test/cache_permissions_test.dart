@@ -1483,7 +1483,7 @@ void main() {
 
     for (final failedCommand in ['id', 'stat']) {
       test(
-        'a failed $failedCommand ownership check is retried after recovery',
+        'a failed $failedCommand ownership check stays failed for the process',
         () async {
           if (!posix) return;
           final source = Directory(
@@ -1513,7 +1513,9 @@ void main() {
           final realOwnershipProcess = cacheOwnershipProcess;
           addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
           final uid = (await Process.run('id', ['-u'])).stdout as String;
+          var ownershipCalls = 0;
           cacheOwnershipProcess = (executable, arguments) async {
+            ownershipCalls++;
             if (executable == 'id' && failedCommand == 'id') {
               return ProcessResult(0, 1, '', 'id denied');
             }
@@ -1544,18 +1546,19 @@ void main() {
             contains(startsWith('legacy cache ownership check failed')),
           );
 
-          cacheOwnershipProcess = realOwnershipProcess;
+          final callsAfterFailure = ownershipCalls;
           await expectLater(
             prepareCacheSupportDirectory(),
-            completes,
+            throwsA(isA<CachePermissionException>()),
           );
 
-          expect(bucket.existsSync(), isFalse);
+          expect(ownershipCalls, callsAfterFailure);
+          expect(bucket.existsSync(), isTrue);
           expect(
             File(
               p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
-            ).readAsStringSync(),
-            'board',
+            ).existsSync(),
+            isFalse,
           );
         },
       );

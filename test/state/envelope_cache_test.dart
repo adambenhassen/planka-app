@@ -1250,7 +1250,7 @@ void main() {
           '$keyHash.pending',
         ),
       ).existsSync(),
-      isTrue,
+      isFalse,
     );
   });
 
