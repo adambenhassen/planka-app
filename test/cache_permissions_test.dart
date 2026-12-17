@@ -964,6 +964,9 @@ void main() {
         final board = File(p.join(boardRoot.path, 'account-a', 'board.json'))
           ..createSync(recursive: true);
         board.writeAsStringSync('offline');
+        final resolvedBoardRoot = await resolveCacheLocationPath(
+          boardRoot.path,
+        );
 
         final realFallback = cacheFallbackDirectory;
         addTearDown(() => cacheFallbackDirectory = realFallback);
@@ -1001,7 +1004,7 @@ void main() {
               paths
                   .map(
                     (path) =>
-                        p.equals(path, boardRoot.path) ? foreignUid : uid,
+                        p.equals(path, resolvedBoardRoot) ? foreignUid : uid,
                   )
                   .join('\n'),
               '',
@@ -1022,7 +1025,7 @@ void main() {
           throwsA(isA<CachePermissionException>()),
         );
 
-        expect(checkedPaths, [boardRoot.path]);
+        expect(checkedPaths, [resolvedBoardRoot]);
         expect(board.readAsStringSync(), 'offline');
         expect(
           File(
@@ -1248,6 +1251,7 @@ void main() {
         )..createSync();
         final image = File(p.join(images.path, 'image.bin'))
           ..writeAsStringSync('keep');
+        final resolvedImagesPath = await resolveCacheLocationPath(images.path);
 
         final realFallback = cacheFallbackDirectory;
         addTearDown(() => cacheFallbackDirectory = realFallback);
@@ -1283,7 +1287,10 @@ void main() {
               0,
               0,
               paths
-                  .map((path) => p.equals(path, images.path) ? foreignUid : uid)
+                  .map(
+                    (path) =>
+                        p.equals(path, resolvedImagesPath) ? foreignUid : uid,
+                  )
                   .join('\n'),
               '',
             );
@@ -1303,7 +1310,7 @@ void main() {
         expect(resolved.path, fallback.path);
         expect(images.existsSync(), isTrue);
         expect(image.readAsStringSync(), 'keep');
-        expect(checkedPaths, [images.path]);
+        expect(checkedPaths, [resolvedImagesPath]);
         expect(
           messages,
           contains(startsWith('legacy image cache entry not removed')),
