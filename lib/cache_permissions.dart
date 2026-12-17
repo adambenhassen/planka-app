@@ -328,7 +328,7 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
 /// Moves the cache an earlier build left in the shared support directory [from]
 /// into [to]. A symlink at [from] is resolved only when its target is also in
 /// shared temporary storage. Invalidation roots move before envelopes; every
-/// source file must be owned by the current user, and marker files are verified
+/// source entry must be owned by the current user; marker files are verified
 /// before their source roots are removed. Only valid image cache names are
 /// deleted, and links are never followed.
 ///
@@ -487,7 +487,7 @@ bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
 
 /// Replaced in tests to model a legacy image entry that cannot be removed.
 Future<void> Function(String path) legacySharedCacheEntryDelete =
-    _removeWithoutFollowing;
+    deleteOwnedLegacyCacheEntry;
 
 Future<bool> _moveBoardRoot(
   String rootPath,
@@ -499,19 +499,58 @@ Future<bool> _moveBoardRoot(
   final files = <String>[];
   String? unsupportedEntry;
   final links = <String>[];
-  await for (final entry in Directory(
-    rootPath,
-  ).list(recursive: true, followLinks: false)) {
-    if (entry is Directory) {
-      directories.add(entry.path);
-    } else if (entry is File) {
-      files.add(entry.path);
-    } else if (entry is Link) {
-      links.add(entry.path);
-    } else {
-      unsupportedEntry ??= entry.path;
-    }
+  final rootOwnership = await _entriesOwnedByCurrentUser([rootPath]);
+  if (rootOwnership == null || !rootOwnership.contains(rootPath)) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      rootOwnership == null
+          ? 'directory ownership could not be verified'
+          : 'directory is not owned by the current user',
+      entryPath: rootPath,
+    );
+    return false;
   }
+
+  Future<bool> collectOwnedEntries(String directoryPath) async {
+    final entries = await Directory(
+      directoryPath,
+    ).list(followLinks: false).toList();
+    final paths = entries.map((entry) => entry.path).toList();
+    final owned = await _entriesOwnedByCurrentUser(paths);
+    if (owned == null) {
+      _logSharedBoardRootRejection(
+        rootPath,
+        'entry ownership could not be verified',
+        entryPath: directoryPath,
+      );
+      return false;
+    }
+    for (final entry in entries) {
+      if (!owned.contains(entry.path)) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'entry is not owned by the current user',
+          entryPath: entry.path,
+        );
+        return false;
+      }
+    }
+    for (final entry in entries) {
+      if (entry is Directory) {
+        directories.add(entry.path);
+        if (!await collectOwnedEntries(entry.path)) return false;
+      } else if (entry is File) {
+        files.add(entry.path);
+      } else if (entry is Link) {
+        links.add(entry.path);
+      } else {
+        unsupportedEntry ??= entry.path;
+      }
+    }
+    return true;
+  }
+
+  if (!await collectOwnedEntries(rootPath)) return false;
   if (unsupportedEntry != null) {
     _logSharedBoardRootRejection(
       rootPath,
@@ -529,24 +568,17 @@ Future<bool> _moveBoardRoot(
     return false;
   }
   for (final link in links) {
-    await _removeWithoutFollowing(link);
-  }
-  final owned = await _filesOwnedByCurrentUser(files);
-  if (owned == null) {
-    _logSharedBoardRootRejection(
-      rootPath,
-      'file ownership could not be verified',
-    );
-    return false;
-  }
-  if (owned.length != files.length) {
-    final rejectedFile = files.firstWhere((path) => !owned.contains(path));
-    _logSharedBoardRootRejection(
-      rootPath,
-      'file is not owned by the current user',
-      entryPath: rejectedFile,
-    );
-    return false;
+    try {
+      await deleteOwnedLegacyCacheEntry(link);
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'shared cache link not removed '
+        'root=${redactDiagnostic(rootPath)} entry=${redactDiagnostic(link)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
   }
   final destination = p.join(to.path, p.basename(rootPath));
   await _createRestrictedDirectory(destination);
@@ -557,7 +589,6 @@ Future<bool> _moveBoardRoot(
     );
   }
   for (final file in files) {
-    if (!owned.contains(file)) continue;
     final target = p.join(destination, p.relative(file, from: rootPath));
     final targetType = await FileSystemEntity.type(target, followLinks: false);
     if (targetType != FileSystemEntityType.notFound) {
@@ -590,7 +621,17 @@ Future<bool> _moveBoardRoot(
       return false;
     }
   }
-  await Directory(rootPath).delete(recursive: true);
+  try {
+    await deleteOwnedLegacyCacheEntry(rootPath);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'shared cache source not removed '
+      'root=${redactDiagnostic(rootPath)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
   if (await Directory(rootPath).exists()) {
     _logSharedBoardRootRejection(rootPath, 'source root remains after move');
     return false;
@@ -693,37 +734,9 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
 Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
-  if (type == FileSystemEntityType.link) {
-    await Link(path).delete();
+  if (sharedSource) {
+    await deleteOwnedLegacyCacheEntry(path);
   } else {
-    final files = <String>[];
-    if (type == FileSystemEntityType.directory) {
-      await for (final entry in Directory(
-        path,
-      ).list(recursive: true, followLinks: false)) {
-        if (entry is File) {
-          files.add(entry.path);
-        } else if (entry is! Directory) {
-          throw FileSystemException(
-            'Unsupported cache purge entry',
-            entry.path,
-          );
-        }
-      }
-    } else if (type == FileSystemEntityType.file) {
-      files.add(path);
-    } else {
-      throw FileSystemException('Unsupported cache purge target', path);
-    }
-    if (sharedSource && files.isNotEmpty) {
-      final owned = await _filesOwnedByCurrentUser(files);
-      if (owned == null || owned.length != files.length) {
-        throw FileSystemException(
-          'Cache purge ownership could not be verified',
-          path,
-        );
-      }
-    }
     await _removeWithoutFollowing(path);
   }
   if (await FileSystemEntity.type(path, followLinks: false) !=
@@ -737,14 +750,14 @@ Future<void> _createRestrictedDirectory(String path) async {
   await restrictCacheDirectory(path);
 }
 
-/// The files that the current user owns. Dart does not expose an owner, so
+/// The entries that the current user owns. Dart does not expose an owner, so
 /// `stat` reports it. A failed check is unknown, not unowned, so callers keep
 /// the legacy root for a later retry.
 // Keep each ownership subprocess bounded by path count and argument size.
 const _ownershipBatchSize = 64;
 const _ownershipBatchMaxPathBytes = 32 * 1024;
 
-Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
+Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
   final owned = <String>{};
   if (paths.isEmpty) return owned;
   final idArguments = ['-u'];
@@ -835,6 +848,125 @@ Future<Set<String>?> _filesOwnedByCurrentUser(List<String> paths) async {
     batchStart = batchEnd;
   }
   return owned;
+}
+
+/// Deletes a legacy cache entry only when each node is owned by this user.
+/// Directories are checked before listing them, and each set of children is
+/// checked before recursing, so shared temporary roots are never walked through
+/// another user's directory.
+Future<void> deleteOwnedLegacyCacheEntry(String path) =>
+    _deleteOwnedLegacyCacheEntry(path);
+
+Future<void> _deleteOwnedLegacyCacheEntry(
+  String path, {
+  bool ownershipVerified = false,
+  FileSystemEntityType? expectedType,
+}) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if ((!ownershipVerified || (expectedType != null && type != expectedType)) &&
+      type != FileSystemEntityType.directory) {
+    final owned = await _entriesOwnedByCurrentUser([path]);
+    if (owned == null || !owned.contains(path)) {
+      _logLegacyCacheEntryRejection(
+        path,
+        owned == null
+            ? 'ownership could not be verified'
+            : 'entry is not owned by the current user',
+      );
+      throw FileSystemException(
+        'Legacy cache entry ownership was not verified',
+        path,
+      );
+    }
+  }
+
+  switch (type) {
+    case FileSystemEntityType.link:
+      await Link(path).delete();
+    case FileSystemEntityType.file:
+      await File(path).delete();
+    case FileSystemEntityType.directory:
+      final ownedDirectory = await _entriesOwnedByCurrentUser([path]);
+      if (ownedDirectory == null || !ownedDirectory.contains(path)) {
+        _logLegacyCacheEntryRejection(
+          path,
+          ownedDirectory == null
+              ? 'directory ownership could not be verified'
+              : 'directory is not owned by the current user',
+        );
+        throw FileSystemException(
+          'Legacy cache directory ownership was not verified',
+          path,
+        );
+      }
+      final children = await Directory(path).list(followLinks: false).toList();
+      final childPaths = children.map((child) => child.path).toList();
+      final ownedChildren = await _entriesOwnedByCurrentUser(childPaths);
+      if (ownedChildren == null) {
+        _logLegacyCacheEntryRejection(
+          path,
+          'child ownership could not be verified',
+        );
+        throw FileSystemException(
+          'Legacy cache child ownership was not verified',
+          path,
+        );
+      }
+      Object? firstFailure;
+      StackTrace? firstFailureStack;
+      for (final child in children) {
+        if (!ownedChildren.contains(child.path)) {
+          _logLegacyCacheEntryRejection(
+            child.path,
+            'entry is not owned by the current user',
+          );
+          firstFailure ??= FileSystemException(
+            'Legacy cache entry is not owned by the current user',
+            child.path,
+          );
+          firstFailureStack ??= StackTrace.current;
+          continue;
+        }
+        try {
+          await _deleteOwnedLegacyCacheEntry(
+            child.path,
+            ownershipVerified: true,
+            expectedType: switch (child) {
+              Directory() => FileSystemEntityType.directory,
+              File() => FileSystemEntityType.file,
+              Link() => FileSystemEntityType.link,
+              _ => null,
+            },
+          );
+        } catch (error, stackTrace) {
+          firstFailure ??= error;
+          firstFailureStack ??= stackTrace;
+        }
+      }
+      if (firstFailure != null) {
+        Error.throwWithStackTrace(
+          firstFailure,
+          firstFailureStack ?? StackTrace.current,
+        );
+      }
+      await Directory(path).delete();
+    default:
+      _logLegacyCacheEntryRejection(path, 'unsupported filesystem entry');
+      throw FileSystemException('Unsupported legacy cache entry', path);
+  }
+
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    throw FileSystemException('Legacy cache entry remains', path);
+  }
+}
+
+void _logLegacyCacheEntryRejection(String path, String reason) {
+  logCacheFailure(
+    'legacy cache entry not removed '
+    'path=${redactDiagnostic(path)} reason=$reason',
+  );
 }
 
 void _logOwnershipProcessFailure(

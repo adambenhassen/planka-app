@@ -404,13 +404,7 @@ Future<void> Function(FileSystemEntity entry) legacyEntryDelete =
     _deleteLegacyEntry;
 
 Future<void> _deleteLegacyEntry(FileSystemEntity entry) async {
-  if (entry is Link) {
-    await entry.delete();
-  } else if (entry is Directory) {
-    await entry.delete(recursive: true);
-  } else if (entry is File) {
-    await entry.delete();
-  }
+  await deleteOwnedLegacyCacheEntry(entry.path);
 }
 
 /// Deletes image caches that earlier Linux builds wrote under [temporary].

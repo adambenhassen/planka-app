@@ -1662,6 +1662,7 @@ void main() {
   });
 
   test('legacy image caches in the temporary directory are deleted', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
     final tmp = await Directory.systemTemp.createTemp('media_legacy_tmp');
     addTearDown(() => tmp.delete(recursive: true));
     final sha = sha256.convert(utf8.encode('https://planka.example#legacy'));
@@ -1684,6 +1685,65 @@ void main() {
     );
     expect(File(p.join(victim.path, 'keep.txt')).existsSync(), isTrue);
   });
+
+  test(
+    'a foreign-owned legacy image root is logged and left untouched',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      final tmp = await Directory.systemTemp.createTemp(
+        'media_legacy_foreign',
+      );
+      addTearDown(() => tmp.delete(recursive: true));
+      final legacy = Directory(
+        p.join(tmp.path, 'planka-images-${'f' * 64}'),
+      )..createSync();
+      final nested = Directory(p.join(legacy.path, 'nested'))..createSync();
+      final image = File(p.join(nested.path, 'image.bin'))
+        ..writeAsStringSync('keep');
+
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() => cacheOwnershipProcess = realOwnership);
+      final uid =
+          (await Process.run('id', ['-u'])).stdout.toString().trim();
+      final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+      final checkedPaths = <String>[];
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') {
+          return ProcessResult(0, 0, '$uid\n', '');
+        }
+        if (executable == 'stat') {
+          final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+          final paths = arguments.skip(firstPathArgument).toList();
+          checkedPaths.addAll(paths);
+          return ProcessResult(
+            0,
+            0,
+            paths
+                .map((path) => p.equals(path, legacy.path) ? foreignUid : uid)
+                .join('\n'),
+            '',
+          );
+        }
+        return realOwnership(executable, arguments);
+      };
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = realDebugPrint);
+
+      await expectLater(
+        removeLegacyImageCache(tmp),
+        throwsA(isA<CachePurgeException>()),
+      );
+
+      expect(legacy.existsSync(), isTrue);
+      expect(image.readAsStringSync(), 'keep');
+      expect(checkedPaths, [legacy.path]);
+      expect(messages, contains(startsWith('legacy cache entry not removed')));
+    },
+  );
 
   test(
     'the legacy permission walk leaves a marker so later launches skip it',

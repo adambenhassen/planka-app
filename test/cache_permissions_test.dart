@@ -939,7 +939,7 @@ void main() {
 
         await prepareCacheSupportDirectory();
 
-        expect(statBatchSizes, [64, 64, 2]);
+        expect(statBatchSizes, [1, 1, 64, 64, 2, 1, 1, 64, 64, 2]);
         expect(
           Directory(
             p.join(fallback.path, 'envelope_cache', 'account-a'),
@@ -947,6 +947,102 @@ void main() {
           hasLength(fileCount),
         );
         expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'shared board migration leaves a foreign-owned root untouched',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final supportSource = Directory(
+          p.join(shared.path, 'foreign-board-source'),
+        )..createSync();
+        final boardRoot = Directory(
+          p.join(supportSource.path, 'envelope_cache'),
+        )..createSync();
+        final board = File(p.join(boardRoot.path, 'account-a', 'board.json'))
+          ..createSync(recursive: true);
+        board.writeAsStringSync('offline');
+
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-foreign-board'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? supportSource.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final realOwnership = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnership);
+        final uid =
+            (await Process.run('id', ['-u'])).stdout.toString().trim();
+        final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+        final checkedPaths = <String>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') {
+            return ProcessResult(0, 0, '$uid\n', '');
+          }
+          if (executable == 'stat') {
+            final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+            final paths = arguments.skip(firstPathArgument).toList();
+            checkedPaths.addAll(paths);
+            return ProcessResult(
+              0,
+              0,
+              paths
+                  .map(
+                    (path) =>
+                        p.equals(path, boardRoot.path) ? foreignUid : uid,
+                  )
+                  .join('\n'),
+              '',
+            );
+          }
+          return realOwnership(executable, arguments);
+        };
+
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = realDebugPrint);
+
+        await expectLater(
+          prepareCacheSupportDirectory(),
+          throwsA(isA<CachePermissionException>()),
+        );
+
+        expect(checkedPaths, [boardRoot.path]);
+        expect(board.readAsStringSync(), 'offline');
+        expect(
+          File(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              'account-a',
+              'board.json',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(
+          messages.any(
+            (message) => message.contains(
+              'directory is not owned by the current user',
+            ),
+          ),
+          isTrue,
+        );
       },
     );
 
@@ -1135,6 +1231,83 @@ void main() {
           'app.planka.planka_app',
           'app.planka.planka_app',
         ]);
+      },
+    );
+
+    test(
+      'shared migration leaves a foreign-owned legacy image root untouched',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final supportSource = Directory(
+          p.join(shared.path, 'foreign-image-source'),
+        )..createSync();
+        final imageHash = List.filled(64, 'c').join();
+        final images = Directory(
+          p.join(supportSource.path, 'planka-images-$imageHash'),
+        )..createSync();
+        final image = File(p.join(images.path, 'image.bin'))
+          ..writeAsStringSync('keep');
+
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-foreign-image'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? supportSource.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final realOwnership = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnership);
+        final uid =
+            (await Process.run('id', ['-u'])).stdout.toString().trim();
+        final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+        final checkedPaths = <String>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') {
+            return ProcessResult(0, 0, '$uid\n', '');
+          }
+          if (executable == 'stat') {
+            final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+            final paths = arguments.skip(firstPathArgument).toList();
+            checkedPaths.addAll(paths);
+            return ProcessResult(
+              0,
+              0,
+              paths
+                  .map((path) => p.equals(path, images.path) ? foreignUid : uid)
+                  .join('\n'),
+              '',
+            );
+          }
+          return realOwnership(executable, arguments);
+        };
+
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = realDebugPrint);
+
+        final resolved = await prepareCacheSupportDirectory();
+
+        expect(resolved.path, fallback.path);
+        expect(images.existsSync(), isTrue);
+        expect(image.readAsStringSync(), 'keep');
+        expect(checkedPaths, [images.path]);
+        expect(
+          messages,
+          contains(startsWith('legacy image cache entry not removed')),
+        );
       },
     );
 
