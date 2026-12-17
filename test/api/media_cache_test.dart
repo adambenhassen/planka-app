@@ -2603,10 +2603,11 @@ void main() {
       );
       addTearDown(cache.dispose);
 
-      await expectLater(
-        cache.forAccount(account).getSingleFile(imageUrl, key: key),
-        throwsA(isA<CacheOperationException>()),
+      final cached = await cache.forAccount(account).getFileFromCache(
+        key,
+        ignoreMemCache: true,
       );
+      expect(cached, isNull);
       expect(fileService.requests, 0);
     },
   );

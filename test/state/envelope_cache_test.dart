@@ -1059,7 +1059,7 @@ void main() {
   );
 
   test(
-    'a failed shared migration is attempted once across repeated reads',
+    'a failed shared migration retries after recovery',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -1089,12 +1089,10 @@ void main() {
       final realFallback = cacheFallbackDirectory;
       final realOwnership = cacheOwnershipProcess;
       final realSharedRoots = cacheSharedTemporaryRoots;
-      final realObserver = permissionCheckObserver;
       addTearDown(() {
         cacheFallbackDirectory = realFallback;
         cacheOwnershipProcess = realOwnership;
         cacheSharedTemporaryRoots = realSharedRoots;
-        permissionCheckObserver = realObserver;
       });
       cacheSharedTemporaryRoots = () => [sharedRoot.path];
       cacheFallbackDirectory = (appName) async => fallback;
@@ -1103,10 +1101,6 @@ void main() {
         ownershipCalls++;
         if (executable == 'id') return ProcessResult(0, 0, '12345', '');
         return ProcessResult(0, 1, '', 'stat denied');
-      };
-      var fallbackChecks = 0;
-      permissionCheckObserver = (path) {
-        if (path == fallback.path) fallbackChecks++;
       };
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
@@ -1125,21 +1119,32 @@ void main() {
       addTearDown(() => debugPrint = previousDebugPrint);
       final reader = EnvelopeCache(lifecycle: AccountCacheLifecycle());
 
-      for (var index = 0; index < 5; index++) {
-        expect(await reader.get('$key-$index'), isNull);
-      }
-
-      expect(ownershipCalls, 2);
-      expect(fallbackChecks, 1);
+      expect(await reader.get(key), isNull);
+      expect(ownershipCalls, greaterThan(0));
       final migrationFailures = messages.where(
         (message) => message.startsWith('shared cache migration incomplete'),
       );
       expect(migrationFailures, hasLength(1));
       expect(migrationFailures.single, contains(shared.path));
+      expect(File(p.join(bucket.path, 'legacy.json')).existsSync(), isTrue);
+
+      cacheOwnershipProcess = realOwnership;
+      expect(await reader.get('$key-retry'), isNull);
+      expect(
+        File(
+          p.join(
+            fallback.path,
+            'envelope_cache',
+            'account-${sha256.convert(utf8.encode(account))}',
+            'legacy.json',
+          ),
+        ).existsSync(),
+        isTrue,
+      );
     },
   );
 
-  test('failed marker migration is memoized', () async {
+  test('a failed marker migration retries after recovery', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#marker-migration-gate';
@@ -1222,10 +1227,7 @@ void main() {
     );
 
     cacheOwnershipProcess = realOwnership;
-    final recovered = EnvelopeCache(lifecycle: AccountCacheLifecycle());
-    expect(await recovered.get(key), isNull);
-    expect(board.existsSync(), isTrue);
-    expect(pending.existsSync(), isTrue);
+    expect(await firstRead.get(key), isNull);
     expect(
       File(
         p.join(
@@ -1235,7 +1237,7 @@ void main() {
           '$keyHash.json',
         ),
       ).existsSync(),
-      isFalse,
+      isTrue,
     );
     expect(
       File(
@@ -1246,7 +1248,7 @@ void main() {
           '$keyHash.pending',
         ),
       ).existsSync(),
-      isFalse,
+      isTrue,
     );
   });
 
