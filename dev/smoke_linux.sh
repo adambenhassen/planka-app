@@ -140,7 +140,17 @@ if ! screen_is_already_open "$SECOND_WINDOW"; then
   exit 1
 fi
 
-if ! screen_is_sign_in "$FIRST_WINDOW"; then
+# Raising the first window can return before GTK repaints its exposed surface.
+FIRST_STAYS_ON_SIGN_IN=false
+for _ in $(seq 1 5); do
+  if screen_is_sign_in "$FIRST_WINDOW"; then
+    FIRST_STAYS_ON_SIGN_IN=true
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$FIRST_STAYS_ON_SIGN_IN" != true ]]; then
   echo "first window left sign-in after the second instance started; screen text:"
   cat "$WORK/first-ocr.txt" 2>/dev/null || true
   cat "$LOG"
