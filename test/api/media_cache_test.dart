@@ -541,6 +541,7 @@ class _FilesystemPhases {
   final flush = _FilePhase();
   final close = _FilePhase();
   final closeFinished = Completer<void>();
+  var failDelegateOpen = false;
 }
 
 class _PhasedFileSystem extends file.ForwardingFileSystem {
@@ -665,6 +666,11 @@ class _PhasedFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     io.FileMode mode = io.FileMode.write,
     Encoding encoding = utf8,
   }) {
+    if (_fileSystem.armed &&
+        _fileSystem.isMediaPath(path) &&
+        _fileSystem.phases.failDelegateOpen) {
+      throw FileSystemException('delegate open failed', path);
+    }
     final sink = delegate.openWrite(mode: mode, encoding: encoding);
     if (!_fileSystem.armed || !_fileSystem.isMediaPath(path)) return sink;
     return io.IOSink(
@@ -2668,7 +2674,7 @@ void main() {
   );
 
   test(
-    'a failed namespace walk is retried and recovers on the next request',
+    'a failed namespace walk stays memoized across requests',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2698,13 +2704,11 @@ void main() {
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
       var legacyChmodAttempts = 0;
-      var denyChmod = true;
       chmodProcess = (executable, arguments) async {
-        if (denyChmod && arguments.contains(legacyFile.path)) {
+        if (arguments.contains(legacyFile.path)) {
           legacyChmodAttempts++;
           return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
         }
-        if (arguments.contains(legacyFile.path)) legacyChmodAttempts++;
         return realChmod(executable, arguments);
       };
 
@@ -2718,17 +2722,19 @@ void main() {
       );
       expect(legacyChmodAttempts, 1);
 
-      denyChmod = false;
       final secondUrl = 'https://planka.example/attachments/2/cover.png';
-      final recovered = await firstCache.forAccount(account).getSingleFile(
-        secondUrl,
-        key: plankaImageCacheKey(account, secondUrl),
+      await expectLater(
+        firstCache.forAccount(account).getSingleFile(
+          secondUrl,
+          key: plankaImageCacheKey(account, secondUrl),
+        ),
+        throwsA(isA<CacheOperationException>()),
       );
 
-      expect(legacyChmodAttempts, 2);
+      expect(legacyChmodAttempts, 1);
       expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
-      expect(FileStat.statSync(legacyFile.path).mode & 0x1FF, 0x180);
-      expect(File(recovered.path).existsSync(), isTrue);
+      expect(FileStat.statSync(legacyFile.path).mode & 0x1FF, 0x1A4);
+      expect(File(p.join(namespace.path, '.owner-only')).existsSync(), isFalse);
     },
   );
 
@@ -3681,6 +3687,55 @@ void main() {
       expect(partials, hasLength(1));
       expect(partials.single.lengthSync(), greaterThan(0));
       expect(FileStat.statSync(partials.single.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
+    'a delegate open failure is logged when the owner sink settles',
+    () async {
+      const account = 'https://planka.example#delegate-open-failure';
+      const imageUrl = 'https://planka.example/media/delegate-open.png';
+      final root = await Directory.systemTemp.createTemp('media_delegate_open');
+      addTearDown(() => root.delete(recursive: true));
+      final phases = _FilesystemPhases();
+      final fileSystem = _PhasedFileSystem(phases);
+      final cache = AccountImageCacheManager(
+        directory: root,
+        fileSystem: fileSystem,
+        lifecycle: AccountCacheLifecycle(),
+      );
+      addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      final key = plankaImageCacheKey(account, imageUrl);
+      await handle.putFile(
+        imageUrl,
+        Uint8List.fromList('cached'.codeUnits),
+        key: key,
+      );
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = realDebugPrint);
+      fileSystem.armed = true;
+      phases.failDelegateOpen = true;
+
+      final cached = await handle.getFileFromCache(key, ignoreMemCache: true);
+      final sink = cached!.file.openWrite();
+      sink.write('replacement');
+      await expectLater(
+        sink.close(),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(
+        messages.where(
+          (message) =>
+              message.startsWith('cache delegate reported a failed write'),
+        ),
+        isNotEmpty,
+      );
     },
   );
 

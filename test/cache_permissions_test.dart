@@ -387,6 +387,67 @@ void main() {
     );
   });
 
+  test('legacy board purge logs every failed entry', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const account = 'https://planka.example#board-purge-logging';
+    final support = Directory(
+      p.join(pathFixtures.path, 'shared-root', 'board-purge-support'),
+    )..createSync(recursive: true);
+    final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+      ..createSync();
+    final bucket = Directory(
+      p.join(
+        boardRoot.path,
+        'account-${sha256.convert(utf8.encode(account))}',
+      ),
+    )..createSync();
+    final legacyKey = '$account-projects';
+    final encodedKey = base64Url.encode(utf8.encode(legacyKey));
+    final legacyFile = File(p.join(boardRoot.path, '$encodedKey.json'))
+      ..writeAsStringSync('{}');
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'linux';
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? support.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await resolveCacheSupportLocation();
+
+    final realDelete = legacySharedCacheEntryDelete;
+    addTearDown(() => legacySharedCacheEntryDelete = realDelete);
+    legacySharedCacheEntryDelete = (path) async {
+      if (p.equals(path, bucket.path) || p.equals(path, legacyFile.path)) {
+        throw FileSystemException('delete denied', path);
+      }
+      await realDelete(path);
+    };
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = realDebugPrint);
+
+    await expectLater(
+      purgeLegacyBoardCache(account),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    final failures = messages.where(
+      (message) => message.startsWith('legacy board cache entry not removed'),
+    );
+    expect(failures, hasLength(2));
+    expect(failures.join('\n'), contains(bucket.path));
+    expect(failures.join('\n'), contains(legacyFile.path));
+  });
+
   test('group-writable support uses the default fallback', () async {
     if (!Platform.isLinux) return;
     final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))

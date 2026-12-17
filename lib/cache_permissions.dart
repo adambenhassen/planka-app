@@ -32,7 +32,10 @@ String Function() cachePlatformName = () => Platform.operatingSystem;
 /// A resolved cache directory and any one-time preparation it requires.
 /// Callers can access its path only after [prepare] completes.
 class CacheSupportLocation {
-  CacheSupportLocation(Directory directory)
+  factory CacheSupportLocation.forTestOverride(Directory directory) =>
+      CacheSupportLocation._withoutPreparation(directory);
+
+  CacheSupportLocation._withoutPreparation(Directory directory)
     : _directory = directory,
       _prepare = null;
 
@@ -80,7 +83,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     resolvedSupport.path,
   );
   if (!supportOriginIsShared && !supportTargetIsShared) {
-    return CacheSupportLocation(resolvedSupport);
+    return CacheSupportLocation._withoutPreparation(resolvedSupport);
   }
   _legacySharedSupportDirectories.add(resolvedSupport.path);
   final fallback = await cacheFallbackDirectory(_linuxApplicationId);
@@ -148,6 +151,11 @@ Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
 /// The prepared application support directory every cache lives under.
 Future<Directory> cacheSupportDirectory() async =>
     (await resolveCacheSupportLocation()).prepare();
+
+/// Resolves the platform temporary directory for image caches that do not use
+/// the application support directory.
+Future<CacheSupportLocation> resolveTemporaryCacheLocation() async =>
+    CacheSupportLocation._withoutPreparation(await getTemporaryDirectory());
 
 /// Resolves the support location and completes its one-time cache migration.
 Future<Directory> prepareCacheSupportDirectory() async {
@@ -309,19 +317,13 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
         error: StateError('Shared cache migration was incomplete'),
         stackTrace: StackTrace.current,
       );
-      throw CachePermissionException(
-        'Shared cache migration could not verify all cache entries',
+      throw CacheSupportMigrationException(
         cause: RedactedCacheCause(
           StateError('Shared cache migration was incomplete'),
           StackTrace.current,
         ),
       );
     }
-  }).catchError((Object error, StackTrace stackTrace) {
-    if (identical(_sharedSupportMigrations[key], migration)) {
-      _sharedSupportMigrations.remove(key);
-    }
-    Error.throwWithStackTrace(error, stackTrace);
   });
   _sharedSupportMigrations[key] = migration;
   return migration;
@@ -480,7 +482,7 @@ bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
     (type == FileSystemEntityType.link &&
         _legacyImageNamespace.hasMatch(name));
 
-/// Replaced in tests to model a legacy image entry that cannot be removed.
+/// Replaced in tests to model an unremovable legacy shared cache entry.
 Future<void> Function(String path) legacySharedCacheEntryDelete =
     deleteOwnedLegacyCacheEntry;
 
@@ -693,6 +695,7 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           } catch (error, stackTrace) {
             firstFailure ??= error;
             firstFailureStack ??= stackTrace;
+            _logLegacyBoardCachePurgeFailure(target, error, stackTrace);
           }
         }
         if (rootName != _envelopeBoardRoot) continue;
@@ -710,12 +713,14 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           } catch (error, stackTrace) {
             firstFailure ??= error;
             firstFailureStack ??= stackTrace;
+            _logLegacyBoardCachePurgeFailure(entry.path, error, stackTrace);
           }
         }
       }
     } catch (error, stackTrace) {
       firstFailure ??= error;
       firstFailureStack ??= stackTrace;
+      _logLegacyBoardCachePurgeFailure(base, error, stackTrace);
     }
   }
   if (firstFailure != null) {
@@ -726,11 +731,23 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
   }
 }
 
+void _logLegacyBoardCachePurgeFailure(
+  String path,
+  Object error,
+  StackTrace stackTrace,
+) {
+  logCacheFailure(
+    'legacy board cache entry not removed at ${redactDiagnostic(path)}',
+    error: error,
+    stackTrace: stackTrace,
+  );
+}
+
 Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
   if (sharedSource) {
-    await deleteOwnedLegacyCacheEntry(path);
+    await legacySharedCacheEntryDelete(path);
   } else {
     await _removeWithoutFollowing(path);
   }
@@ -1012,6 +1029,14 @@ class CachePermissionException implements Exception {
   String toString() => cause == null
       ? 'CachePermissionException: $message'
       : 'CachePermissionException: $message ($cause)';
+}
+
+class CacheSupportMigrationException extends CachePermissionException {
+  CacheSupportMigrationException({RedactedCacheCause? cause})
+    : super(
+        'Shared cache migration could not verify all cache entries',
+        cause: cause,
+      );
 }
 
 const _ownerDirectoryMode = 0x1C0; // 0700

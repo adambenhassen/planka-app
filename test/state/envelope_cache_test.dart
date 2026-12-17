@@ -424,7 +424,7 @@ void main() {
     );
   });
 
-  test('a failed legacy root sweep is retried on the next access', () async {
+  test('a failed legacy root sweep is not repeated on later access', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     final root = Directory('${dir.path}/envelope_cache')..createSync();
     final bucket = Directory('${root.path}/unscoped')..createSync();
@@ -444,15 +444,11 @@ void main() {
     };
     addTearDown(() => permissionCheckObserver = previousObserver);
     var failedChmods = 0;
-    var denyChmod = true;
     final previousChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
       if (arguments.contains(legacy.path)) {
         failedChmods++;
-        if (denyChmod) {
-          denyChmod = false;
-          return ProcessResult(0, 1, '', 'chmod denied');
-        }
+        return ProcessResult(0, 1, '', 'chmod denied');
       }
       return previousChmod(executable, arguments);
     };
@@ -463,10 +459,10 @@ void main() {
     expect(await cache.get('failed-sweep-retry'), isNull);
     expect(await cache.get('failed-sweep-after-retry'), isNull);
 
-    expect(rootWalks, 2);
-    expect(failedChmods, 2);
-    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
-    expect(File('${root.path}/.owner-only').existsSync(), isTrue);
+    expect(rootWalks, 1);
+    expect(failedChmods, 1);
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4);
+    expect(File('${root.path}/.owner-only').existsSync(), isFalse);
     final sweepFailures = messages.where(
       (message) => message.startsWith('Envelope cache root sweep failed'),
     );
@@ -1059,7 +1055,7 @@ void main() {
   );
 
   test(
-    'a failed shared migration retries after recovery',
+    'a failed shared migration stays failed for the process',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -1128,8 +1124,9 @@ void main() {
       expect(migrationFailures.single, contains(shared.path));
       expect(File(p.join(bucket.path, 'legacy.json')).existsSync(), isTrue);
 
-      cacheOwnershipProcess = realOwnership;
+      final callsAfterFailure = ownershipCalls;
       expect(await reader.get('$key-retry'), isNull);
+      expect(ownershipCalls, callsAfterFailure);
       expect(
         File(
           p.join(
@@ -1139,12 +1136,12 @@ void main() {
             'legacy.json',
           ),
         ).existsSync(),
-        isTrue,
+        isFalse,
       );
     },
   );
 
-  test('a failed marker migration retries after recovery', () async {
+  test('a failed marker migration stays failed for the process', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#marker-migration-gate';
@@ -1191,7 +1188,9 @@ void main() {
     cacheSharedTemporaryRoots = () => [sharedRoot.path];
     cacheFallbackDirectory = (appName) async => fallback;
     final uid = (await Process.run('id', ['-u'])).stdout as String;
+    var ownershipCalls = 0;
     cacheOwnershipProcess = (executable, arguments) async {
+      ownershipCalls++;
       if (executable == 'id') return ProcessResult(0, 0, uid, '');
       final path = arguments.last;
       if (executable == 'stat' && path == pending.path) {
@@ -1226,8 +1225,11 @@ void main() {
       isFalse,
     );
 
-    cacheOwnershipProcess = realOwnership;
+    final callsAfterFailure = ownershipCalls;
     expect(await firstRead.get(key), isNull);
+    expect(ownershipCalls, callsAfterFailure);
+    expect(board.existsSync(), isTrue);
+    expect(pending.existsSync(), isTrue);
     expect(
       File(
         p.join(
@@ -1237,7 +1239,7 @@ void main() {
           '$keyHash.json',
         ),
       ).existsSync(),
-      isTrue,
+      isFalse,
     );
     expect(
       File(
