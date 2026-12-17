@@ -2722,8 +2722,9 @@ void main() {
 
     expect(await ownerOnly.open(), isTrue);
     final failed = ownerOnly.open();
+    await failedOpenStarted.future;
     final succeeded = ownerOnly.open();
-    await Future.wait([failedOpenStarted.future, successfulOpenStarted.future]);
+    await successfulOpenStarted.future;
     failedOpen.complete(false);
     successfulOpen.complete(true);
 
