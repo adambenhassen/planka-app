@@ -256,7 +256,7 @@ void main() {
   );
 
   test(
-    'a support link under shared XDG storage does not restrict its private target',
+    'a support link under shared XDG storage migrates cached boards to fallback',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -264,10 +264,16 @@ void main() {
         ..createSync(recursive: true);
       final target = Directory(p.join(pathFixtures.path, 'linked-target'))
         ..createSync();
+      const account = 'https://planka.example#linked-target';
+      const key = '$account-projects';
+      final bucket = 'account-${sha256.convert(utf8.encode(account))}';
+      final keyHash = sha256.convert(utf8.encode(key));
       final board = File(
-        p.join(target.path, 'envelope_cache', 'account-a', 'board.json'),
+        p.join(target.path, 'envelope_cache', bucket, '$keyHash.json'),
       )..createSync(recursive: true);
-      board.writeAsStringSync('private board');
+      board.writeAsStringSync(
+        '{"item":{"id":"board-1","name":"private board"}}',
+      );
       await Process.run('chmod', ['755', target.path]);
       await Process.run('chmod', ['644', board.path]);
       Link(
@@ -294,13 +300,19 @@ void main() {
       };
 
       final cache = EnvelopeCache();
-      expect(await cache.get('account-a-projects'), isNull);
+      final offline = await cache.get(key);
+      expect(offline?.item['name'], 'private board');
       final support = await prepareCacheSupportDirectory();
 
       expect(support.path, fallback.path);
-      expect(board.readAsStringSync(), 'private board');
+      expect(board.existsSync(), isFalse);
       expect(_mode(target.path), 0x1ED); // 0755 remains untouched
-      expect(_mode(board.path), 0x1A4); // 0644 remains untouched
+      expect(
+        _mode(
+          p.join(fallback.path, 'envelope_cache', bucket, '$keyHash.json'),
+        ),
+        0x180,
+      ); // 0600
     },
   );
 

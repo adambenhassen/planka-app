@@ -82,9 +82,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   if (!supportOriginIsShared && !supportTargetIsShared) {
     return CacheSupportLocation(resolvedSupport);
   }
-  if (supportTargetIsShared) {
-    _legacySharedSupportDirectories.add(resolvedSupport.path);
-  }
+  _legacySharedSupportDirectories.add(resolvedSupport.path);
   final fallback = await cacheFallbackDirectory(_linuxApplicationId);
   final resolvedFallback = Directory(await _resolveLinks(fallback.path));
   if (await isSharedTemporaryLocation(resolvedFallback.path)) {
@@ -108,9 +106,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
         'Cache support location is not private; using '
         '${redactDiagnostic(resolvedFallback.path)}',
       );
-      if (supportTargetIsShared) {
-        await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
-      }
+      await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
     },
   );
 }
@@ -325,12 +321,11 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   return migration;
 }
 
-/// Moves the cache an earlier build left in the shared support directory [from]
-/// into [to]. A symlink at [from] is resolved only when its target is also in
-/// shared temporary storage. Invalidation roots move before envelopes; every
-/// source entry must be owned by the current user; marker files are verified
-/// before their source roots are removed. Only valid image cache names are
-/// deleted, and links are never followed.
+/// Moves legacy cache entries from the support directory [from] into [to]. A
+/// symlink at [from] is resolved before migration. Invalidation roots move
+/// before envelopes; every source entry must be owned by the current user;
+/// marker files are verified before their source roots are removed. Only valid
+/// image cache names are deleted, and links are never followed.
 ///
 /// A board migration failure is logged and fails cache preparation closed for
 /// the process. The next launch retries it. Image cleanup failures are logged
@@ -340,13 +335,7 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
     sourceRoot = resolvedFrom;
-    final sourceIsShared = await _isSharedOrWritableCacheDirectory(
-      resolvedFrom,
-    );
-    if (!sourceIsShared ||
-        await _isSharedTemporaryRoot(resolvedFrom)) {
-      return true;
-    }
+    if (await _isSharedTemporaryRoot(resolvedFrom)) return true;
     final source = Directory(resolvedFrom);
     final type = await FileSystemEntity.type(source.path, followLinks: false);
     if (type != FileSystemEntityType.directory) return true;
