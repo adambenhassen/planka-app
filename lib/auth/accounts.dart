@@ -1104,11 +1104,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         return _unverified('merge clear', key, 'value-still-present');
       }
     }
-    _rememberKeyringRead(key, combined);
     if (storageKey == _AccountStorageKey.accounts) {
       _rememberKeyringAccountIds(combined);
     }
     await _files.delete(_markerKey(key));
+    _rememberKeyringRead(key, combined);
     if (fileValue != null) await _deleteQuietly(_files, key);
     if (!await _deleteQuietly(_keyring, _preMergeKey(key))) {
       // The main value is committed. Keep its verified read for this launch;

@@ -2712,6 +2712,60 @@ void main() {
     });
 
     test(
+      'a failed removal merge marker clear lets a file-only intent be retried',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA]);
+        await seed.markRemovalFailed(accountA.id);
+
+        keyring.reachable = false;
+        final outage = _launch(keyring, dir);
+        await outage.save([accountC]);
+        await outage.markRemovalFailed(accountC.id);
+
+        keyring.reachable = true;
+        final files = _FaultyFiles(
+          FileKeyValueStore(dir),
+          failDelete: {_markerKey('accountRemovalFailures')},
+        );
+        final recovering = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+
+        await recovering.load();
+
+        expect(
+          keyring.data['accounts'],
+          allOf(contains('a-token'), contains('c-token')),
+        );
+        expect(await files.read(_markerKey('accounts')), isNull);
+        expect(
+          await files.read(_markerKey('accountRemovalFailures')),
+          'merge',
+        );
+        expect(
+          await recovering.loadRemovalFailures(),
+          {accountA.id, accountC.id},
+        );
+
+        await recovering.clearRemovalFailed(accountC.id);
+
+        expect(await recovering.loadRemovalFailures(), {accountA.id});
+        expect(
+          await FileKeyValueStore(dir).read('accountRemovalFailures'),
+          jsonEncode([accountA.id]),
+        );
+        expect(
+          await _launch(keyring, dir).loadRemovalFailures(),
+          {accountA.id},
+        );
+      },
+    );
+
+    test(
       'an unreadable flag counts as set, so an unmarked file copy is not served during an outage',
       () async {
         await AccountStore(
