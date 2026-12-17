@@ -122,7 +122,7 @@ class _FailSecondRemovalMarkerWriteStorage extends FakeStorage {
     if (key == 'accountRemovalFailures') {
       removalMarkerWrites++;
       if (removalMarkerWrites == 2) {
-        throw StateError('removal marker retry failed');
+        throw StateError('private marker retry detail');
       }
     }
     await super.write(key, value);
@@ -137,12 +137,14 @@ class _FailingRemovalRollbackStorage extends FakeStorage {
   Future<void> write(String key, String value) async {
     if (key == 'accounts') {
       accountWrites++;
-      if (accountWrites == 3) throw StateError('account restore failed');
+      if (accountWrites == 3) {
+        throw StateError('private account restore detail');
+      }
     }
     if (key == 'accountRemovalFailures') {
       removalMarkerWrites++;
       if (removalMarkerWrites == 2) {
-        throw StateError('removal marker restore failed');
+        throw StateError('private marker restore detail');
       }
     }
     await super.write(key, value);
@@ -1635,7 +1637,7 @@ void main() {
           'CurrentAccountNotifier account removal marker retry failed: StateError',
         ),
       );
-      expect(logged.join('\n'), isNot(contains('removal marker retry failed')));
+      expect(logged.join('\n'), isNot(contains('private marker retry detail')));
       expect((await store.load()).single.id, account.id);
       expect(await store.loadRemovalFailures(), contains(account.id));
     },
@@ -1696,8 +1698,8 @@ void main() {
           'CurrentAccountNotifier account removal account list restore failed: StateError',
         ),
       );
-      expect(output, isNot(contains('removal marker restore failed')));
-      expect(output, isNot(contains('account restore failed')));
+      expect(output, isNot(contains('private marker restore detail')));
+      expect(output, isNot(contains('private account restore detail')));
     },
   );
 
