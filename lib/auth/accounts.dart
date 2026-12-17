@@ -484,6 +484,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   var _keyringUnavailable = false;
   var _fileStorageUnavailable = false;
   var _corruptProfileData = false;
+  var _usingFileStorageNoticeReported = false;
   var _savedAccountsUnavailableLogged = false;
   final _keyringFailuresLogged = <String>{};
 
@@ -653,7 +654,17 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         _logFailure(operation, key, error);
       }
     }
-    if (notice != null) onFallback?.call(notice);
+    if (notice == KeyringFallbackNotice.usingFileStorage) {
+      _reportUsingFileStorage();
+    } else if (notice != null) {
+      onFallback?.call(notice);
+    }
+  }
+
+  void _reportUsingFileStorage() {
+    if (_usingFileStorageNoticeReported) return;
+    _usingFileStorageNoticeReported = true;
+    onFallback?.call(KeyringFallbackNotice.usingFileStorage);
   }
 
   void _reportFileStorageFailure(String operation, String key, Object error) {
@@ -1130,6 +1141,10 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       final keyringValue = marker == _mergeKind && staged
           ? await _keyring.read(_preMergeKey(key))
           : await _readKeyring(key);
+      if (marker == _mergeKind) {
+        // Keep the merge base so fallback mutations cannot erase its intents.
+        _rememberKeyringRead(key, keyringValue);
+      }
       removalValue = marker == _mergeKind
           ? _combine(_removalKey, fileValue, keyringValue)
           : keyringValue;
@@ -1374,6 +1389,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       }
     }
     await _writeToFiles(key, value);
+    _reportUsingFileStorage();
   }
 
   @override
@@ -1445,6 +1461,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         (_flagged && !_hasKeyringRead(key)
             ? _mergeKind
             : _replaceKind);
+    _ensureVerifiedRemovalIntentsPreserved(key, previousMarker, value);
     await _forgetStaleStage(key);
     final previousFile = await _files.read(key);
     final pendingRecord = _rollbackRecord(
@@ -1513,6 +1530,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         (_flagged && !_hasKeyringRead(key)
             ? _mergeKind
             : _replaceKind);
+    _ensureVerifiedRemovalIntentsPreserved(key, previousMarker, null);
     await _forgetStaleStage(key);
 
     // A failed restoration can leave the file absent even though the delete
@@ -1577,6 +1595,30 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     // Preserve what a read can serve; an unmarked file can be stale and read null.
     if (_hasLaunchValue(key)) return _launchValue(key);
     return _readFromFiles(key);
+  }
+
+  /// A merge can only preserve keyring removal intents. If this launch has
+  /// verified those intents, a fallback update that omits one cannot succeed
+  /// until the merge itself has reconciled.
+  void _ensureVerifiedRemovalIntentsPreserved(
+    String key,
+    _FallbackMarkerKind? marker,
+    String? nextValue,
+  ) {
+    if (key != _removalKey.storageKey ||
+        marker != _mergeKind ||
+        !_hasKeyringRead(key)) {
+      return;
+    }
+    final keyringValue = _keyringRead(key);
+    if (keyringValue == null) return;
+    final keyringIds = _decodeRemovalFailures(keyringValue).toSet();
+    final nextIds = nextValue == null
+        ? <String>{}
+        : _decodeRemovalFailures(nextValue).toSet();
+    if (!nextIds.containsAll(keyringIds)) {
+      throw const ProfileStateUnavailableException();
+    }
   }
 
   void _rememberKeyringAccounts(String? value) {

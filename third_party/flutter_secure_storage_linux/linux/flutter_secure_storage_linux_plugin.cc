@@ -111,7 +111,7 @@ gboolean respond_to_keyring_operation(gpointer data) {
     response = FL_METHOD_RESPONSE(fl_method_error_response_new(
         task->error_code.c_str(), safe, nullptr));
   } else {
-    FlValue* value = nullptr;
+    g_autoptr(FlValue) value = nullptr;
     switch (task->result_type) {
       case ResultType::empty:
         break;

@@ -2362,15 +2362,21 @@ void main() {
       'a launch whose flag cannot be written uses the file store for its saves',
       () async {
         final keyring = _FakeKeyring();
+        final notices = <KeyringFallbackNotice>[];
         final store = AccountStore(
           LinuxKeyringStore(
             keyring: keyring,
             files: _FaultyFiles(FileKeyValueStore(dir), failWrite: {_flagFile}),
+            onFallback: notices.add,
           ),
         );
 
         await store.save([_account('file-token')]);
         expect(keyring.data, isEmpty);
+        expect(notices, [
+          KeyringFallbackNotice.profileStorageUnavailable,
+          KeyringFallbackNotice.usingFileStorage,
+        ]);
         expect(_tokens(await store.load()), ['file-token']);
 
         final next = _launch(keyring, dir);
@@ -4415,6 +4421,8 @@ void main() {
           overrides: [
             accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
             cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
           ],
         );
         addTearDown(container.dispose);
@@ -4428,6 +4436,86 @@ void main() {
         );
         expect(lifecycle.isUsable(removed.id), isFalse);
         expect(lifecycle.isUsable(current.id), isTrue);
+
+        await expectLater(
+          container.read(accountsProvider.notifier).remove(removed.id),
+          throwsA(isA<CachePurgeException>()),
+        );
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [removed.id, current.id],
+        );
+        expect(
+          await container.read(accountStoreProvider).loadRemovalFailures(),
+          contains(removed.id),
+        );
+        expect(
+          await files.read('accountRemovalFailures'),
+          jsonEncode([removed.id]),
+        );
+        expect(
+          await files.read(_markerKey('accountRemovalFailures')),
+          'merge',
+        );
+        expect(
+          keyring.data['accountRemovalFailures'],
+          jsonEncode([removed.id]),
+        );
+
+        keyring.unwritableKeys.clear();
+        final recoveredLifecycle = AccountCacheLifecycle();
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(recoveredLifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        await recovered.read(currentAccountProvider.notifier).restore();
+        expect(recovered.read(currentAccountProvider)?.id, current.id);
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [removed.id, current.id],
+        );
+        expect(recoveredLifecycle.isUsable(removed.id), isFalse);
+        await recovered
+            .read(accountsProvider.notifier)
+            .remove(removed.id);
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [current.id],
+        );
+        expect(
+          await recovered.read(accountStoreProvider).loadRemovalFailures(),
+          isEmpty,
+        );
+        expect(keyring.data.containsKey('accountRemovalFailures'), isFalse);
+
+        final afterRemoval = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(AccountCacheLifecycle()),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(afterRemoval.dispose);
+        await afterRemoval
+            .read(currentAccountProvider.notifier)
+            .restore();
+        final signedIn = _userAccount('a', 'fresh-token');
+        await afterRemoval.read(accountsProvider.notifier).upsert(signedIn);
+        await afterRemoval
+            .read(currentAccountProvider.notifier)
+            .select(signedIn);
+        expect(afterRemoval.read(signInBlockedProvider), isFalse);
+        expect(
+          afterRemoval.read(currentAccountProvider)?.token,
+          'fresh-token',
+        );
       },
     );
 
