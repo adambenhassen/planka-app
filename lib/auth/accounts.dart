@@ -16,6 +16,7 @@ abstract class SecureKeyValueStore {
   const SecureKeyValueStore();
 
   Future<String?> read(String key);
+  Future<bool> containsKey(String key) async => await read(key) != null;
   Future<void> write(String key, String value);
   Future<void> delete(String key);
 
@@ -84,6 +85,8 @@ class FlutterSecureKeyValueStore extends SecureKeyValueStore {
 
   @override
   Future<String?> read(String key) => _storage.read(key: key);
+  @override
+  Future<bool> containsKey(String key) => _storage.containsKey(key: key);
   @override
   Future<void> write(String key, String value) =>
       _storage.write(key: key, value: value);
@@ -196,6 +199,12 @@ class FileKeyValueStore extends SecureKeyValueStore
     }
   }
 
+  @override
+  Future<bool> containsKey(String key) async {
+    await _tidy();
+    return _fileFor(key).exists();
+  }
+
   /// Writes beside the file and renames it into place, so a write that fails
   /// part way leaves the previous value intact.
   @override
@@ -276,6 +285,12 @@ class ProfileLockedStore extends SecureKeyValueStore {
   }
 
   @override
+  Future<bool> containsKey(String key) async {
+    await _open();
+    return _store.containsKey(key);
+  }
+
+  @override
   Future<void> write(String key, String value) async {
     await _open();
     return _store.write(key, value);
@@ -322,6 +337,8 @@ class NoHomeKeyValueStore extends SecureKeyValueStore
 
   @override
   Future<String?> read(String key) async => null;
+  @override
+  Future<bool> containsKey(String key) async => false;
   @override
   Future<void> write(String key, String value) async =>
       throw const AccountStorageUnavailableException();
@@ -505,8 +522,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   final _unavailableRollbackKeys = <_AccountStorageKey>{};
 
   /// The keyring copy of each key this launch has read successfully. A read
-  /// that found no value is recorded as null.
+  /// that found no value is recorded as null. This set survives cache cleanup
+  /// when a later keyring call fails, so a confirmed absence still distinguishes
+  /// a replace from a partial merge.
   final _keyringReads = <_AccountStorageKey, String?>{};
+  final _successfulKeyringReads = <_AccountStorageKey>{};
 
   var _accountListState = _AccountListState.initial;
 
@@ -604,6 +624,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     return dataKey != null && _keyringReads.containsKey(dataKey);
   }
 
+  bool _hasSuccessfulKeyringRead(String key) {
+    final dataKey = _dataKey(key);
+    return dataKey != null && _successfulKeyringReads.contains(dataKey);
+  }
+
   String? _keyringRead(String key) {
     final dataKey = _dataKey(key);
     return dataKey == null ? null : _keyringReads[dataKey];
@@ -611,10 +636,12 @@ class LinuxKeyringStore extends SecureKeyValueStore {
 
   void _rememberKeyringRead(String key, String? value) {
     final dataKey = _dataKey(key);
-    if (dataKey != null) _keyringReads[dataKey] = value;
+    if (dataKey == null) return;
+    _keyringReads[dataKey] = value;
+    _successfulKeyringReads.add(dataKey);
   }
 
-  void _forgetKeyringRead(String key) {
+  void _forgetCachedKeyringRead(String key) {
     final dataKey = _dataKey(key);
     if (dataKey != null) _keyringReads.remove(dataKey);
   }
@@ -707,7 +734,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   }
 
   /// Reads the flag, then probes the keyring, so a keyring that is down does not
-  /// start the launch as keyring-active. The probe's value counts as a read.
+  /// start the launch as keyring-active. A value probe counts as a read. For a
+  /// replace-marked accounts key, only presence is checked because the file
+  /// value supersedes the keyring value.
   /// Platform and missing-plugin failures mean the keyring cannot be used for
   /// this launch. Unexpected errors propagate to the caller.
   Future<void> _migrate() async {
@@ -715,10 +744,19 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (!await _restorePendingRollbacks()) return;
     final probeKey = _AccountStorageKey.accounts.storageKey;
     var probeStorageKey = probeKey;
+    var probeOnlyChecksPresence = false;
     try {
-      if (await _markerKind(probeKey) == _mergeKind &&
+      final marker = await _markerKind(probeKey);
+      if (marker == _mergeKind &&
           await _files.read(_stagedKey(probeKey)) != null) {
         probeStorageKey = _preMergeKey(probeKey);
+      } else if (marker == _replaceKind) {
+        probeOnlyChecksPresence = true;
+        if (_flagged && await _files.read(probeKey) != null) {
+          _accountListState = _accountListState.copyWith(
+            removalStateUnavailable: true,
+          );
+        }
       }
     } on FormatException catch (e) {
       _reportCorruptProfileData('probe', probeKey, e);
@@ -728,11 +766,15 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       return;
     }
     try {
-      final probeValue = await _keyring.read(probeStorageKey);
-      if (probeStorageKey == probeKey) {
-        _rememberKeyringRead(probeKey, probeValue);
+      if (probeOnlyChecksPresence) {
+        await _keyring.containsKey(probeStorageKey);
+      } else {
+        final probeValue = await _keyring.read(probeStorageKey);
+        if (probeStorageKey == probeKey) {
+          _rememberKeyringRead(probeKey, probeValue);
+        }
+        _rememberKeyringAccountIds(probeValue);
       }
-      _rememberKeyringAccountIds(probeValue);
     } on PlatformException catch (e) {
       _reportKeyringFailure('probe', probeKey, e);
       await _restorePendingRollbacks();
@@ -787,7 +829,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     for (final storageKey in _storedKeys) {
       final key = storageKey.storageKey;
       if (await _reconcileKey(storageKey)) continue;
-      if (!_hasLaunchValue(key)) _forgetKeyringRead(key);
+      if (!_hasLaunchValue(key)) _forgetCachedKeyringRead(key);
       allReconciled = false;
     }
     if (!allReconciled &&
@@ -1018,8 +1060,10 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         final merging = await _markerKind(key) == _mergeKind;
         if (merging) continue;
         final preMergeKey = _preMergeKey(key);
-        if (await _keyring.read(preMergeKey) != null) {
-          if (!await _deleteQuietly(_keyring, preMergeKey)) {
+        if (await _keyring.containsKey(preMergeKey)) {
+          await _keyring.delete(preMergeKey);
+          if (await _keyring.containsKey(preMergeKey)) {
+            _unverified('leftover cleanup', key, 'value-still-present');
             _forgetEmptyKeyringReads();
             return false;
           }
@@ -1459,7 +1503,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final previousMarker = await _markerKind(key);
     final kind =
         previousMarker ??
-        (_flagged && !_hasKeyringRead(key)
+        (_flagged && !_hasSuccessfulKeyringRead(key)
             ? _mergeKind
             : _replaceKind);
     _ensureVerifiedRemovalIntentsPreserved(key, previousMarker, value);
@@ -1528,7 +1572,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final previousMarker = await _markerKind(key);
     final kind =
         previousMarker ??
-        (_flagged && !_hasKeyringRead(key)
+        (_flagged && !_hasSuccessfulKeyringRead(key)
             ? _mergeKind
             : _replaceKind);
     _ensureVerifiedRemovalIntentsPreserved(key, previousMarker, null);

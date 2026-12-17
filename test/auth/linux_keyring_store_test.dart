@@ -42,6 +42,9 @@ class _FakeKeyring extends SecureKeyValueStore {
   /// Keys whose reads always fail.
   final Set<String> unreadableKeys = {};
 
+  /// Keys whose values are not strings and cannot be decoded by read.
+  final Set<String> nonStringKeys = {};
+
   /// Keys whose reads fail until a write replaces their stored value.
   final Set<String> unreadableUntilWrittenKeys = {};
 
@@ -73,6 +76,9 @@ class _FakeKeyring extends SecureKeyValueStore {
         unreadableUntilWrittenKeys.contains(key)) {
       throw PlatformException(code: 'keyring-read-failed');
     }
+    if (nonStringKeys.contains(key)) {
+      throw const FormatException('keyring value is not a string');
+    }
     if (readFailsAfterDelete.contains(key) && deletedKeys.contains(key)) {
       throw PlatformException(code: 'keyring-read-failed-after-delete');
     }
@@ -83,6 +89,13 @@ class _FakeKeyring extends SecureKeyValueStore {
     final value = data[key];
     afterRead?.call(key);
     return value;
+  }
+
+  @override
+  Future<bool> containsKey(String key) async {
+    touched.add('contains $key');
+    _check();
+    return data.containsKey(key) || nonStringKeys.contains(key);
   }
 
   @override
@@ -100,6 +113,7 @@ class _FakeKeyring extends SecureKeyValueStore {
         ? '$value-corrupt'
         : value;
     unreadableUntilWrittenKeys.remove(key);
+    nonStringKeys.remove(key);
   }
 
   @override
@@ -110,6 +124,7 @@ class _FakeKeyring extends SecureKeyValueStore {
       throw PlatformException(code: 'keyring-delete-failed');
     }
     if (!noOpDeletes.contains(key)) data.remove(key);
+    nonStringKeys.remove(key);
     if (readFailsAfterDelete.contains(key)) deletedKeys.add(key);
     if (deleteThenFailKeys.contains(key)) {
       throw PlatformException(code: 'keyring-delete-failed-after-commit');
@@ -1898,6 +1913,21 @@ void main() {
     );
 
     test(
+      'a successful empty accounts probe selects replacement after later reads fail',
+      () async {
+        final keyring = _FakeKeyring()..readsLeft = 1;
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        final store = _launch(keyring, dir);
+
+        await store.save([_userAccount('c', 'c-token')]);
+
+        expect(await files.read(_markerKey('accounts')), 'replace');
+        expect(store.shouldPruneExpiredAccounts, isFalse);
+      },
+    );
+
+    test(
       'a cold-outage save neither serves nor keeps a stale file copy',
       () async {
         final keyring = _FakeKeyring();
@@ -2216,6 +2246,44 @@ void main() {
     );
 
     test(
+      'a replace restore repairs an unreadable keyring list and keeps removals',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = 'unreadable keyring value'
+          ..data['accountRemovalFailures'] = jsonEncode([accountA.id])
+          ..nonStringKeys.add('accounts')
+          ..unreadableUntilWrittenKeys.add('accounts');
+        final files = FileKeyValueStore(dir);
+        final replacement = jsonEncode([accountA.toJson(), accountC.toJson()]);
+        await files.write(_flagFile, 'true');
+        await files.write('accounts', replacement);
+        await files.write(_markerKey('accounts'), 'replace');
+        final store = _launch(keyring, dir);
+
+        expect(_tokens(await store.load()), [
+          'a-token',
+          'c-token',
+        ]);
+        expect(await store.loadRemovalFailures(), {accountA.id});
+        final removalRead =
+            keyring.touched.indexOf('read accountRemovalFailures');
+        final accountsWrite = keyring.touched.indexOf('write accounts');
+        expect(removalRead, greaterThanOrEqualTo(0));
+        expect(removalRead, lessThan(accountsWrite));
+        expect(
+          keyring.data['accountRemovalFailures'],
+          jsonEncode([accountA.id]),
+        );
+        expect(keyring.data['accounts'], replacement);
+        expect(keyring.unreadableUntilWrittenKeys, isNot(contains('accounts')));
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
       'a merged account stays closed when removal state is unreadable',
       () async {
         final account = _userAccount('a', 'a-token');
@@ -2519,7 +2587,7 @@ void main() {
         final files = FileKeyValueStore(dir);
         await AccountStore(files).save([_account('file-token')]);
         await files.write('currentAccountId', 'https://keyring.example#u1');
-        final keyring = _FakeKeyring()..readsLeft = 2;
+        final keyring = _FakeKeyring()..readsLeft = 3;
 
         final outage = _launch(keyring, dir);
         expect(_tokens(await outage.load()), ['file-token']);
@@ -3138,6 +3206,26 @@ void main() {
     );
 
     test(
+      'a non-string orphan pre-merge value is deleted before restoring the current account',
+      () async {
+        final account = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([account.toJson()])
+          ..data['currentAccountId'] = account.id
+          ..nonStringKeys.add('accounts.premerge');
+        await FileKeyValueStore(dir).write(_flagFile, 'true');
+        final store = _launch(keyring, dir);
+
+        expect(_tokens(await store.load()), ['a-token']);
+        expect(await store.readCurrentId(), account.id);
+        expect(await store.loadRemovalFailures(), isEmpty);
+        expect(keyring.nonStringKeys, isNot(contains('accounts.premerge')));
+        expect(keyring.touched, contains('delete accounts.premerge'));
+        expect(keyring.touched, isNot(contains('read accounts.premerge')));
+      },
+    );
+
+    test(
       'a merge that clears the marker after an empty keyring is undone by a removal does not bring the earlier value back',
       () async {
         final keyring = _FakeKeyring();
@@ -3343,7 +3431,7 @@ void main() {
     );
 
     test(
-      'restore fails closed when leftover cleanup stops after probing a pending removal',
+      'restore fails closed when removal state is unreadable after a replace probe',
       () async {
         final keyring = _FakeKeyring();
         final accountA = _userAccount('a', 'a-token');
@@ -3362,7 +3450,7 @@ void main() {
         await files.write('currentAccountId', accountA.id);
         await files.write(_markerKey('currentAccountId'), 'replace');
         await keyring.write('accounts.premerge', 'stale snapshot');
-        keyring.readsLeft = 1;
+        keyring.readsLeft = 0;
 
         final container = ProviderContainer(
           overrides: [
