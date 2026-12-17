@@ -242,9 +242,9 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
   while (true) {
     final stat = await FileStat.stat(existing);
     if (stat.type != FileSystemEntityType.directory ||
-        (stat.mode & 0x12) != 0) {
-      // Group- and other-writable ancestors let another local user replace a
-      // cache directory before it is restricted, so neither base is suitable.
+        (stat.mode & 0x2) != 0) {
+      // Other-write lets any local user replace a cache directory before it
+      // is restricted. Group-write is scoped to the directory's group.
       return true;
     }
     final parent = p.dirname(existing);

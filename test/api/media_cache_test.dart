@@ -2504,6 +2504,67 @@ void main() {
     },
   );
 
+  test('a failed namespace walk is attempted once across requests', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_ns_walk_failure');
+    addTearDown(() => root.delete(recursive: true));
+    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    const account = 'https://planka.example#namespace-walk-failure';
+    final namespace = Directory(
+      p.join(
+        root.path,
+        'planka-images-${sha256.convert(utf8.encode(account))}',
+      ),
+    )..createSync();
+    final legacyFile = File(p.join(namespace.path, 'legacy.bin'))
+      ..writeAsStringSync('legacy');
+    await Process.run('chmod', ['644', legacyFile.path]);
+    AccountImageCacheManager createCache() => AccountImageCacheManager(
+      lifecycle: AccountCacheLifecycle(),
+      cacheBaseDirectory: () async => root,
+      createRepository: (name) => JsonCacheInfoRepository.withFile(
+        File(p.join(metadata.path, '$name.json')),
+      ),
+      fileService: _RecordingFileService(),
+    );
+    final firstCache = createCache();
+    addTearDown(firstCache.dispose);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    var legacyChmodAttempts = 0;
+    chmodProcess = (executable, arguments) async {
+      if (arguments.contains(legacyFile.path)) {
+        legacyChmodAttempts++;
+        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+      }
+      return realChmod(executable, arguments);
+    };
+
+    final firstUrl = 'https://planka.example/attachments/1/cover.png';
+    await expectLater(
+      firstCache.forAccount(account).getSingleFile(
+        firstUrl,
+        key: plankaImageCacheKey(account, firstUrl),
+      ),
+      throwsA(isA<CacheOperationException>()),
+    );
+    await firstCache.dispose();
+
+    final secondCache = createCache();
+    addTearDown(secondCache.dispose);
+    final secondUrl = 'https://planka.example/attachments/2/cover.png';
+    await expectLater(
+      secondCache.forAccount(account).getSingleFile(
+        secondUrl,
+        key: plankaImageCacheKey(account, secondUrl),
+      ),
+      throwsA(isA<CacheOperationException>()),
+    );
+
+    expect(legacyChmodAttempts, 1);
+  });
+
   test(
     'a denied index chmod returns a cache error promptly and recovers',
     () async {

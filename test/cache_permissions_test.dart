@@ -375,6 +375,51 @@ void main() {
     );
   });
 
+  test('a group-writable support location can equal the fallback', () async {
+    if (!Platform.isLinux) return;
+    final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))
+      ..createSync();
+    await Process.run('chmod', ['775', home.path]);
+    final dataHome = Directory(p.join(home.path, '.local', 'share'))
+      ..createSync(recursive: true);
+    await Process.run('chmod', ['775', dataHome.path]);
+    final realPlatform = cachePlatformName;
+    final realDataHome = linuxXdgDataHomePath;
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      linuxXdgDataHomePath = realDataHome;
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    TestWidgetsFlutterBinding.ensureInitialized();
+    cachePlatformName = () => 'linux';
+    linuxXdgDataHomePath = () => dataHome.path;
+    homeDirectory = () => home.path;
+    cacheFallbackDirectory = defaultFallbackDirectory;
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var providerCalls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getApplicationSupportDirectory') {
+        providerCalls++;
+        return p.join(dataHome.path, 'app.planka.planka_app');
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final expectedFallback = await cacheFallbackDirectory(
+      'app.planka.planka_app',
+    );
+    final location = await resolveCacheSupportLocation();
+
+    expect(await location.matchesPath(expectedFallback.path), isTrue);
+    expect(providerCalls, 1);
+  });
+
   test('a platform without owner-only caches writes without chmod', () async {
     final realPlatform = cachePlatformName;
     addTearDown(() => cachePlatformName = realPlatform);

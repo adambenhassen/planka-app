@@ -393,6 +393,11 @@ List<Directory> Function() legacyLinuxImageCacheRoots = () => [
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
 
+/// Preparations in flight or failed during this process. A failure stays
+/// memoized so another manager cannot repeat a failed namespace walk.
+final Map<String, Future<_PreparedCacheNamespace>> _imageNamespacePreparations =
+    {};
+
 /// Removes one legacy entry. Tests replace it to make a removal fail, which
 /// root or non-root users cannot do reliably with permissions alone.
 Future<void> Function(FileSystemEntity entry) legacyEntryDelete =
@@ -759,6 +764,7 @@ class AccountImageCacheManager {
             if (namespace != null && await namespace.exists()) {
               await namespace.delete(recursive: true);
               _restrictedImageNamespaces.remove(namespace.path);
+              _imageNamespacePreparations.remove(namespace.path);
             }
           }
         } catch (e, s) {
@@ -920,6 +926,29 @@ class AccountImageCacheManager {
     final namespaceDirectory = fileSystem.directory(
       p.join(base.path, namespace),
     );
+    final existing = _imageNamespacePreparations[namespaceDirectory.path];
+    if (existing != null) return existing;
+    final preparation = _prepareAccountDirectory(
+      base,
+      namespaceDirectory,
+      fileSystem,
+    );
+    _imageNamespacePreparations[namespaceDirectory.path] = preparation;
+    final prepared = await preparation;
+    if (identical(
+      _imageNamespacePreparations[namespaceDirectory.path],
+      preparation,
+    )) {
+      _imageNamespacePreparations.remove(namespaceDirectory.path);
+    }
+    return prepared;
+  }
+
+  static Future<_PreparedCacheNamespace> _prepareAccountDirectory(
+    Directory base,
+    file.Directory namespaceDirectory,
+    file.FileSystem fileSystem,
+  ) async {
     final existed = await namespaceDirectory.exists();
     await fileSystem.directory(base.path).create(recursive: true);
     if (cachePermissionsApply) await restrictCacheDirectory(base.path);
@@ -2706,8 +2735,8 @@ class _AccountImageCacheLocation {
   Future<Directory> prepare() => resolve();
 }
 
-/// A namespace handle is created only after its directory has been prepared.
-/// It keeps the backing filesystem directory private to the security boundary.
+/// A safe namespace handle for prepared access or deletion after a failed
+/// preparation. File handles exposed by it are deletion-only.
 final class _PreparedCacheNamespace {
   _PreparedCacheNamespace(this._directory);
 
@@ -2770,10 +2799,9 @@ class _AccountDirectoryFileSystem implements FileSystem {
   final AccountCacheLifecycle _lifecycle;
   final int _generation;
 
-  /// Makes the owner-only namespace directory ready. The first success is kept.
-  /// A failure is not kept, so the next call prepares again after the
-  /// permission problem is fixed. The media cache calls this before any
-  /// request, so the library never creates files in an unprepared namespace.
+  /// Makes the owner-only namespace directory ready. The first result is kept,
+  /// including failures, so later requests do not repeat a failed tree walk.
+  /// Account removal can still use existing paths through [prepareExisting].
   Future<_PreparedCacheNamespace> prepare() async {
     var existing = _prepared;
     if (existing != null) {
@@ -2792,9 +2820,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
     unawaited(
       attempt.then<void>(
         (_) {},
-        onError: (Object _, StackTrace _) {
-          if (identical(_prepared, attempt)) _prepared = null;
-        },
+        onError: (Object _, StackTrace _) {},
       ),
     );
     return attempt;
@@ -2802,13 +2828,29 @@ class _AccountDirectoryFileSystem implements FileSystem {
 
   Future<_PreparedCacheNamespace?> prepareExisting() async {
     final existing = _prepared;
+    var preparationFailed = false;
     if (existing != null) {
-      final namespace = await existing;
-      if (await namespace.exists()) return namespace;
+      _PreparedCacheNamespace? namespace;
+      try {
+        namespace = await existing;
+      } catch (_) {
+        preparationFailed = true;
+      }
+      if (namespace != null && await namespace.exists()) return namespace;
     }
     final base = await _location.resolve();
     final directory = _fileSystem.directory(p.join(base.path, _namespace));
     if (!await directory.exists()) return null;
+    if (preparationFailed) return _PreparedCacheNamespace(directory);
+    final processPreparation = _imageNamespacePreparations[directory.path];
+    if (processPreparation != null) {
+      try {
+        final namespace = await processPreparation;
+        if (await namespace.exists()) return namespace;
+      } catch (_) {
+        return _PreparedCacheNamespace(directory);
+      }
+    }
     return prepare();
   }
 
