@@ -345,6 +345,23 @@ class _RecordingFileService extends FileService {
   }
 }
 
+class _TogglePathDirectory implements Directory {
+  _TogglePathDirectory(this._path, this.shouldFailPath, this.error);
+
+  final String _path;
+  final bool Function() shouldFailPath;
+  final CachePermissionException error;
+
+  @override
+  String get path {
+    if (shouldFailPath()) throw error;
+    return _path;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 /// Points the path_provider channel at [support] and [temporary] for one test.
 void _mockPathProvider(Directory support, Directory temporary) {
   const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -2520,66 +2537,144 @@ void main() {
     },
   );
 
-  test('a failed namespace walk is attempted once across requests', () async {
-    if (!(Platform.isLinux || Platform.isMacOS)) return;
-    TestWidgetsFlutterBinding.ensureInitialized();
-    final root = await createCacheTestRoot('media_ns_walk_failure');
-    addTearDown(() => root.delete(recursive: true));
-    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
-    const account = 'https://planka.example#namespace-walk-failure';
-    final namespace = Directory(
-      p.join(
-        root.path,
+  test(
+    'a cache location resolution failure cannot read a relative path',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_location_resolution');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      final indexPath = p.join(metadata.path, 'images.json');
+      const account = 'https://planka.example#location-resolution';
+      const imageUrl = 'https://planka.example/attachments/7/cover.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final namespace = p.join(
+        support.path,
         'planka-images-${sha256.convert(utf8.encode(account))}',
-      ),
-    )..createSync();
-    final legacyFile = File(p.join(namespace.path, 'legacy.bin'))
-      ..writeAsStringSync('legacy');
-    await Process.run('chmod', ['644', legacyFile.path]);
-    AccountImageCacheManager createCache() => AccountImageCacheManager(
-      lifecycle: AccountCacheLifecycle(),
-      cacheBaseDirectory: () async => root,
-      createRepository: (name) => JsonCacheInfoRepository.withFile(
-        File(p.join(metadata.path, '$name.json')),
-      ),
-      fileService: _RecordingFileService(),
-    );
-    final firstCache = createCache();
-    addTearDown(firstCache.dispose);
-    final realChmod = chmodProcess;
-    addTearDown(() => chmodProcess = realChmod);
-    var legacyChmodAttempts = 0;
-    chmodProcess = (executable, arguments) async {
-      if (arguments.contains(legacyFile.path)) {
-        legacyChmodAttempts++;
-        return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
-      }
-      return realChmod(executable, arguments);
-    };
+      );
+      final seedRepository = JsonCacheInfoRepository.withFile(
+        File(indexPath),
+      );
+      final seedCache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => support,
+        createRepository: (_) => seedRepository,
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(seedCache.dispose);
+      await seedCache.forAccount(account).getSingleFile(imageUrl, key: key);
+      final cacheObject = await seedRepository.get(key);
+      expect(cacheObject, isNotNull);
+      await seedCache.dispose();
 
-    final firstUrl = 'https://planka.example/attachments/1/cover.png';
-    await expectLater(
-      firstCache.forAccount(account).getSingleFile(
-        firstUrl,
-        key: plankaImageCacheKey(account, firstUrl),
-      ),
-      throwsA(isA<CacheOperationException>()),
-    );
-    await firstCache.dispose();
+      expect(p.isAbsolute(cacheObject!.relativePath), isFalse);
+      final relativeFile = File(cacheObject.relativePath);
+      expect(relativeFile.existsSync(), isFalse);
+      relativeFile.writeAsStringSync('wrong working-directory file');
+      addTearDown(() async {
+        if (await relativeFile.exists()) await relativeFile.delete();
+      });
 
-    final secondCache = createCache();
-    addTearDown(secondCache.dispose);
-    final secondUrl = 'https://planka.example/attachments/2/cover.png';
-    await expectLater(
-      secondCache.forAccount(account).getSingleFile(
+      final resolutionError = CachePermissionException(
+        'Image cache location cannot be resolved',
+      );
+      var failBasePath = false;
+      final failingSupport = _TogglePathDirectory(
+        support.path,
+        () => failBasePath,
+        resolutionError,
+      );
+      final previousObserver = permissionCheckObserver;
+      addTearDown(() => permissionCheckObserver = previousObserver);
+      permissionCheckObserver = (path) {
+        previousObserver(path);
+        if (path == namespace) failBasePath = true;
+      };
+      final fileService = _RecordingFileService();
+      final cache = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => failingSupport,
+        createRepository: (_) => JsonCacheInfoRepository.withFile(
+          File(indexPath),
+        ),
+        fileService: fileService,
+      );
+      addTearDown(cache.dispose);
+
+      await expectLater(
+        cache.forAccount(account).getSingleFile(imageUrl, key: key),
+        throwsA(isA<CacheOperationException>()),
+      );
+      expect(fileService.requests, 0);
+    },
+  );
+
+  test(
+    'a failed namespace walk is retried and recovers on the next request',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_ns_walk_failure');
+      addTearDown(() => root.delete(recursive: true));
+      final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      const account = 'https://planka.example#namespace-walk-failure';
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      )..createSync();
+      final legacyFile = File(p.join(namespace.path, 'legacy.bin'))
+        ..writeAsStringSync('legacy');
+      await Process.run('chmod', ['644', legacyFile.path]);
+      AccountImageCacheManager createCache() => AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        cacheBaseDirectory: () async => root,
+        createRepository: (name) => JsonCacheInfoRepository.withFile(
+          File(p.join(metadata.path, '$name.json')),
+        ),
+        fileService: _RecordingFileService(),
+      );
+      final firstCache = createCache();
+      addTearDown(firstCache.dispose);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      var legacyChmodAttempts = 0;
+      var denyChmod = true;
+      chmodProcess = (executable, arguments) async {
+        if (denyChmod && arguments.contains(legacyFile.path)) {
+          legacyChmodAttempts++;
+          return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+        }
+        if (arguments.contains(legacyFile.path)) legacyChmodAttempts++;
+        return realChmod(executable, arguments);
+      };
+
+      final firstUrl = 'https://planka.example/attachments/1/cover.png';
+      await expectLater(
+        firstCache.forAccount(account).getSingleFile(
+          firstUrl,
+          key: plankaImageCacheKey(account, firstUrl),
+        ),
+        throwsA(isA<CacheOperationException>()),
+      );
+      expect(legacyChmodAttempts, 1);
+
+      denyChmod = false;
+      final secondUrl = 'https://planka.example/attachments/2/cover.png';
+      final recovered = await firstCache.forAccount(account).getSingleFile(
         secondUrl,
         key: plankaImageCacheKey(account, secondUrl),
-      ),
-      throwsA(isA<CacheOperationException>()),
-    );
+      );
 
-    expect(legacyChmodAttempts, 1);
-  });
+      expect(legacyChmodAttempts, 2);
+      expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(legacyFile.path).mode & 0x1FF, 0x180);
+      expect(File(recovered.path).existsSync(), isTrue);
+    },
+  );
 
   test('a transient namespace create failure is retried', () async {
     TestWidgetsFlutterBinding.ensureInitialized();

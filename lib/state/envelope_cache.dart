@@ -236,8 +236,9 @@ class EnvelopeCache {
   }
 
   /// Restricts what an earlier build wrote into [root] with default
-  /// permissions. Concurrent first reads share one sweep. The sweep marks the
-  /// buckets it secured, so a bucket is not walked again on its first write.
+  /// permissions. Concurrent first reads share one sweep. Failed sweeps are
+  /// removed so a later access can retry. The sweep marks buckets it secured,
+  /// so a bucket is not walked again on its first write.
   Future<void> _sweepRoot(Directory root) {
     final existing = _rootSweeps[root.path];
     if (existing != null) return existing;
@@ -250,6 +251,9 @@ class EnvelopeCache {
         _restrictedRoots.add(root.path);
       },
       onError: (Object error, StackTrace stackTrace) {
+        if (identical(_rootSweeps[root.path], sweep)) {
+          _rootSweeps.remove(root.path);
+        }
         logCacheFailure(
           'Envelope cache root sweep failed at ${redactDiagnostic(root.path)}',
           error: error,

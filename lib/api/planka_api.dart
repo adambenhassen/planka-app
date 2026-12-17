@@ -393,11 +393,8 @@ List<Directory> Function() legacyLinuxImageCacheRoots = () => [
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
 
-/// Namespace tree walks that failed during this process. These failures stay
-/// memoized so another manager cannot repeat a failed permission walk.
-final _failedImageNamespaceWalks = <String>{};
-
-/// Namespace preparations in flight, plus failed permission walks.
+/// Namespace preparations in flight. Failed attempts are discarded so a later
+/// request can retry them.
 final Map<String, Future<_PreparedCacheNamespace>> _imageNamespacePreparations =
     {};
 
@@ -767,7 +764,6 @@ class AccountImageCacheManager {
             if (namespace != null && await namespace.exists()) {
               await namespace.delete(recursive: true);
               _restrictedImageNamespaces.remove(namespace.path);
-              _failedImageNamespaceWalks.remove(namespace.path);
               _imageNamespacePreparations.remove(namespace.path);
               accountFileSystem.clearPreparationAfterPurge();
             }
@@ -925,32 +921,18 @@ class AccountImageCacheManager {
   static Future<_PreparedCacheNamespace> _accountDirectory(
     String namespace,
     _AccountImageCacheLocation location,
-    file.FileSystem fileSystem, {
-    void Function()? onFailedPermissionWalk,
-  }) async {
+    file.FileSystem fileSystem,
+  ) async {
     final base = await location.prepare();
     final namespaceDirectory = fileSystem.directory(
       p.join(base.path, namespace),
     );
     final existing = _imageNamespacePreparations[namespaceDirectory.path];
-    if (existing != null) {
-      if (_failedImageNamespaceWalks.contains(namespaceDirectory.path)) {
-        onFailedPermissionWalk?.call();
-      }
-      try {
-        return await existing;
-      } catch (_) {
-        if (_failedImageNamespaceWalks.contains(namespaceDirectory.path)) {
-          onFailedPermissionWalk?.call();
-        }
-        rethrow;
-      }
-    }
+    if (existing != null) return existing;
     final preparation = _prepareAccountDirectory(
       base,
       namespaceDirectory,
       fileSystem,
-      onFailedPermissionWalk: onFailedPermissionWalk,
     );
     _imageNamespacePreparations[namespaceDirectory.path] = preparation;
     try {
@@ -963,11 +945,10 @@ class AccountImageCacheManager {
       }
       return prepared;
     } catch (_) {
-      if (!_failedImageNamespaceWalks.contains(namespaceDirectory.path) &&
-          identical(
-            _imageNamespacePreparations[namespaceDirectory.path],
-            preparation,
-          )) {
+      if (identical(
+        _imageNamespacePreparations[namespaceDirectory.path],
+        preparation,
+      )) {
         _imageNamespacePreparations.remove(namespaceDirectory.path);
       }
       rethrow;
@@ -977,9 +958,8 @@ class AccountImageCacheManager {
   static Future<_PreparedCacheNamespace> _prepareAccountDirectory(
     Directory base,
     file.Directory namespaceDirectory,
-    file.FileSystem fileSystem, {
-    void Function()? onFailedPermissionWalk,
-  }) async {
+    file.FileSystem fileSystem,
+  ) async {
     final existed = await namespaceDirectory.exists();
     await fileSystem.directory(base.path).create(recursive: true);
     if (cachePermissionsApply) await restrictCacheDirectory(base.path);
@@ -1005,13 +985,7 @@ class AccountImageCacheManager {
       // launches skip it. Current builds restrict every entry as it is
       // created, so nothing new needs the walk.
       if (!hasMarker) {
-        try {
-          await restrictCacheTree(namespaceDirectory.path);
-        } catch (_) {
-          _failedImageNamespaceWalks.add(namespaceDirectory.path);
-          onFailedPermissionWalk?.call();
-          rethrow;
-        }
+        await restrictCacheTree(namespaceDirectory.path);
         // The walk is complete even if writing its durable marker fails. Keep
         // that fact for this process so a retry does not walk the tree again.
       }
@@ -2216,6 +2190,17 @@ Future<void> _prepareOwnerOnlyFile(String path) async {
   }
 }
 
+final class _CacheLocationFailureFile implements file.File {
+  _CacheLocationFailureFile(this._error, this._stackTrace);
+
+  final CachePermissionException _error;
+  final StackTrace _stackTrace;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      Error.throwWithStackTrace(_error, _stackTrace);
+}
+
 class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     with file.ForwardingFile {
   _LifecycleFile(
@@ -2835,15 +2820,13 @@ class _AccountDirectoryFileSystem implements FileSystem {
   final _AccountImageCacheLocation _location;
   final String _namespace;
   Future<_PreparedCacheNamespace>? _prepared;
-  var _preparedFailedPermissionWalk = false;
   final String _accountId;
   final AccountCacheLifecycle _lifecycle;
   final int _generation;
 
-  /// Makes the owner-only namespace directory ready. Failed permission walks
-  /// stay memoized so later requests do not repeat them; transient setup errors
-  /// can be retried. Account removal can still use existing paths through
-  /// [prepareExisting].
+  /// Makes the owner-only namespace directory ready. Failed setup is discarded
+  /// so a later request can retry. Account removal can still use existing paths
+  /// through [prepareExisting].
   Future<_PreparedCacheNamespace> prepare() async {
     var existing = _prepared;
     if (existing != null) {
@@ -2858,12 +2841,10 @@ class _AccountDirectoryFileSystem implements FileSystem {
     }
     existing = _prepared;
     if (existing != null) return existing;
-    _preparedFailedPermissionWalk = false;
     final attempt = AccountImageCacheManager._accountDirectory(
       _namespace,
       _location,
       _fileSystem,
-      onFailedPermissionWalk: () => _preparedFailedPermissionWalk = true,
     );
     _prepared = attempt;
     unawaited(attempt.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
@@ -2876,14 +2857,11 @@ class _AccountDirectoryFileSystem implements FileSystem {
   }
 
   void _clearTransientPreparation(Future<_PreparedCacheNamespace> attempt) {
-    if (!_preparedFailedPermissionWalk && identical(_prepared, attempt)) {
-      _prepared = null;
-    }
+    if (identical(_prepared, attempt)) _prepared = null;
   }
 
   void clearPreparationAfterPurge() {
     _prepared = null;
-    _preparedFailedPermissionWalk = false;
   }
 
   Future<_PreparedCacheNamespace?> prepareExisting() async {
@@ -2939,29 +2917,21 @@ class _AccountDirectoryFileSystem implements FileSystem {
       final directory = _fileSystem.directory(p.join(base.path, _namespace));
       target = directory.childFile(safeName) as io.File;
     } catch (error, stackTrace) {
-      // Cache Manager awaits createFile outside its save guard. Return a handle
-      // whose readiness fails when the writer opens it, inside that guard.
-      final directoryReady = Future<void>.error(error, stackTrace);
-      unawaited(
-        directoryReady.then<void>(
-          (_) {},
-          onError: (Object error, StackTrace stackTrace) {
-            logCacheFailure(
-              'cache namespace directory resolution failed',
-              error: error,
-              stackTrace: stackTrace,
+      // Cache Manager can use the returned handle for reads, existence checks,
+      // and deletion as well as writes. Never give it a process-relative path
+      // when the private namespace could not be resolved.
+      final failure = error is CachePermissionException
+          ? error
+          : CachePermissionException(
+              'Cache namespace directory could not be resolved',
+              cause: RedactedCacheCause(error, stackTrace),
             );
-          },
-        ),
+      logCacheFailure(
+        'cache namespace directory resolution failed',
+        error: error,
+        stackTrace: stackTrace,
       );
-      return _LifecycleFile(
-        _fileSystem,
-        _fileSystem.file(safeName) as io.File,
-        _lifecycle,
-        _accountId,
-        _generation,
-        directoryReady: directoryReady,
-      );
+      return _CacheLocationFailureFile(failure, stackTrace);
     }
     final directoryReady = canCreateDirectory
         ? _ensureDirectory()

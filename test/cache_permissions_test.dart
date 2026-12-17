@@ -1222,7 +1222,7 @@ void main() {
 
     for (final failedCommand in ['id', 'stat']) {
       test(
-        'a failed $failedCommand ownership check stays failed for this process',
+        'a failed $failedCommand ownership check is retried after recovery',
         () async {
           if (!posix) return;
           final source = Directory(
@@ -1286,15 +1286,15 @@ void main() {
           cacheOwnershipProcess = realOwnershipProcess;
           await expectLater(
             prepareCacheSupportDirectory(),
-            throwsA(isA<CachePermissionException>()),
+            completes,
           );
 
-          expect(bucket.existsSync(), isTrue);
+          expect(bucket.existsSync(), isFalse);
           expect(
             File(
               p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
-            ).existsSync(),
-            isFalse,
+            ).readAsStringSync(),
+            'board',
           );
         },
       );

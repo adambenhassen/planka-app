@@ -299,28 +299,28 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   final existing = _sharedSupportMigrations[key];
   if (existing != null) return existing;
   late final Future<void> migration;
-  migration = _migrateSharedSupport(from, to).then<void>(
-    (complete) {
-      if (!complete) {
-        logCacheFailure(
-          'shared cache migration incomplete '
-          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
-          error: StateError('Shared cache migration was incomplete'),
-          stackTrace: StackTrace.current,
-        );
-        throw CachePermissionException(
-          'Shared cache migration could not verify all cache entries',
-          cause: RedactedCacheCause(
-            StateError('Shared cache migration was incomplete'),
-            StackTrace.current,
-          ),
-        );
-      }
-    },
-    onError: (Object error, StackTrace stackTrace) {
-      Error.throwWithStackTrace(error, stackTrace);
-    },
-  );
+  migration = _migrateSharedSupport(from, to).then<void>((complete) {
+    if (!complete) {
+      logCacheFailure(
+        'shared cache migration incomplete '
+        'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+        error: StateError('Shared cache migration was incomplete'),
+        stackTrace: StackTrace.current,
+      );
+      throw CachePermissionException(
+        'Shared cache migration could not verify all cache entries',
+        cause: RedactedCacheCause(
+          StateError('Shared cache migration was incomplete'),
+          StackTrace.current,
+        ),
+      );
+    }
+  }).catchError((Object error, StackTrace stackTrace) {
+    if (identical(_sharedSupportMigrations[key], migration)) {
+      _sharedSupportMigrations.remove(key);
+    }
+    Error.throwWithStackTrace(error, stackTrace);
+  });
   _sharedSupportMigrations[key] = migration;
   return migration;
 }

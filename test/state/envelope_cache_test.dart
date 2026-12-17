@@ -424,7 +424,7 @@ void main() {
     );
   });
 
-  test('a failed legacy root sweep is attempted once per process', () async {
+  test('a failed legacy root sweep is retried on the next access', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     final root = Directory('${dir.path}/envelope_cache')..createSync();
     final bucket = Directory('${root.path}/unscoped')..createSync();
@@ -444,27 +444,29 @@ void main() {
     };
     addTearDown(() => permissionCheckObserver = previousObserver);
     var failedChmods = 0;
+    var denyChmod = true;
     final previousChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
       if (arguments.contains(legacy.path)) {
         failedChmods++;
-        return ProcessResult(0, 1, '', 'chmod denied');
+        if (denyChmod) {
+          denyChmod = false;
+          return ProcessResult(0, 1, '', 'chmod denied');
+        }
       }
       return previousChmod(executable, arguments);
     };
     addTearDown(() => chmodProcess = previousChmod);
 
-    for (var index = 0; index < 5; index++) {
-      expect(await cache.get('failed-sweep-$index'), isNull);
-    }
-    final anotherCache = EnvelopeCache(
-      directory: dir,
-      lifecycle: AccountCacheLifecycle(),
-    );
-    expect(await anotherCache.get('failed-sweep-another-instance'), isNull);
-
-    expect(rootWalks, 1);
+    expect(await cache.get('failed-sweep-first'), isNull);
     expect(failedChmods, 1);
+    expect(await cache.get('failed-sweep-retry'), isNull);
+    expect(await cache.get('failed-sweep-after-retry'), isNull);
+
+    expect(rootWalks, 2);
+    expect(failedChmods, 2);
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+    expect(File('${root.path}/.owner-only').existsSync(), isTrue);
     final sweepFailures = messages.where(
       (message) => message.startsWith('Envelope cache root sweep failed'),
     );
