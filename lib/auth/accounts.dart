@@ -700,6 +700,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   /// this launch. Unexpected errors propagate to the caller.
   Future<void> _migrate() async {
     _flagged = await _readFlag();
+    if (!await _restorePendingRollbacks()) return;
     final probeKey = _AccountStorageKey.accounts.storageKey;
     var probeStorageKey = probeKey;
     try {
@@ -923,17 +924,23 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     try {
       final marker = await _markerKind(key);
       final fileValue = await _files.read(key);
+      final bool reconciled;
       if (marker == _FallbackMarkerKind.merge) {
-        return await _restoreMerged(storageKey, fileValue);
+        reconciled = await _restoreMerged(storageKey, fileValue);
+      } else if (marker != null) {
+        reconciled = await _restoreReplaced(key, fileValue);
+      } else if (fileValue != null) {
+        reconciled = await _adoptUnmarked(key, fileValue);
+      } else {
+        // With no file value, reading the keyring copy is this key's reconcile.
+        await _readKeyring(key);
+        reconciled = true;
       }
-      if (marker != null) {
-        return await _restoreReplaced(key, fileValue);
+      if (!reconciled) return false;
+      if (storageKey == _removalKey &&
+          _accountListState.removalStateUnavailable) {
+        await _verifyRemovalState();
       }
-      if (fileValue != null) {
-        return await _adoptUnmarked(key, fileValue);
-      }
-      // With no file value, reading the keyring copy is this key's reconcile.
-      await _readKeyring(key);
       return true;
     } on PlatformException catch (e) {
       _reportKeyringFailure('reconcile', key, e);
@@ -958,7 +965,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (key == _AccountStorageKey.accounts.storageKey) {
       // Replacing the list can close an existing account even when the new
       // list contains no ids from the keyring copy.
-      await _verifyRemovalStateBeforeAccountsChange();
+      await _verifyRemovalState();
     }
     if (fileValue == null) {
       await _keyring.delete(key);
@@ -1069,7 +1076,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final keyringSide = await _keyring.read(_preMergeKey(key));
     if (storageKey == _AccountStorageKey.accounts) {
       _rememberKeyringAccountIds(keyringSide);
-      await _verifyRemovalStateBeforeAccountsChange();
+      await _verifyRemovalState();
     }
     final combined = _combine(storageKey, fileValue, keyringSide);
     if (combined != null) {
@@ -1106,9 +1113,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     return true;
   }
 
-  /// Confirms the full removal state before reconciliation changes the account
-  /// list that startup will serve.
-  Future<void> _verifyRemovalStateBeforeAccountsChange() async {
+  /// Confirms the full removal state before startup serves accounts.
+  Future<void> _verifyRemovalState() async {
     _accountListState = _accountListState.copyWith(
       removalStateUnavailable: true,
     );

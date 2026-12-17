@@ -468,12 +468,28 @@ class CurrentAccountNotifier extends Notifier<Account?> {
           _reportPruningFailure(error);
         }
       } finally {
-        await _selectNow(
-          null,
-          invalidateState: true,
-          beforePublish: () =>
-              ref.read(authExpiredProvider.notifier).expire(expected),
-        );
+        try {
+          await _selectNow(
+            null,
+            invalidateState: true,
+            beforePublish: () =>
+                ref.read(authExpiredProvider.notifier).expire(expected),
+          );
+        } on PlatformException catch (error) {
+          _reportPruningFailure(error);
+        } on MissingPluginException catch (error) {
+          _reportPruningFailure(error);
+        } on FileSystemException catch (error) {
+          _reportPruningFailure(error);
+        } on ProcessException catch (error) {
+          _reportPruningFailure(error);
+        } on AppAlreadyOpenException catch (error) {
+          _reportPruningFailure(error);
+        } on AccountStorageUnavailableException catch (error) {
+          _reportPruningFailure(error);
+        } on CorruptProfileStateException catch (error) {
+          _reportPruningFailure(error);
+        }
       }
     });
   }

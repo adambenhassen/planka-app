@@ -78,6 +78,47 @@ class _UnavailableKeyring extends FakeStorage {
   }
 }
 
+class _FailOnceStagedAccountsReadStorage extends FakeStorage {
+  var failStagedAccountsRead = true;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == 'staged.accounts' && failStagedAccountsRead) {
+      failStagedAccountsRead = false;
+      throw FileSystemException('temporary staged read failure', key);
+    }
+    return super.read(key);
+  }
+}
+
+class _FailOnceRemovalReadKeyring extends FakeStorage {
+  var failRemovalRead = true;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == 'accountRemovalFailures' && failRemovalRead) {
+      failRemovalRead = false;
+      throw PlatformException(code: 'temporary-keyring-read-failure');
+    }
+    return super.read(key);
+  }
+}
+
+class _FailOnceDeleteStorage extends FakeStorage {
+  final failedDelete = Completer<void>();
+  String? failDeleteKey;
+
+  @override
+  Future<void> delete(String key) async {
+    if (key == failDeleteKey) {
+      failDeleteKey = null;
+      if (!failedDelete.isCompleted) failedDelete.complete();
+      throw FileSystemException('temporary delete failure', key);
+    }
+    await super.delete(key);
+  }
+}
+
 class _GatedRemovalIntentStorage extends FakeStorage {
   final removalIntentWriteStarted = Completer<void>();
   final releaseRemovalIntentWrite = Completer<void>();
@@ -1040,6 +1081,159 @@ void main() {
     expect(output, contains('FormatException at offset'));
     expect(output, isNot(contains('raw-account-token')));
   });
+
+  test(
+    'pending current id rollback is recovered before a failed merge probe',
+    () async {
+      final accountA = Account(
+        serverUrl: 'https://rollback-probe.example',
+        token: 'rollback-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final accountB = Account(
+        serverUrl: accountA.serverUrl,
+        token: 'rollback-b-token',
+        userId: 'b',
+        displayName: 'B',
+      );
+      final keyring = FakeStorage()
+        ..data['accounts'] = jsonEncode([accountA.toJson(), accountB.toJson()])
+        ..data['currentAccountId'] = accountA.id;
+      final files = _FailOnceStagedAccountsReadStorage()
+        ..data['keyringHeld'] = 'true'
+        ..data['accounts'] = jsonEncode([accountA.toJson(), accountB.toJson()])
+        ..data['fallback.accounts'] = 'merge'
+        ..data['staged.accounts'] = 'true'
+        ..data['currentAccountId'] = accountB.id
+        ..data['fallback.currentAccountId'] = 'merge'
+        ..data['rollback.currentAccountId'] = jsonEncode({
+          'file': accountA.id,
+          'marker': 'merge',
+          'state': 'pending',
+        });
+      final store = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
+      final container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(currentAccountProvider.notifier).restore();
+
+      expect(container.read(currentAccountProvider)?.id, accountA.id);
+      expect(files.data['currentAccountId'], accountA.id);
+      expect(files.data, isNot(contains('rollback.currentAccountId')));
+    },
+  );
+
+  test(
+    'a transient removal-state read failure still restores the saved account',
+    () async {
+      final accountA = Account(
+        serverUrl: 'https://removal-read-retry.example',
+        token: 'removal-read-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final keyring = _FailOnceRemovalReadKeyring();
+      final files = FakeStorage()
+        ..data['accounts'] = jsonEncode([accountA.toJson()])
+        ..data['currentAccountId'] = accountA.id;
+      final store = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
+      final container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(currentAccountProvider.notifier).restore();
+
+      expect(keyring.failRemovalRead, isFalse);
+      expect(container.read(currentAccountProvider)?.id, accountA.id);
+      expect(container.read(signInBlockedProvider), isFalse);
+    },
+  );
+
+  test(
+    'a failed expired current-id delete reports persistence failure after pruning',
+    () async {
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      server.listen((request) {
+        request.response.statusCode = 401;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"message":"expired C"}');
+        request.response.close();
+      });
+      addTearDown(() => server.close());
+
+      final accountA = Account(
+        serverUrl: 'https://keyring-account.example',
+        token: 'keyring-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final accountC = Account(
+        serverUrl: 'http://127.0.0.1:${server.port}',
+        token: 'cold-outage-c-token',
+        userId: 'c',
+        displayName: 'C',
+      );
+      final keyring = _UnavailableKeyring()
+        ..data['accounts'] = jsonEncode([accountA.toJson()])
+        ..data['currentAccountId'] = accountA.id;
+      final files = _FailOnceDeleteStorage()..data['keyringHeld'] = 'true';
+      final store = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
+      final container = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(currentAccountProvider.notifier).restore();
+      expect(container.read(currentAccountProvider), isNull);
+      await container.read(accountsProvider.future);
+      await container.read(accountsProvider.notifier).upsert(accountC);
+      await container.read(currentAccountProvider.notifier).select(accountC);
+      files.failDeleteKey = 'currentAccountId';
+
+      await expectLater(
+        container.read(apiProvider).get('/protected'),
+        throwsA(isA<ApiException>()),
+      );
+      await files.failedDelete.future;
+      await pumpEventQueue();
+
+      expect(container.read(currentAccountProvider), isNull);
+      expect(container.read(authExpiredProvider)?.id, accountC.id);
+      expect(jsonDecode(files.data['accounts']!) as List, isEmpty);
+      expect(files.data['currentAccountId'], accountC.id);
+      expect(
+        container.read(keyringFallbackNoticeProvider),
+        contains(KeyringFallbackNotice.expiredAccountPruningFailed),
+      );
+
+      keyring.reachable = true;
+      final restartedStore = AccountStore(
+        LinuxKeyringStore(keyring: keyring, files: files),
+      );
+      final restarted = ProviderContainer(
+        overrides: [accountStoreProvider.overrideWithValue(restartedStore)],
+      );
+      addTearDown(restarted.dispose);
+
+      await restarted.read(currentAccountProvider.notifier).restore();
+
+      expect(restarted.read(currentAccountProvider), isNull);
+      expect((await restartedStore.load()).map((account) => account.id), [
+        accountA.id,
+      ]);
+      expect(keyring.data['currentAccountId'], accountC.id);
+    },
+  );
 
   test(
     'corrupt keyring removal state blocks sign-in from replacing saved accounts',
