@@ -114,7 +114,7 @@ void main() {
       await restoreSession(
         () async => throw const CorruptProfileStateException(),
       ),
-      isNull,
+      isA<CorruptProfileStateException>(),
     );
     expect(
       logged.join('\n'),
