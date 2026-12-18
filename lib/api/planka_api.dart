@@ -392,9 +392,10 @@ List<Directory> Function() legacyLinuxImageCacheRoots = () => [
 
 /// Image namespace directories already swept for pre-upgrade permissions.
 final _restrictedImageNamespaces = <String>{};
+final _failedImageNamespaceSweeps = <String>{};
 
-/// Namespace preparations in flight. Failed attempts are discarded so a later
-/// request can retry them.
+/// Namespace preparations in flight. Failed legacy tree sweeps stay memoized
+/// for this process; other setup failures are discarded so they can be retried.
 final Map<String, Future<_PreparedCacheNamespace>> _imageNamespacePreparations =
     {};
 
@@ -435,7 +436,7 @@ Future<void> removeLegacyImageCache(Directory temporary) async {
   }
   if (firstFailure != null) {
     throw CachePurgeException.withCause(
-      'legacy',
+      CacheName.legacy,
       firstFailure,
       firstFailureStack ?? StackTrace.current,
     );
@@ -684,183 +685,163 @@ class AccountImageCacheManager {
     }
     if (firstFailure != null) {
       throw CachePurgeException.withCause(
-        'media',
+        CacheName.media,
         firstFailure,
         firstFailureStack ?? StackTrace.current,
       );
     }
-    final existing = _managers.remove(accountId);
-    _handles.remove(accountId);
-    void recordFailure(Object error, StackTrace stackTrace) {
-      firstFailure ??= error;
-      firstFailureStack ??= stackTrace;
+    BaseCacheManager manager;
+    try {
+      manager = _managers.remove(accountId) ?? _createManager(accountId);
+      _handles.remove(accountId);
+    } catch (e, s) {
+      throw CachePurgeException.withCause(CacheName.media, e, s);
     }
 
-    Future<void> purgeManager(
-      BaseCacheManager manager, {
-      Directory? supportDirectory,
-    }) async {
-      Object? purgeFailure;
-      StackTrace? purgeFailureStack;
-      void recordPurgeFailure(Object error, StackTrace stackTrace) {
-        purgeFailure ??= error;
-        purgeFailureStack ??= stackTrace;
+    await _waitForPending(manager, (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    });
+    final targets = await _mediaFiles(manager, (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    });
+    if (targets != null) {
+      if (manager case CacheManager concrete) {
+        concrete.store.emptyMemoryCache();
       }
-
-      await _waitForPending(manager, recordPurgeFailure);
-      final targets = await _mediaFiles(manager, recordPurgeFailure);
-      if (targets != null) {
-        if (manager case CacheManager concrete) {
-          concrete.store.emptyMemoryCache();
-        }
-        await Future.wait(
-          targets.map((target) async {
-            try {
-              if (await target.exists()) await target.delete();
-            } catch (e, s) {
-              recordPurgeFailure(e, s);
-            }
-          }),
-        );
-        for (final target in targets) {
+      await Future.wait(
+        targets.map((target) async {
           try {
-            if (await target.exists()) {
-              recordPurgeFailure(
-                StateError('Media cache targets remain'),
-                StackTrace.current,
-              );
-            }
+            if (await target.exists()) await target.delete();
           } catch (e, s) {
-            recordPurgeFailure(e, s);
+            firstFailure ??= e;
+            firstFailureStack ??= s;
           }
-        }
-      }
-      await _waitForPending(manager, recordPurgeFailure);
-      if (purgeFailure == null) {
+        }),
+      );
+      for (final target in targets) {
         try {
-          await manager.emptyCache();
-          await _waitForPending(manager, recordPurgeFailure);
-          await _verifyEmpty(manager);
+          if (await target.exists()) {
+            firstFailure ??= StateError('Media cache targets remain');
+            firstFailureStack ??= StackTrace.current;
+          }
         } catch (e, s) {
-          recordPurgeFailure(e, s);
+          firstFailure ??= e;
+          firstFailureStack ??= s;
         }
       }
+    }
+    await _waitForPending(manager, (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    });
+    try {
+      if (firstFailure == null) {
+        await manager.emptyCache();
+        await _waitForPending(manager, (e, s) {
+          firstFailure ??= e;
+          firstFailureStack ??= s;
+        });
+        await _verifyEmpty(manager);
+      }
+    } catch (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    }
 
+    try {
+      await manager.dispose();
+    } catch (e, s) {
+      firstFailure ??= e;
+      firstFailureStack ??= s;
+    }
+
+    if (firstFailure == null) {
+      if (manager case CacheManager concrete) {
+        try {
+          final fileSystem = _rawFileSystem(concrete.config.fileSystem);
+          if (fileSystem case _AccountDirectoryFileSystem accountFileSystem) {
+            final namespace = await accountFileSystem.prepareExisting();
+            if (namespace != null && await namespace.exists()) {
+              await namespace.delete(recursive: true);
+              _restrictedImageNamespaces.remove(namespace.path);
+              _imageNamespacePreparations.remove(namespace.path);
+              _failedImageNamespaceSweeps.remove(namespace.path);
+              accountFileSystem.clearPreparationAfterPurge();
+            }
+          }
+        } catch (e, s) {
+          firstFailure = e;
+          firstFailureStack = s;
+        }
+      }
+    }
+
+    if (firstFailure == null) {
+      BaseCacheManager? reconstructed;
       try {
-        await manager.dispose();
+        reconstructed = _createManager(accountId);
+        await _verifyEmpty(reconstructed);
       } catch (e, s) {
-        recordPurgeFailure(e, s);
-      }
-
-      if (purgeFailure == null) {
-        if (manager case CacheManager concrete) {
-          try {
-            final fileSystem = _rawFileSystem(concrete.config.fileSystem);
-            if (fileSystem case _AccountDirectoryFileSystem accountFileSystem) {
-              final namespace = await accountFileSystem.prepareExisting();
-              if (namespace != null && await namespace.exists()) {
-                await namespace.delete(recursive: true);
-                _restrictedImageNamespaces.remove(namespace.path);
-                _imageNamespacePreparations.remove(namespace.path);
-                accountFileSystem.clearPreparationAfterPurge();
-              }
-            }
-          } catch (e, s) {
-            recordPurgeFailure(e, s);
-          }
-        }
-      }
-
-      if (purgeFailure == null) {
-        BaseCacheManager? reconstructed;
+        firstFailure = e;
+        firstFailureStack = s;
+      } finally {
         try {
-          reconstructed = supportDirectory == null
-              ? _createManager(accountId)
-              : _createDefaultManager(
-                  accountId,
-                  null,
-                  null,
-                  null,
-                  null,
-                  null,
-                  _lifecycle,
-                  supportDirectoryOverride: supportDirectory,
-                );
-          await _verifyEmpty(reconstructed);
+          await reconstructed?.dispose();
         } catch (e, s) {
-          recordPurgeFailure(e, s);
-        } finally {
-          try {
-            await reconstructed?.dispose();
-          } catch (e, s) {
-            recordPurgeFailure(e, s);
-          }
+          firstFailure ??= e;
+          firstFailureStack ??= s;
         }
-      }
-
-      if (purgeFailure == null && supportDirectory != null) {
-        final namespace = _plankaImageCacheNamespace(accountId);
-        final index = p.join(supportDirectory.path, '$namespace.json');
-        for (final suffix in const ['', '-journal', '-wal', '-shm']) {
-          final path = '$index$suffix';
-          try {
-            await deleteOwnedLegacyCacheEntry(path);
-            if (await FileSystemEntity.type(path, followLinks: false) !=
-                FileSystemEntityType.notFound) {
-              throw FileSystemException('Media cache index remains', path);
-            }
-          } catch (e, s) {
-            recordPurgeFailure(e, s);
-          }
-        }
-      }
-      if (purgeFailure != null) {
-        recordFailure(purgeFailure!, purgeFailureStack ?? StackTrace.current);
       }
     }
 
     if (_usesDefaultCacheLayout && cachePlatformName() == 'linux') {
-      if (existing != null) {
-        await _waitForPending(existing, recordFailure);
-        try {
-          await existing.dispose();
-        } catch (e, s) {
-          recordFailure(e, s);
-        }
-      }
       try {
+        final namespace = _plankaImageCacheNamespace(accountId);
         final directories = await cacheSupportDirectoriesForPurge();
         for (final directory in directories) {
-          try {
-            final manager = _createDefaultManager(
-              accountId,
-              null,
-              null,
-              null,
-              null,
-              null,
-              _lifecycle,
-              supportDirectoryOverride: directory,
-            );
-            await purgeManager(manager, supportDirectory: directory);
-          } catch (e, s) {
-            recordFailure(e, s);
+          final namespacePath = p.join(directory.path, namespace);
+          for (final target in [
+            namespacePath,
+            p.join(directory.path, '$namespace.json'),
+          ]) {
+            try {
+              await deleteOwnedLegacyCacheEntry(target);
+              if (await FileSystemEntity.type(target, followLinks: false) !=
+                  FileSystemEntityType.notFound) {
+                throw FileSystemException('Media cache target remains', target);
+              }
+              if (target == namespacePath) {
+                _restrictedImageNamespaces.remove(namespacePath);
+                _imageNamespacePreparations.remove(namespacePath);
+                _failedImageNamespaceSweeps.remove(namespacePath);
+              }
+            } catch (error, stackTrace) {
+              logCacheFailure(
+                'legacy image cache entry not removed at ${redactDiagnostic(target)}',
+                error: error,
+                stackTrace: stackTrace,
+              );
+              firstFailure ??= error;
+              firstFailureStack ??= stackTrace;
+            }
           }
         }
-      } catch (e, s) {
-        recordFailure(e, s);
-      }
-    } else {
-      try {
-        await purgeManager(existing ?? _createManager(accountId));
-      } catch (e, s) {
-        recordFailure(e, s);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'legacy image cache locations could not be resolved',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        firstFailure ??= error;
+        firstFailureStack ??= stackTrace;
       }
     }
 
     if (firstFailure != null) {
       throw CachePurgeException.withCause(
-        'media',
+        CacheName.media,
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
       );
@@ -889,7 +870,7 @@ class AccountImageCacheManager {
     );
     if (firstFailure != null) {
       throw CachePurgeException.withCause(
-        'media',
+        CacheName.media,
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
       );
@@ -903,30 +884,22 @@ class AccountImageCacheManager {
     AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
-    AccountCacheLifecycle lifecycle, {
-    Directory? supportDirectoryOverride,
-  }) {
+    AccountCacheLifecycle lifecycle,
+  ) {
     final namespace = _plankaImageCacheNamespace(accountId);
     final storageFileSystem = fileSystem ?? LocalFileSystem();
-    Future<Directory> repositorySupportDirectory() async {
-      final override = supportDirectoryOverride;
-      if (override != null) return override;
-      return prepareCacheSupportDirectory();
-    }
-
     final location = _AccountImageCacheLocation(() async {
-      if (supportDirectoryOverride != null) {
-        return CacheSupportLocation(supportDirectoryOverride);
+      if (directory != null) {
+        return CacheSupportLocation.forTestOverride(directory);
       }
-      if (directory != null) return CacheSupportLocation(directory);
       final customProvider = cacheBaseDirectory;
       if (customProvider != null) {
-        return CacheSupportLocation(await customProvider());
+        return CacheSupportLocation.forTestOverride(await customProvider());
       }
       if (cachePlatformName() == 'linux') {
         return resolveCacheSupportLocation();
       }
-      return CacheSupportLocation(await getTemporaryDirectory());
+      return resolveTemporaryCacheLocation();
     });
     final accountFileSystem = _AccountDirectoryFileSystem(
       fileSystem: storageFileSystem,
@@ -956,10 +929,7 @@ class AccountImageCacheManager {
     } else if (directory == null && cachePermissionsApply) {
       baseConfig = Config(
         namespace,
-        repo: _OwnerOnlyCacheInfoRepository(
-          namespace,
-          repositorySupportDirectory,
-        ),
+        repo: _OwnerOnlyCacheInfoRepository(namespace),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
@@ -1026,7 +996,8 @@ class AccountImageCacheManager {
       if (identical(
         _imageNamespacePreparations[namespaceDirectory.path],
         preparation,
-      )) {
+      ) &&
+          !_failedImageNamespaceSweeps.contains(namespaceDirectory.path)) {
         _imageNamespacePreparations.remove(namespaceDirectory.path);
       }
       rethrow;
@@ -1063,7 +1034,12 @@ class AccountImageCacheManager {
       // launches skip it. Current builds restrict every entry as it is
       // created, so nothing new needs the walk.
       if (!hasMarker) {
-        await restrictCacheTree(namespaceDirectory.path);
+        try {
+          await restrictCacheTree(namespaceDirectory.path);
+        } catch (_) {
+          _failedImageNamespaceSweeps.add(namespaceDirectory.path);
+          rethrow;
+        }
         // The walk is complete even if writing its durable marker fails. Keep
         // that fact for this process so a retry does not walk the tree again.
       }
@@ -1098,7 +1074,7 @@ class AccountImageCacheManager {
       final fileSystem = _rawFileSystem(concrete.config.fileSystem);
       // Resolved once for the whole purge. Each resolution reads the platform
       // directories, so resolving it per entry repeats that work for every image.
-      _PreparedCacheNamespace? namespace;
+      _CacheDeleteNamespace? namespace;
       var opened = false;
       try {
         // Purge must fail rather than list an empty index as an empty cache.
@@ -1207,7 +1183,7 @@ final class _IndexStoreAbsent extends _IndexStoreState {
 final class _IndexStoreCreating extends _IndexStoreState {
   const _IndexStoreCreating(this.future);
 
-  final Future<CacheInfoRepository> future;
+  final Future<_IndexStoreReady> future;
 }
 
 final class _IndexStoreReady extends _IndexStoreState {
@@ -1302,28 +1278,22 @@ CacheOperationException _cacheInfoOpenFailure([RedactedCacheCause? cause]) {
 /// Files created later sit in the owner-only directory, so other local users
 /// cannot reach them.
 class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
-  _OwnerOnlyCacheInfoRepository(this._namespace, this._supportDirectory);
+  _OwnerOnlyCacheInfoRepository(this._namespace);
 
   final String _namespace;
-  final Future<Directory> Function() _supportDirectory;
   _IndexStoreState _storeState = const _IndexStoreAbsent();
-  String? _failedIndexPath;
 
   _IndexStoreReady? get _readyStore {
     final state = _storeState;
     return state is _IndexStoreReady ? state : null;
   }
 
-  int get _openConnections => _readyStore?.openState.connections ?? 0;
-
-  bool get _connected => _openConnections > 0;
-
   /// A failed creation is not kept: the next call creates the store again, so
   /// a permission problem that was fixed in the meantime does not stick.
-  Future<CacheInfoRepository> get _store {
+  Future<_IndexStoreReady> get _store {
     switch (_storeState) {
-      case _IndexStoreReady(:final repository):
-        return Future.value(repository);
+      case _IndexStoreReady():
+        return Future.value(_storeState as _IndexStoreReady);
       case _IndexStoreCreating(:final future):
         return future;
       case _IndexStoreAbsent():
@@ -1345,37 +1315,26 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     return attempt;
   }
 
-  Future<CacheInfoRepository> _createStore() async {
-    _failedIndexPath = null;
-    final support = await _supportDirectory();
+  Future<_IndexStoreReady> _createStore() async {
+    final support = await prepareCacheSupportDirectory();
     await support.create(recursive: true);
     await restrictCacheDirectory(support.path);
     final index = p.join(
       support.path,
       Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
     );
-    _failedIndexPath = index;
     await restrictCacheIndex(index);
     if (!Platform.isMacOS && !await File(index).exists()) {
       await writeCacheFile(File(index), '[]');
     }
     final store = indexStoreFactory(index);
-    _storeState = _IndexStoreReady(index, store, _IndexOpenState());
-    _failedIndexPath = null;
-    return store;
+    final ready = _IndexStoreReady(index, store, _IndexOpenState());
+    _storeState = ready;
+    return ready;
   }
 
-  Future<void> _verifyFailedIndexIfPresent() async {
-    final index = _failedIndexPath;
-    if (index == null) return;
-    await restrictCacheIndex(index);
-    _failedIndexPath = null;
-  }
-
-  Future<void> _restrictIndex() async {
-    final state = _readyStore;
-    if (state == null) return;
-    await restrictCacheIndex(state.index);
+  Future<void> _restrictIndex(_IndexStoreReady ready) async {
+    await restrictCacheIndex(ready.index);
   }
 
   /// Opens [store] and restricts the index. If the restriction fails, the
@@ -1384,26 +1343,26 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// fails, [store] is discarded when it has no other open connections: a store
   /// whose open threw can leave its own connection pending, so a later open
   /// would wait forever.
-  Future<void> _connect(CacheInfoRepository store) async {
-    final openState = _readyStore?.openState;
-    if (openState == null) throw StateError('Cache index store is not ready');
+  Future<void> _connect(_IndexStoreReady ready) async {
+    final store = ready.repository;
+    final openState = ready.openState;
     // Validate the index path before the repository opens it. Closing a store
     // after a failed post-open check can write through a symlink.
-    await _restrictIndex();
+    await _restrictIndex(ready);
     final bool opened;
     try {
       opened = await store.open();
     } catch (_) {
-      if (openState.connections == 0) _discard(store);
+      if (openState.connections == 0) _discard(ready);
       rethrow;
     }
     if (!opened) {
-      if (openState.connections == 0) _discard(store);
+      if (openState.connections == 0) _discard(ready);
       throw _cacheInfoOpenFailure();
     }
     openState.acquire();
     try {
-      await _restrictIndex();
+      await _restrictIndex(ready);
     } catch (error, stackTrace) {
       try {
         await openState.release(store.close);
@@ -1420,9 +1379,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   /// Forgets [store] after its open failed. The next request creates a new
   /// store, so a failure that was fixed in the meantime does not stick.
-  void _discard(CacheInfoRepository store) {
+  void _discard(_IndexStoreReady ready) {
     final state = _readyStore;
-    if (state == null || !identical(state.repository, store)) return;
+    if (!identical(state, ready)) return;
     _storeState = const _IndexStoreAbsent();
   }
 
@@ -1431,12 +1390,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// repository failed to open, so the failure has to surface here instead. A
   /// failure is not kept, so the next request tries again.
   Future<void> ensureReady() async {
-    final store = await _store;
-    final openState = _readyStore?.openState;
-    if (openState == null) throw StateError('Cache index store is not ready');
+    final ready = await _store;
+    final openState = ready.openState;
     final existing = openState.ready;
     if (existing != null) return existing;
-    final attempt = _prepare(store, openState);
+    final attempt = _prepare(ready, openState);
     openState.setReady(attempt);
     unawaited(
       attempt.then<void>(
@@ -1450,14 +1408,14 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   }
 
   Future<void> _prepare(
-    CacheInfoRepository store,
+    _IndexStoreReady ready,
     _IndexOpenState openState,
   ) async {
     if (openState.connections > 0) {
-      await _restrictIndex();
+      await _restrictIndex(ready);
     } else {
       try {
-        await _ensureOpen(store, openState);
+        await _ensureOpen(ready, openState);
       } on CacheOperationException {
         rethrow;
       } catch (error, stackTrace) {
@@ -1474,13 +1432,13 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// Explicit purge opens use [_connect] directly because each one has its own
   /// matching close.
   Future<void> _ensureOpen(
-    CacheInfoRepository store,
+    _IndexStoreReady ready,
     _IndexOpenState openState,
   ) {
     if (openState.connections > 0) return Future.value();
     final existing = openState.opening;
     if (existing != null) return existing;
-    final attempt = _connect(store);
+    final attempt = _connect(ready);
     openState.setOpening(attempt);
 
     unawaited(
@@ -1493,7 +1451,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   }
 
   @override
-  Future<bool> exists() async => (await _store).exists();
+  Future<bool> exists() async => (await _store).repository.exists();
 
   /// The library's initial open is shared with [ensureReady] when both race at
   /// startup. Later opens each acquire a connection. Purge opens use
@@ -1517,11 +1475,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   @override
   Future<bool> open() async {
     try {
-      final store = await _store;
-      if (_connected) {
-        await _connect(store);
+      final ready = await _store;
+      if (ready.openState.connections > 0) {
+        await _connect(ready);
       } else {
-        await _ensureOpen(store, _readyStore!.openState);
+        await _ensureOpen(ready, ready.openState);
       }
       return true;
     } catch (e, stackTrace) {
@@ -1536,72 +1494,66 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   @override
   Future<dynamic> updateOrInsert(CacheObject cacheObject) async =>
-      (await _store).updateOrInsert(cacheObject);
+      (await _store).repository.updateOrInsert(cacheObject);
 
   @override
   Future<CacheObject> insert(
     CacheObject cacheObject, {
     bool setTouchedToNow = true,
   }) async =>
-      (await _store).insert(cacheObject, setTouchedToNow: setTouchedToNow);
+      (await _store).repository.insert(
+        cacheObject,
+        setTouchedToNow: setTouchedToNow,
+      );
 
   @override
-  Future<CacheObject?> get(String key) async => (await _store).get(key);
+  Future<CacheObject?> get(String key) async =>
+      (await _store).repository.get(key);
 
   @override
-  Future<int> delete(int id) async => (await _store).delete(id);
+  Future<int> delete(int id) async => (await _store).repository.delete(id);
 
   @override
   Future<int> deleteAll(Iterable<int> ids) async =>
-      (await _store).deleteAll(ids);
+      (await _store).repository.deleteAll(ids);
 
   @override
   Future<int> update(
     CacheObject cacheObject, {
     bool setTouchedToNow = true,
   }) async =>
-      (await _store).update(cacheObject, setTouchedToNow: setTouchedToNow);
+      (await _store).repository.update(
+        cacheObject,
+        setTouchedToNow: setTouchedToNow,
+      );
 
   @override
   Future<List<CacheObject>> getAllObjects() async =>
-      (await _store).getAllObjects();
+      (await _store).repository.getAllObjects();
 
   @override
   Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async =>
-      (await _store).getObjectsOverCapacity(capacity);
+      (await _store).repository.getObjectsOverCapacity(capacity);
 
   @override
   Future<List<CacheObject>> getOldObjects(Duration maxAge) async =>
-      (await _store).getOldObjects(maxAge);
+      (await _store).repository.getOldObjects(maxAge);
 
   @override
   Future<bool> close() async {
-    final state = _storeState;
-    if (state is _IndexStoreAbsent) {
-      await _verifyFailedIndexIfPresent();
-      return true;
-    }
-    final CacheInfoRepository store;
-    try {
-      store = state is _IndexStoreReady
-          ? state.repository
-          : await (state as _IndexStoreCreating).future;
-    } catch (_) {
-      // Failed index preparation left no store to close. Do not retry its
-      // location resolution as part of disposal.
-      await _verifyFailedIndexIfPresent();
-      return true;
-    }
-    final openState = _readyStore?.openState;
-    final closed = openState != null && openState.connections > 0
+    final ready = await _store;
+    final store = ready.repository;
+    final openState = ready.openState;
+    final closed = openState.connections > 0
         ? await openState.release(store.close)
         : await store.close();
-    await _restrictIndex();
+    await _restrictIndex(ready);
     return closed;
   }
 
   @override
-  Future<void> deleteDataFile() async => (await _store).deleteDataFile();
+  Future<void> deleteDataFile() async =>
+      (await _store).repository.deleteDataFile();
 }
 
 /// Tracks cache metadata writes that flutter_cache_manager starts without
@@ -1800,7 +1752,7 @@ CacheInfoRepository trackCacheInfoRepositoryForTesting(
 /// Creates the owner-only index repository used to exercise concurrent opens.
 @visibleForTesting
 CacheInfoRepository ownerOnlyCacheInfoRepositoryForTesting(String namespace) =>
-    _OwnerOnlyCacheInfoRepository(namespace, prepareCacheSupportDirectory);
+    _OwnerOnlyCacheInfoRepository(namespace);
 
 class _TrackedRepositoryFailure {
   _TrackedRepositoryFailure(this.error, this.stackTrace);
@@ -2279,71 +2231,19 @@ class _AccountCacheHandle implements BaseCacheManager {
 final AccountImageCacheManager plankaImageCacheManager =
     AccountImageCacheManager(lifecycle: accountCacheLifecycle);
 
-final _ownerOnlyFilePreparations = <String, Future<void>>{};
-
 /// Makes [path] owner-only before bytes are written to it. A missing file is
-/// created exclusively and removed if it cannot be restricted. An existing
-/// file is only restricted, never truncated.
-Future<void> _prepareOwnerOnlyFile(String path) {
-  final existing = _ownerOnlyFilePreparations[path];
-  if (existing != null) return existing;
-  late final Future<void> preparation;
-  preparation = _prepareOwnerOnlyFileOnce(path).whenComplete(() {
-    if (identical(_ownerOnlyFilePreparations[path], preparation)) {
-      _ownerOnlyFilePreparations.remove(path);
-    }
-  });
-  _ownerOnlyFilePreparations[path] = preparation;
-  return preparation;
-}
-
-Future<void> _prepareOwnerOnlyFileOnce(String path) async {
+/// created empty at 0600; an existing one is only restricted, never truncated,
+/// because an append-mode write keeps its bytes.
+Future<void> _prepareOwnerOnlyFile(String path) async {
   final file = io.File(path);
-  // Validate existing paths before attempting exclusive creation. This avoids
-  // following a symlink and preserves files another writer already created.
+  // Validate an existing path before opening it, since append mode would
+  // otherwise follow a symlink before the type check.
   await restrictCacheFile(path);
-  var created = false;
+  final handle = await file.open(mode: io.FileMode.append);
   try {
-    await file.create(exclusive: true);
-    created = true;
-  } on FileSystemException catch (error, stackTrace) {
-    if (await FileSystemEntity.type(path, followLinks: false) ==
-        FileSystemEntityType.file) {
-      await _restrictAndVerifyOwnerOnlyFile(path);
-      return;
-    }
-    Error.throwWithStackTrace(error, stackTrace);
-  }
-  try {
-    await _restrictAndVerifyOwnerOnlyFile(path);
-  } catch (error, stackTrace) {
-    if (created) {
-      try {
-        await file.delete();
-      } catch (cleanupError, cleanupStackTrace) {
-        logCacheFailure(
-          'failed cache file cleanup after permission rejection',
-          error: cleanupError,
-          stackTrace: cleanupStackTrace,
-        );
-      }
-    }
-    Error.throwWithStackTrace(error, stackTrace);
-  }
-}
-
-Future<void> _restrictAndVerifyOwnerOnlyFile(String path) async {
-  await restrictCacheFile(path);
-  if (await FileSystemEntity.type(path, followLinks: false) !=
-      FileSystemEntityType.file) {
-    throw CachePermissionException(
-      'Cache file ${redactDiagnostic(path)} could not be verified',
-    );
-  }
-  if ((await FileStat.stat(path)).mode & 0x1FF != 0x180) {
-    throw CachePermissionException(
-      'Cache file ${redactDiagnostic(path)} is not owner-only',
-    );
+    await restrictCacheFile(path);
+  } finally {
+    await handle.close();
   }
 }
 
@@ -2693,7 +2593,13 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
             throw AccountCacheClosedException();
           }
           _lease.ensureOpen();
-          final sink = _openDelegate();
+          final io.IOSink sink;
+          try {
+            sink = _openDelegate();
+          } catch (error, stackTrace) {
+            _logDelegateFailure(error, stackTrace);
+            rethrow;
+          }
           _state = _LifecycleSinkOpen(sink);
           return sink;
         });
@@ -2708,8 +2614,9 @@ class _LifecycleSinkConsumer implements StreamConsumer<List<int>> {
       io.IOSink? sink;
       try {
         sink = await future;
-      } catch (_) {
-        // The owner-only setup failure was already logged by `ready`.
+      } catch (error, stackTrace) {
+        // Keep failures visible even when the owner sink is the only observer.
+        _logDelegateFailure(error, stackTrace);
       }
       if (sink != null && _state is _LifecycleSinkOpen) {
         try {
@@ -2917,10 +2824,20 @@ class _AccountImageCacheLocation {
   Future<Directory> prepare() => resolve();
 }
 
-/// A safe namespace handle for prepared access or deletion after a failed
-/// preparation. File handles exposed by it are deletion-only.
+/// A namespace handle returned only after its owner-only preparation succeeds.
 final class _PreparedCacheNamespace {
   _PreparedCacheNamespace(this._directory);
+
+  final file.Directory _directory;
+
+  Future<bool> exists() => _directory.exists();
+
+  _CacheDeleteNamespace forDeletion() => _CacheDeleteNamespace(_directory);
+}
+
+/// A purge handle exposes deletion operations without a writer or open method.
+final class _CacheDeleteNamespace {
+  _CacheDeleteNamespace(this._directory);
 
   final file.Directory _directory;
 
@@ -2948,7 +2865,7 @@ final class _PreparedCacheNamespace {
   }
 }
 
-/// A purge handle exposes deletion operations without a writer or open method.
+/// A deletion handle exposes no operation that can create or write a file.
 final class _CacheDeleteTarget {
   _CacheDeleteTarget(this._target);
 
@@ -3021,7 +2938,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
     _prepared = null;
   }
 
-  Future<_PreparedCacheNamespace?> prepareExisting() async {
+  Future<_CacheDeleteNamespace?> prepareExisting() async {
     final existing = _prepared;
     var preparationFailed = false;
     if (existing != null) {
@@ -3031,22 +2948,24 @@ class _AccountDirectoryFileSystem implements FileSystem {
       } catch (_) {
         preparationFailed = true;
       }
-      if (namespace != null && await namespace.exists()) return namespace;
+      if (namespace != null && await namespace.exists()) {
+        return namespace.forDeletion();
+      }
     }
     final base = await _location.resolve();
     final directory = _fileSystem.directory(p.join(base.path, _namespace));
     if (!await directory.exists()) return null;
-    if (preparationFailed) return _PreparedCacheNamespace(directory);
+    if (preparationFailed) return _CacheDeleteNamespace(directory);
     final processPreparation = _imageNamespacePreparations[directory.path];
     if (processPreparation != null) {
       try {
         final namespace = await processPreparation;
-        if (await namespace.exists()) return namespace;
+        if (await namespace.exists()) return namespace.forDeletion();
       } catch (_) {
-        return _PreparedCacheNamespace(directory);
+        return _CacheDeleteNamespace(directory);
       }
     }
-    return prepare();
+    return (await prepare()).forDeletion();
   }
 
   @override

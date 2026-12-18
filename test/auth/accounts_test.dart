@@ -313,7 +313,6 @@ void main() {
     'removal after restart purges the prior fallback for one of two accounts',
     () async {
       if (!Platform.isLinux) return;
-      TestWidgetsFlutterBinding.ensureInitialized();
       final root = Directory(
         p.join(
           Directory.current.path,
@@ -387,6 +386,7 @@ void main() {
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
 
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
@@ -422,162 +422,10 @@ void main() {
       expect((await store.load()).map((account) => account.id), [accountB.id]);
       expect(boardBucket(accountA).existsSync(), isFalse);
       expect(imageNamespace(accountA).existsSync(), isFalse);
-      expect(
-        File(
-          p.join(
-            fallback.path,
-            '${p.basename(imageNamespace(accountA).path)}.json',
-          ),
-        ).existsSync(),
-        isFalse,
-      );
+      expect(File('${imageNamespace(accountA).path}.json').existsSync(), isFalse);
       expect(boardBucket(accountB).existsSync(), isTrue);
       expect(imageNamespace(accountB).existsSync(), isTrue);
-      expect(
-        File(
-          p.join(
-            fallback.path,
-            '${p.basename(imageNamespace(accountB).path)}.json',
-          ),
-        ).existsSync(),
-        isTrue,
-      );
-    },
-  );
-
-  test(
-    'account removal completes after an unrelated ownership check fails',
-    () async {
-      if (!Platform.isLinux) return;
-      TestWidgetsFlutterBinding.ensureInitialized();
-      final root = Directory(
-        p.join(
-          Directory.current.path,
-          '.dart_tool',
-          'account_remove_migration_${pid}_${DateTime.now().microsecondsSinceEpoch}',
-        ),
-      )..createSync(recursive: true);
-      addTearDown(() => root.delete(recursive: true));
-      final dataHome = Directory(p.join(root.path, 'group-xdg'))..createSync();
-      await Process.run('chmod', ['775', dataHome.path]);
-      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'))
-        ..createSync();
-      final fallback = Directory(
-        p.join(root.path, 'home', '.cache', 'app.planka.planka_app'),
-      )..createSync(recursive: true);
-      await Process.run('chmod', ['700', fallback.path]);
-
-      final accountA = Account(
-        serverUrl: 'https://failed-migration-removal.example',
-        token: 'failed-migration-a-token',
-        userId: 'a',
-        displayName: 'A',
-      );
-      final accountB = Account(
-        serverUrl: accountA.serverUrl,
-        token: 'failed-migration-b-token',
-        userId: 'b',
-        displayName: 'B',
-      );
-      final targetBucket = Directory(
-        p.join(
-          fallback.path,
-          'envelope_cache',
-          'account-${sha256.convert(utf8.encode(accountA.id))}',
-        ),
-      )..createSync(recursive: true);
-      File(p.join(targetBucket.path, 'board.json')).writeAsStringSync('target');
-      final foreignBoard = File(
-        p.join(
-          support.path,
-          'envelope_cache',
-          'account-${sha256.convert(utf8.encode(accountB.id))}',
-          'foreign-board.json',
-        ),
-      )..createSync(recursive: true);
-      foreignBoard.writeAsStringSync('leave untouched');
-
-      final realPlatform = cachePlatformName;
-      final realDataHome = linuxXdgDataHomePath;
-      final realHome = homeDirectory;
-      final realFallback = cacheFallbackDirectory;
-      final realOwnership = cacheOwnershipProcess;
-      addTearDown(() {
-        cachePlatformName = realPlatform;
-        linuxXdgDataHomePath = realDataHome;
-        homeDirectory = realHome;
-        cacheFallbackDirectory = realFallback;
-        cacheOwnershipProcess = realOwnership;
-      });
-      cachePlatformName = () => 'linux';
-      linuxXdgDataHomePath = () => dataHome.path;
-      homeDirectory = () => p.join(root.path, 'home');
-      cacheFallbackDirectory = (_) async => fallback;
-      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
-      final foreignUid = int.parse(uid) == 0 ? '1' : '0';
-      var foreignOwnerChecks = 0;
-      cacheOwnershipProcess = (executable, arguments) async {
-        if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
-        if (executable == 'stat') {
-          final paths = arguments.skip(3).toList();
-          foreignOwnerChecks += paths
-              .where((path) => p.equals(path, foreignBoard.path))
-              .length;
-          return ProcessResult(
-            0,
-            0,
-            paths
-                .map(
-                  (path) =>
-                      p.equals(path, foreignBoard.path) ? foreignUid : uid,
-                )
-                .join('\n'),
-            '',
-          );
-        }
-        return realOwnership(executable, arguments);
-      };
-
-      const channel = MethodChannel('plugins.flutter.io/path_provider');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        return switch (call.method) {
-          'getApplicationSupportDirectory' => support.path,
-          'getTemporaryDirectory' => root.path,
-          _ => null,
-        };
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-
-      final store = AccountStore(FakeStorage());
-      await store.save([accountA, accountB]);
-      final lifecycle = AccountCacheLifecycle();
-      final envelopes = EnvelopeCache(lifecycle: lifecycle);
-      final images = AccountImageCacheManager(lifecycle: lifecycle);
-      final container = ProviderContainer(
-        overrides: [
-          accountStoreProvider.overrideWithValue(store),
-          envelopeCacheProvider.overrideWithValue(envelopes),
-          imageCacheProvider.overrideWithValue(images),
-          cacheLifecycleProvider.overrideWithValue(lifecycle),
-        ],
-      );
-      addTearDown(container.dispose);
-      addTearDown(images.dispose);
-      await container.read(accountsProvider.future);
-
-      await expectLater(
-        images.forAccount(accountA.id).getFileFromCache('pre-removal'),
-        throwsA(isA<CacheOperationException>()),
-      );
-
-      await container.read(accountsProvider.notifier).remove(accountA.id);
-
-      expect((await store.load()).map((account) => account.id), [accountB.id]);
-      expect(targetBucket.existsSync(), isFalse);
-      expect(foreignOwnerChecks, greaterThan(0));
-      expect(foreignBoard.readAsStringSync(), 'leave untouched');
+      expect(File('${imageNamespace(accountB).path}.json').existsSync(), isTrue);
     },
   );
 

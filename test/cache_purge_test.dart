@@ -25,11 +25,12 @@ void main() {
     );
 
     final error = CachePurgeException.withCause(
-      'media',
+      CacheName.media,
       cause,
       StackTrace.current,
     );
 
+    expect(error.cacheName, CacheName.media);
     expect(error.cause, same(cause.cause));
     expect(error.cause.message, contains('index could not be restricted'));
     expect(error.cause.errorType, 'StateError');
@@ -38,11 +39,12 @@ void main() {
 
   test('a purge exception reports its redacted cause', () {
     final error = CachePurgeException.withCause(
-      'account',
+      CacheName.account,
       StateError('purge failed token=s3cretvalue'),
       StackTrace.current,
     );
 
+    expect(error.cacheName, CacheName.account);
     expect(error.toString(), contains('CachePurgeException(account)'));
     expect(error.toString(), contains('[REDACTED]'));
     expect(error.toString(), isNot(contains('s3cretvalue')));

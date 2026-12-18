@@ -97,7 +97,8 @@ class EnvelopeCache {
 
   /// The base directory, created and restricted once. Every root under it
   /// shares that preparation, so a warm read does not repeat it for each root.
-  /// A failed preparation is not kept: the next call prepares the base again.
+  /// A failed base setup can be retried; shared migration failures use the
+  /// process-wide memo in the support-location resolver.
   Future<Directory>? _preparedBase;
 
   Future<Directory> _baseDirectory() async {
@@ -236,9 +237,10 @@ class EnvelopeCache {
   }
 
   /// Restricts what an earlier build wrote into [root] with default
-  /// permissions. Concurrent first reads share one sweep. Failed sweeps are
-  /// removed so a later access can retry. The sweep marks buckets it secured,
-  /// so a bucket is not walked again on its first write.
+  /// permissions. Concurrent first reads share one sweep. A failed sweep stays
+  /// memoized for this process and can be retried after restart. The sweep
+  /// marks buckets it secured, so a bucket is not walked again on its first
+  /// write.
   Future<void> _sweepRoot(Directory root) {
     final existing = _rootSweeps[root.path];
     if (existing != null) return existing;
@@ -251,9 +253,6 @@ class EnvelopeCache {
         _restrictedRoots.add(root.path);
       },
       onError: (Object error, StackTrace stackTrace) {
-        if (identical(_rootSweeps[root.path], sweep)) {
-          _rootSweeps.remove(root.path);
-        }
         logCacheFailure(
           'Envelope cache root sweep failed at ${redactDiagnostic(root.path)}',
           error: error,
@@ -463,7 +462,7 @@ class EnvelopeCache {
         recordFailure(fallbackError, fallbackStack);
         lease.ensureOpen();
         throw CachePurgeException.withCause(
-          'envelopes',
+          CacheName.envelopes,
           firstFailure!,
           firstFailureStack ?? StackTrace.current,
         );
@@ -536,7 +535,7 @@ class EnvelopeCache {
     lease.ensureOpen();
     if (firstFailure != null) {
       throw CachePurgeException.withCause(
-        'envelopes',
+        CacheName.envelopes,
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
       );
@@ -550,7 +549,7 @@ class EnvelopeCache {
     try {
       await _lifecycle.beginRemoval(accountId);
     } catch (e, s) {
-      throw CachePurgeException.withCause('envelopes', e, s);
+      throw CachePurgeException.withCause(CacheName.envelopes, e, s);
     }
     Object? firstFailure;
     StackTrace? firstFailureStack;
@@ -580,8 +579,7 @@ class EnvelopeCache {
     } catch (e, s) {
       final failedMigrationWasAlreadyPurged =
           legacyPurgeSucceeded &&
-          e is CachePermissionException &&
-          e.message == 'Shared cache migration could not verify all cache entries';
+          e is CacheSupportMigrationException;
       if (!failedMigrationWasAlreadyPurged) {
         firstFailure ??= e;
         firstFailureStack ??= s;
@@ -707,7 +705,7 @@ class EnvelopeCache {
 
     if (firstFailure != null) {
       throw CachePurgeException.withCause(
-        'envelopes',
+        CacheName.envelopes,
         firstFailure!,
         firstFailureStack ?? StackTrace.current,
       );

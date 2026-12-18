@@ -32,17 +32,18 @@ enum CacheOperation {
   fileService,
 }
 
+enum CacheName { account, envelopes, legacy, media }
+
 /// A cache purge did not remove every target entry.
 ///
 /// The cause is retained only as a redacted summary. Keeping the original
 /// exception here would let a filesystem or transport error retain a token
 /// after the purge crossed a security boundary.
 class CachePurgeException implements Exception {
-  CachePurgeException._(String cacheName, this.cause)
-    : cacheName = _safeName(cacheName);
+  CachePurgeException._(this.cacheName, this.cause);
 
   factory CachePurgeException.withCause(
-    String cacheName,
+    CacheName cacheName,
     Object error,
     StackTrace stackTrace,
   ) {
@@ -55,16 +56,11 @@ class CachePurgeException implements Exception {
     return CachePurgeException._(cacheName, cause);
   }
 
-  final String cacheName;
+  final CacheName cacheName;
   final RedactedCacheCause cause;
 
   @override
-  String toString() => 'CachePurgeException($cacheName): $cause';
-
-  static String _safeName(String value) => switch (value) {
-    'account' || 'envelopes' || 'legacy' || 'media' => value,
-    _ => 'cache',
-  };
+  String toString() => 'CachePurgeException(${cacheName.name}): $cause';
 }
 
 /// A cache backend failed. The cause and its stack are kept only after
