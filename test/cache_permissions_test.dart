@@ -484,6 +484,8 @@ void main() {
     final encodedKey = base64Url.encode(utf8.encode(legacyKey));
     final legacyFile = File(p.join(boardRoot.path, '$encodedKey.json'))
       ..writeAsStringSync('{}');
+    final malformedFile = File(p.join(boardRoot.path, 'invalid-!name.json'))
+      ..writeAsStringSync('{}');
     final realPlatform = cachePlatformName;
     addTearDown(() => cachePlatformName = realPlatform);
     cachePlatformName = () => 'linux';
@@ -525,6 +527,13 @@ void main() {
     expect(failures.join('\n'), contains('[REDACTED]'));
     expect(failures.join('\n'), isNot(contains('legacysecret')));
     expect(failures.toSet(), hasLength(2));
+    expect(
+      messages,
+      contains(
+        contains('legacy board cache filename could not be decoded'),
+      ),
+    );
+    expect(messages.join('\n'), contains(p.basename(malformedFile.path)));
   });
 
   test('purging accounts skips a missing fallback under writable .cache', () async {

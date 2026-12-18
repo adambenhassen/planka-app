@@ -1452,6 +1452,59 @@ void main() {
     },
   );
 
+  test('100 uncached image writes record chmod subprocess cost', () async {
+    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    final root = await Directory.systemTemp.createTemp('media_chmod_batch');
+    addTearDown(() => root.delete(recursive: true));
+    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    const account = 'https://planka.example#chmod-batch';
+    final namespace = Directory(
+      p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+    );
+    final cache = AccountImageCacheManager(
+      lifecycle: AccountCacheLifecycle(),
+      cacheBaseDirectory: () async => root,
+      createRepository: (name) => JsonCacheInfoRepository.withFile(
+        File(p.join(metadata.path, '$name.json')),
+      ),
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
+    final chmodPaths = <String>[];
+    final realChmod = chmodProcess;
+    chmodProcess = (executable, arguments) async {
+      chmodPaths.addAll(
+        arguments.skip(1).where(
+          (path) =>
+              p.isWithin(namespace.path, path) &&
+              !p.basename(path).startsWith('.owner-only'),
+        ),
+      );
+      return realChmod(executable, arguments);
+    };
+    addTearDown(() => chmodProcess = realChmod);
+    final handle = cache.forAccount(account);
+    final stopwatch = Stopwatch()..start();
+
+    for (var index = 0; index < 100; index++) {
+      final url = 'https://planka.example/media/uncached-$index.png';
+      await handle.putFile(
+        url,
+        Uint8List.fromList([index % 256]),
+        key: plankaImageCacheKey(account, url),
+        fileExtension: 'png',
+      );
+    }
+
+    stopwatch.stop();
+    expect(chmodPaths, hasLength(100));
+    expect(chmodPaths.toSet(), hasLength(100));
+    debugPrint(
+      '100 uncached image writes: ${stopwatch.elapsedMilliseconds} ms; '
+      '${chmodPaths.length} chmod subprocess calls',
+    );
+  });
+
   test('the default image cache uses application support on Linux', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final realPlatform = cachePlatformName;
@@ -2682,7 +2735,7 @@ void main() {
   );
 
   test(
-    'a cache location resolution failure cannot read a relative path',
+    'a cache location resolution failure uses the lifecycle write gate',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2728,12 +2781,15 @@ void main() {
       });
 
       failBasePath = true;
-      final cached = await handle.getFileFromMemory(key);
-      expect(cached, isNotNull);
       await expectLater(
-        () async => await cached!.file.readAsString(),
-        throwsA(isA<CachePermissionException>()),
+        handle.putFile(
+          'https://planka.example/attachments/8/new.png',
+          Uint8List.fromList('new'.codeUnits),
+          key: 'new-image',
+        ),
+        throwsA(isA<CacheOperationException>()),
       );
+      expect(await relativeFile.readAsString(), 'wrong working-directory file');
       expect(fileService.requests, 1);
     },
   );

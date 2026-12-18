@@ -2340,17 +2340,6 @@ Future<void> _deleteNewEmptyCacheFile(io.File file) async {
   }
 }
 
-final class _CacheLocationFailureFile implements file.File {
-  _CacheLocationFailureFile(this._error, this._stackTrace);
-
-  final CachePermissionException _error;
-  final StackTrace _stackTrace;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      Error.throwWithStackTrace(_error, _stackTrace);
-}
-
 class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
     with file.ForwardingFile {
   _LifecycleFile(
@@ -3038,7 +3027,12 @@ class _AccountDirectoryFileSystem implements FileSystem {
       _PreparedCacheNamespace? namespace;
       try {
         namespace = await existing;
-      } catch (_) {
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'image cache namespace preparation failed before removal',
+          error: error,
+          stackTrace: stackTrace,
+        );
         preparationFailed = true;
       }
       if (namespace != null && await namespace.exists()) {
@@ -3054,7 +3048,12 @@ class _AccountDirectoryFileSystem implements FileSystem {
       try {
         final namespace = await processPreparation;
         if (await namespace.exists()) return namespace.forDeletion();
-      } catch (_) {
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'image cache process preparation failed before removal',
+          error: error,
+          stackTrace: stackTrace,
+        );
         return _CacheDeleteNamespace(directory);
       }
     }
@@ -3100,7 +3099,22 @@ class _AccountDirectoryFileSystem implements FileSystem {
         error: error,
         stackTrace: stackTrace,
       );
-      return _CacheLocationFailureFile(failure, stackTrace);
+      final directoryReady = Future<void>.error(failure, stackTrace);
+      unawaited(
+        directoryReady.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      // No resolved namespace path exists. Reads and deletes are admitted
+      // before reaching the manager, and failed readiness rejects writes. The
+      // empty delegate cannot target a process-relative path if a gate is
+      // bypassed.
+      return _LifecycleFile(
+        _fileSystem,
+        io.File(''),
+        _lifecycle,
+        _accountId,
+        _generation,
+        directoryReady: directoryReady,
+      );
     }
     final directoryReady = canCreateDirectory
         ? _ensureDirectory()

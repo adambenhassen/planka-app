@@ -783,6 +783,10 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
             if (!key.startsWith('$accountId-')) continue;
             await _removeLegacyAccountTarget(entry.path, sharedSource);
           } on FormatException {
+            debugPrint(
+              'legacy board cache filename could not be decoded: '
+              '${redactDiagnostic(name)}',
+            );
             continue;
           } catch (error, stackTrace) {
             _logLegacyBoardCachePurgeFailure(entry.path, error, stackTrace);

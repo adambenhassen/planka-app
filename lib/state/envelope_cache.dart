@@ -556,21 +556,33 @@ class EnvelopeCache {
     Directory? directory;
     var legacyPurgeSucceeded = false;
 
+    void recordFailure(String message, Object error, StackTrace stackTrace) {
+      logCacheFailure(message, error: error, stackTrace: stackTrace);
+      firstFailure ??= error;
+      firstFailureStack ??= stackTrace;
+    }
+
     if (_override == null) {
       try {
         // Resolve without preparing so shared legacy data can be purged before
         // a failed migration blocks access to the private fallback.
         await resolveCacheSupportLocation();
       } catch (e, s) {
-        firstFailure = e;
-        firstFailureStack = s;
+        recordFailure(
+          'cache support resolution failed during account removal',
+          e,
+          s,
+        );
       }
       try {
         await purgeLegacyBoardCache(accountId);
         legacyPurgeSucceeded = true;
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'legacy board cache purge failed during account removal',
+          e,
+          s,
+        );
       }
     }
 
@@ -580,9 +592,18 @@ class EnvelopeCache {
       final failedMigrationWasAlreadyPurged =
           legacyPurgeSucceeded &&
           e is CacheSupportMigrationException;
-      if (!failedMigrationWasAlreadyPurged) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+      if (failedMigrationWasAlreadyPurged) {
+        logCacheFailure(
+          'account board cache migration failed; legacy purge succeeded',
+          error: e,
+          stackTrace: s,
+        );
+      } else {
+        recordFailure(
+          'board cache directory resolution failed during account removal',
+          e,
+          s,
+        );
       }
     }
 
@@ -613,32 +634,48 @@ class EnvelopeCache {
       try {
         if (await namespace.exists()) await namespace.delete(recursive: true);
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'account board bucket deletion failed at '
+          '${redactDiagnostic(namespace.path)}',
+          e,
+          s,
+        );
       }
       try {
         if (await failClosedNamespace.exists()) {
           await failClosedNamespace.delete(recursive: true);
         }
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'account fail-closed marker deletion failed at '
+          '${redactDiagnostic(failClosedNamespace.path)}',
+          e,
+          s,
+        );
       }
       try {
         if (await invalidationNamespace.exists()) {
           await invalidationNamespace.delete(recursive: true);
         }
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'account invalidation marker deletion failed at '
+          '${redactDiagnostic(invalidationNamespace.path)}',
+          e,
+          s,
+        );
       }
       try {
         if (await deletionIntentNamespace.exists()) {
           await deletionIntentNamespace.delete(recursive: true);
         }
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'account deletion intent removal failed at '
+          '${redactDiagnostic(deletionIntentNamespace.path)}',
+          e,
+          s,
+        );
       }
 
       // Remove entries written by the old reversible filename scheme too.
@@ -656,14 +693,22 @@ class EnvelopeCache {
             try {
               await target.delete();
             } catch (e, s) {
-              firstFailure ??= e;
-              firstFailureStack ??= s;
+              recordFailure(
+                'legacy envelope target deletion failed at '
+                '${redactDiagnostic(target.path)}',
+                e,
+                s,
+              );
             }
           }),
         );
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure(
+          'legacy envelope targets could not be enumerated in '
+          '${redactDiagnostic(directory.path)}',
+          e,
+          s,
+        );
       }
 
       // Cold verification happens after every delete attempt.
@@ -674,32 +719,51 @@ class EnvelopeCache {
         await for (final entry in directory.list(followLinks: false)) {
           final key = _decodedLegacyKey(entry);
           if (key != null && key.startsWith('$accountId-')) {
-            firstFailure ??= StateError('Envelope cache targets remain');
-            firstFailureStack ??= StackTrace.current;
+            recordFailure(
+              'legacy envelope target remains at '
+              '${redactDiagnostic(entry.path)}',
+              StateError('Envelope cache targets remain'),
+              StackTrace.current,
+            );
           }
         }
         if (await namespace.exists() && await _hasEntries(namespace)) {
-          firstFailure ??= StateError('Envelope cache targets remain');
-          firstFailureStack ??= StackTrace.current;
+          recordFailure(
+            'account envelope bucket remains at '
+            '${redactDiagnostic(namespace.path)}',
+            StateError('Envelope cache targets remain'),
+            StackTrace.current,
+          );
         }
         if (await invalidationNamespace.exists() &&
             await _hasEntries(invalidationNamespace)) {
-          firstFailure ??= StateError('Envelope invalidations remain');
-          firstFailureStack ??= StackTrace.current;
+          recordFailure(
+            'account invalidations remain at '
+            '${redactDiagnostic(invalidationNamespace.path)}',
+            StateError('Envelope invalidations remain'),
+            StackTrace.current,
+          );
         }
         if (await deletionIntentNamespace.exists() &&
             await _hasEntries(deletionIntentNamespace)) {
-          firstFailure ??= StateError('Envelope deletion intents remain');
-          firstFailureStack ??= StackTrace.current;
+          recordFailure(
+            'account deletion intents remain at '
+            '${redactDiagnostic(deletionIntentNamespace.path)}',
+            StateError('Envelope deletion intents remain'),
+            StackTrace.current,
+          );
         }
         if (await failClosedNamespace.exists() &&
             await _hasEntries(failClosedNamespace)) {
-          firstFailure ??= StateError('Envelope fail-closed markers remain');
-          firstFailureStack ??= StackTrace.current;
+          recordFailure(
+            'account fail-closed markers remain at '
+            '${redactDiagnostic(failClosedNamespace.path)}',
+            StateError('Envelope fail-closed markers remain'),
+            StackTrace.current,
+          );
         }
       } catch (e, s) {
-        firstFailure ??= e;
-        firstFailureStack ??= s;
+        recordFailure('account envelope cache verification failed', e, s);
       }
     }
 
