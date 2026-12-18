@@ -161,7 +161,7 @@ Future<Directory> prepareCacheSupportDirectory() async {
 }
 
 /// Resolves locations account removal must inspect without preparing them.
-/// The fallback is only validated when it exists, since purge has nothing to
+/// Fallbacks are only validated when they exist, since purge has nothing to
 /// access there otherwise.
 Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   final support = await _applicationSupportDirectoryWithoutSharedCreation();
@@ -176,20 +176,19 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   }
 
   final directories = <Directory>[resolvedSupport];
-  if (cachePlatformName() == 'linux') {
-    final fallbacks = <String>{
+  final fallbacks = <String>{
+    ..._privateCacheSupportDirectories,
+    if (cachePlatformName() == 'linux')
       (await cacheFallbackDirectory(_linuxApplicationId)).path,
-      ..._privateCacheSupportDirectories,
-    };
-    for (final fallback in fallbacks) {
-      if (await FileSystemEntity.type(fallback, followLinks: false) ==
-          FileSystemEntityType.notFound) {
-        continue;
-      }
-      directories.add(
-        await _validatePrivateCacheSupportDirectory(Directory(fallback)),
-      );
+  };
+  for (final fallback in fallbacks) {
+    if (await FileSystemEntity.type(fallback, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      continue;
     }
+    directories.add(
+      await _validatePrivateCacheSupportDirectory(Directory(fallback)),
+    );
   }
 
   final seen = <String>{};

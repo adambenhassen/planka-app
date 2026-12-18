@@ -197,6 +197,38 @@ void main() {
     expect(messages, contains(contains(fallback.path)));
   });
 
+  test('purge includes a previously resolved macOS private fallback', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final realPlatform = cachePlatformName;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      cacheFallbackDirectory = realFallback;
+    });
+    cachePlatformName = () => 'macos';
+    final fallback = Directory(p.join(pathFixtures.path, 'macos-fallback'))
+      ..createSync(recursive: true);
+    cacheFallbackDirectory = (appName) async => fallback;
+
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? p.join(pathFixtures.path, 'shared-root', 'support')
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await resolvePrivateCacheSupportDirectory();
+    final directories = await cacheSupportDirectoriesForPurge();
+
+    expect(
+      directories.map((directory) => p.normalize(directory.path)),
+      contains(p.normalize(fallback.path)),
+    );
+  });
+
   test(
     'Linux shared XDG data home is resolved without provider creation',
     () async {
