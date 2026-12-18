@@ -318,6 +318,78 @@ void main() {
   );
 
   test(
+    'migration skips a support symlink that resolves to its fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      final home = Directory(p.join(pathFixtures.path, 'symlinked-home'))
+        ..createSync();
+      final dataHome = Directory(
+        p.join(pathFixtures.path, 'group-writable-xdg'),
+      )..createSync();
+      await Process.run('chmod', ['775', dataHome.path]);
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      await Process.run('chmod', ['700', fallback.path]);
+      const account = 'https://planka.example#same-cache-location';
+      final board = File(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+          'board.json',
+        ),
+      )..createSync(recursive: true);
+      board.writeAsStringSync('active board');
+      final images = Directory(
+        p.join(fallback.path, 'planka-images-${'a' * 64}'),
+      )..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('active image');
+      final supportLink = Link(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync(fallback.path);
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
+      TestWidgetsFlutterBinding.ensureInitialized();
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var providerCalls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          return supportLink.path;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final location = await resolveCacheSupportLocation();
+
+      expect(await location.matchesPath(fallback.path), isTrue);
+      expect(providerCalls, 0);
+      expect((await location.prepare()).path, fallback.path);
+
+      final relaunched = await resolveCacheSupportLocation();
+      await relaunched.prepare();
+      expect(board.readAsStringSync(), 'active board');
+      expect(image.readAsStringSync(), 'active image');
+    },
+  );
+
+  test(
     'a writable XDG data home outside temporary roots selects a private fallback',
     () async {
       if (!Platform.isLinux) return;

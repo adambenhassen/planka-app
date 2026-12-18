@@ -696,6 +696,14 @@ class AccountImageCacheManager {
     try {
       manager = _managers.remove(accountId) ?? _createManager(accountId);
       _handles.remove(accountId);
+      if (purgeDefaultLinuxNamespace) {
+        if (manager case CacheManager concrete) {
+          final repository = concrete.config.repo;
+          if (repository is _TrackedCacheInfoRepository) {
+            repository.retireWrites();
+          }
+        }
+      }
     } catch (e, s) {
       throw CachePurgeException.withCause(CacheName.media, e, s);
     }
@@ -1584,6 +1592,9 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   final String? _accountId;
   final int? _generation;
   final _TrackedCacheOperation _unowned = _TrackedCacheOperation();
+  var _writesRetired = false;
+
+  void retireWrites() => _writesRetired = true;
 
   _TrackedCacheOperation beginOperation() => _TrackedCacheOperation();
 
@@ -1658,7 +1669,8 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   Future<bool> exists() => _delegate.exists();
 
   @override
-  Future<bool> open() => _track(_delegate.open());
+  Future<bool> open() =>
+      _writesRetired ? Future<bool>.value(false) : _track(_delegate.open());
 
   /// [open] for a purge or verify. A failed open throws its cause rather than
   /// reporting false, so the purge names the real failure.
@@ -1672,6 +1684,7 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
 
   @override
   Future<dynamic> updateOrInsert(CacheObject cacheObject) {
+    if (_writesRetired) return Future<dynamic>.value(null);
     AccountCacheLease? lease;
     final lifecycle = _lifecycle;
     final accountId = _accountId;
@@ -1718,24 +1731,36 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
     return guarded.catchError((Object _, StackTrace _) => null);
   }
 
+  Future<T> _trackWrite<T>(Future<T> Function() action, T retiredValue) {
+    if (_writesRetired) return Future<T>.value(retiredValue);
+    return _track(action());
+  }
+
   @override
   Future<CacheObject> insert(
     CacheObject cacheObject, {
     bool setTouchedToNow = true,
-  }) => _track(_delegate.insert(cacheObject, setTouchedToNow: setTouchedToNow));
+  }) => _trackWrite<CacheObject>(
+    () => _delegate.insert(cacheObject, setTouchedToNow: setTouchedToNow),
+    cacheObject,
+  );
 
   @override
   Future<CacheObject?> get(String key) => _delegate.get(key);
 
   @override
-  Future<int> delete(int id) => _track(_delegate.delete(id));
+  Future<int> delete(int id) => _trackWrite<int>(() => _delegate.delete(id), 0);
 
   @override
-  Future<int> deleteAll(Iterable<int> ids) => _track(_delegate.deleteAll(ids));
+  Future<int> deleteAll(Iterable<int> ids) =>
+      _trackWrite<int>(() => _delegate.deleteAll(ids), 0);
 
   @override
   Future<int> update(CacheObject cacheObject, {bool setTouchedToNow = true}) =>
-      _track(_delegate.update(cacheObject, setTouchedToNow: setTouchedToNow));
+      _trackWrite<int>(
+        () => _delegate.update(cacheObject, setTouchedToNow: setTouchedToNow),
+        0,
+      );
 
   @override
   Future<List<CacheObject>> getAllObjects() => _delegate.getAllObjects();
@@ -1752,7 +1777,8 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   Future<bool> close() => _delegate.close();
 
   @override
-  Future<void> deleteDataFile() => _delegate.deleteDataFile();
+  Future<void> deleteDataFile() =>
+      _writesRetired ? Future<void>.value() : _delegate.deleteDataFile();
 }
 
 @visibleForTesting

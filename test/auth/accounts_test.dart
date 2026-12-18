@@ -356,11 +356,26 @@ void main() {
           'planka-images-${sha256.convert(utf8.encode(account.id))}',
         ),
       );
+      final seedLifecycle = AccountCacheLifecycle();
+      final seedBoards = EnvelopeCache(
+        directory: fallback,
+        lifecycle: seedLifecycle,
+      );
       for (final account in [accountA, accountB]) {
-        final bucket = boardBucket(account)..createSync(recursive: true);
-        File(p.join(bucket.path, 'board.json')).writeAsStringSync(account.userId);
+        await seedBoards.put(
+          '${account.id}-projects',
+          Envelope.parse({
+            'item': {
+              'id': 'board-${account.userId}',
+              'name': 'cached board ${account.userId}',
+            },
+          }),
+        );
       }
-      final seedImages = AccountImageCacheManager(directory: fallback);
+      final seedImages = AccountImageCacheManager(
+        directory: fallback,
+        lifecycle: seedLifecycle,
+      );
       for (final account in [accountA, accountB]) {
         final url = 'https://fallback-removal.example/${account.userId}.png';
         await seedImages.forAccount(account.id).putFile(
@@ -426,6 +441,24 @@ void main() {
       expect(boardBucket(accountB).existsSync(), isTrue);
       expect(imageNamespace(accountB).existsSync(), isTrue);
       expect(File('${imageNamespace(accountB).path}.json').existsSync(), isTrue);
+
+      final relaunchedBoards = EnvelopeCache(lifecycle: lifecycle);
+      final offlineBoard = await relaunchedBoards.get(
+        '${accountB.id}-projects',
+      );
+      expect(offlineBoard?.item['name'], 'cached board b');
+
+      final relaunchedImages = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(relaunchedImages.dispose);
+      final imageUrl = 'https://fallback-removal.example/${accountB.userId}.png';
+      final offlineImage = await relaunchedImages
+          .forAccount(accountB.id)
+          .getFileFromCache(
+            plankaImageCacheKey(accountB.id, imageUrl),
+            ignoreMemCache: true,
+          );
+      expect(offlineImage, isNotNull);
+      expect(await offlineImage!.file.readAsBytes(), accountB.userId.codeUnits);
     },
   );
 

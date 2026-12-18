@@ -83,6 +83,18 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     resolvedSupport.path,
   );
   if (!supportOriginIsShared && !supportTargetIsShared) {
+    // Keep using a private fallback from an earlier launch. If the XDG data
+    // home has since become private, switching to its empty support directory
+    // would hide the boards and images already stored in the fallback.
+    if (cachePlatformName() == 'linux' &&
+        (homeDirectory()?.isNotEmpty ?? false)) {
+      final fallback = await cacheFallbackDirectory(_linuxApplicationId);
+      if (await Directory(fallback.path).exists()) {
+        return CacheSupportLocation._withoutPreparation(
+          await _validatePrivateCacheSupportDirectory(fallback),
+        );
+      }
+    }
     return CacheSupportLocation._withoutPreparation(resolvedSupport);
   }
   _legacySharedSupportDirectories.add(resolvedSupport.path);
@@ -390,6 +402,8 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
     sourceRoot = resolvedFrom;
+    final resolvedTo = await _resolveLinks(to.path);
+    if (p.equals(resolvedFrom, resolvedTo)) return true;
     if (await _isSharedTemporaryRoot(resolvedFrom)) return true;
     final source = Directory(resolvedFrom);
     final type = await FileSystemEntity.type(source.path, followLinks: false);

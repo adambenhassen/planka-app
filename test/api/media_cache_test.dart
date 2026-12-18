@@ -1516,6 +1516,71 @@ void main() {
   );
 
   test(
+    'a retired Linux manager cannot recreate its purged index during cleanup',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_retired_cleanup');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      const account = 'https://planka.example#retired-cleanup';
+      const staleUrl = 'https://planka.example/media/stale.png';
+      const freshUrl = 'https://planka.example/media/fresh.png';
+      final namespace =
+          'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = File(p.join(support.path, '$namespace.json'));
+      final lifecycle = AccountCacheLifecycle();
+      final seedCache = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(seedCache.dispose);
+      final seedHandle = seedCache.forAccount(account);
+      final staleKey = plankaImageCacheKey(account, staleUrl);
+      final freshKey = plankaImageCacheKey(account, freshUrl);
+      await seedHandle.putFile(
+        staleUrl,
+        Uint8List.fromList('stale'.codeUnits),
+        key: staleKey,
+        maxAge: const Duration(days: -1),
+      );
+      await seedHandle.putFile(
+        freshUrl,
+        Uint8List.fromList('fresh'.codeUnits),
+        key: freshKey,
+      );
+
+      await seedCache.dispose();
+      final objects =
+          (jsonDecode(index.readAsStringSync()) as List<dynamic>)
+              .cast<Map<String, dynamic>>();
+      expect(objects, hasLength(2));
+      final staleObject = objects.singleWhere(
+        (object) => object['key'] == staleKey,
+      );
+      staleObject['touched'] = DateTime.now()
+          .subtract(const Duration(days: 31))
+          .millisecondsSinceEpoch;
+      await index.writeAsString(jsonEncode(objects));
+
+      final cache = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(cache.dispose);
+      final handle = cache.forAccount(account);
+      expect(
+        await handle.getFileFromCache(freshKey, ignoreMemCache: true),
+        isNotNull,
+      );
+
+      await cache.purgeAccount(account);
+      expect(index.existsSync(), isFalse);
+
+      // CacheStore cleanup runs after ten seconds and its JSON persistence
+      // timer can write three seconds later.
+      await Future<void>.delayed(const Duration(seconds: 14));
+
+      expect(index.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'a synchronous write to a cached image is refused on Linux and macOS',
     () async {
       if (!cachePermissionsApply) return;

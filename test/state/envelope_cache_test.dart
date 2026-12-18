@@ -30,6 +30,25 @@ void _forceModeAtPermissionCheck(
 }
 
 void main() {
+  final pathFixtures = Directory(
+    p.join(Directory.current.path, '.dart_tool', 'envelope-cache-paths-$pid'),
+  );
+  final originalXdgDataHomePath = linuxXdgDataHomePath;
+  final originalFallbackDirectory = cacheFallbackDirectory;
+
+  setUpAll(() {
+    pathFixtures.createSync(recursive: true);
+    linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
+    cacheFallbackDirectory = (appName) async =>
+        Directory(p.join(pathFixtures.path, 'fallback', appName));
+  });
+
+  tearDownAll(() {
+    linuxXdgDataHomePath = originalXdgDataHomePath;
+    cacheFallbackDirectory = originalFallbackDirectory;
+    if (pathFixtures.existsSync()) pathFixtures.deleteSync(recursive: true);
+  });
+
   late Directory dir;
   late EnvelopeCache cache;
   late AccountCacheLifecycle lifecycle;
