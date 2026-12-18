@@ -846,7 +846,8 @@ void main() {
     expect(evicted, [same(key)]);
   });
 
-  test('leaving an account evicts decoded media without deleting its files',
+  test(
+    'leaving an account evicts decoded media without deleting its files',
       () async {
     final lifecycle = AccountCacheLifecycle();
     final cache = _ControlledMediaCache();
@@ -867,9 +868,11 @@ void main() {
 
     expect(evicted, hasLength(2));
     expect(() => manager.forAccount(accountId), returnsNormally);
-  });
+    },
+  );
 
-  test('a failed decoded eviction fails closed and remains retryable',
+  test(
+    'a failed decoded eviction fails closed and remains retryable',
       () async {
     var attempts = 0;
     final lifecycle = AccountCacheLifecycle();
@@ -894,7 +897,8 @@ void main() {
 
     await manager.evictDecodedAccount(accountId);
     expect(attempts, 2);
-  });
+    },
+  );
 
   testWidgets(
     'default decoded eviction awaits and clears Flutter image cache',
@@ -911,10 +915,7 @@ void main() {
         if (!gate.release.isCompleted) gate.release.complete();
       });
       final provider = _GatedMemoryImage(Uint8List(0), gate);
-      imageCache.putIfAbsent(
-        provider,
-        _PendingImageStreamCompleter.new,
-      );
+      imageCache.putIfAbsent(provider, _PendingImageStreamCompleter.new);
       expect(imageCache.containsKey(provider), isTrue);
 
       const accountId = 'https://media.example#flutter-cache';
@@ -967,7 +968,8 @@ void main() {
     expect(attempts, 2);
   });
 
-  test('a late key is retained when it fails during an eviction pass',
+  test(
+    'a late key is retained when it fails during an eviction pass',
       () async {
     final firstKey = Object();
     final lateKey = Object();
@@ -1006,7 +1008,8 @@ void main() {
       throwsStateError,
     );
     expect(attempts, 3);
-  });
+    },
+  );
 
   TestWidgetsFlutterBinding.ensureInitialized();
   final productionRoot = Directory.systemTemp.createTempSync(
@@ -1398,7 +1401,10 @@ void main() {
       const imageUrl = 'https://planka.example/attachments/1/cover.png';
       final handle = cache.forAccount(account);
       final namespace = Directory(
-        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
       );
 
       final streamed = await handle.getSingleFile(
@@ -1425,7 +1431,10 @@ void main() {
       addTearDown(() => root.delete(recursive: true));
       const account = 'https://planka.example#legacy-modes';
       final namespace = Directory(
-        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
       )..createSync(recursive: true);
       final legacy = File(p.join(namespace.path, 'legacy.bin'))
         ..writeAsStringSync('old');
@@ -1459,7 +1468,10 @@ void main() {
     final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
     const account = 'https://planka.example#chmod-batch';
     final namespace = Directory(
-      p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      p.join(
+        root.path,
+        'planka-images-${sha256.convert(utf8.encode(account))}',
+      ),
     );
     final cache = AccountImageCacheManager(
       lifecycle: AccountCacheLifecycle(),
@@ -1474,7 +1486,9 @@ void main() {
     final realChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
       chmodPaths.addAll(
-        arguments.skip(1).where(
+        arguments
+            .skip(1)
+            .where(
           (path) =>
               p.isWithin(namespace.path, path) &&
               !p.basename(path).startsWith('.owner-only'),
@@ -1580,8 +1594,7 @@ void main() {
       const account = 'https://planka.example#retired-cleanup';
       const staleUrl = 'https://planka.example/media/stale.png';
       const freshUrl = 'https://planka.example/media/fresh.png';
-      final namespace =
-          'planka-images-${sha256.convert(utf8.encode(account))}';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
       final index = File(p.join(support.path, '$namespace.json'));
       final lifecycle = AccountCacheLifecycle();
       final seedCache = AccountImageCacheManager(lifecycle: lifecycle);
@@ -1602,8 +1615,7 @@ void main() {
       );
 
       await seedCache.dispose();
-      final objects =
-          (jsonDecode(index.readAsStringSync()) as List<dynamic>)
+      final objects = (jsonDecode(index.readAsStringSync()) as List<dynamic>)
               .cast<Map<String, dynamic>>();
       expect(objects, hasLength(2));
       final staleObject = objects.singleWhere(
@@ -1686,11 +1698,7 @@ void main() {
     );
     addTearDown(cache.dispose);
     final handle = cache.forAccount(account);
-    await handle.putFile(
-      imageUrl,
-      Uint8List.fromList('A'.codeUnits),
-      key: key,
-    );
+    await handle.putFile(imageUrl, Uint8List.fromList('A'.codeUnits), key: key);
     final cached = (await handle.getFileFromCache(
       key,
       ignoreMemCache: true,
@@ -1814,21 +1822,17 @@ void main() {
     'a foreign-owned legacy image root is logged and left untouched',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
-      final tmp = await Directory.systemTemp.createTemp(
-        'media_legacy_foreign',
-      );
+      final tmp = await Directory.systemTemp.createTemp('media_legacy_foreign');
       addTearDown(() => tmp.delete(recursive: true));
-      final legacy = Directory(
-        p.join(tmp.path, 'planka-images-${'f' * 64}'),
-      )..createSync();
+      final legacy = Directory(p.join(tmp.path, 'planka-images-${'f' * 64}'))
+        ..createSync();
       final nested = Directory(p.join(legacy.path, 'nested'))..createSync();
       final image = File(p.join(nested.path, 'image.bin'))
         ..writeAsStringSync('keep');
 
       final realOwnership = cacheOwnershipProcess;
       addTearDown(() => cacheOwnershipProcess = realOwnership);
-      final uid =
-          (await Process.run('id', ['-u'])).stdout.toString().trim();
+      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
       final foreignUid = int.parse(uid) == 0 ? '1' : '0';
       final checkedPaths = <String>[];
       cacheOwnershipProcess = (executable, arguments) async {
@@ -1911,9 +1915,7 @@ void main() {
     },
   );
 
-  test(
-    'a namespace with the owner-only marker is not walked again',
-    () async {
+  test('a namespace with the owner-only marker is not walked again', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       final root = await Directory.systemTemp.createTemp('media_marker_skip');
       addTearDown(() => root.delete(recursive: true));
@@ -1945,8 +1947,7 @@ void main() {
           .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
       expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4); // 0644
-    },
-  );
+  });
 
   test(
     'purging an account on Linux removes the default support namespace',
@@ -2183,8 +2184,7 @@ void main() {
       final fallback = Directory(p.join(root.path, 'private-fallback'));
       final legacyRoot = Directory(p.join(root.path, 'legacy-root'))
         ..createSync();
-      final temporary = Directory(p.join(root.path, 'temporary'))
-        ..createSync();
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
       _useLegacyImageCacheRoots([legacyRoot]);
       const oldAccount = 'https://planka.example#failed-board-migration';
       final oldNamespace = Directory(
@@ -2244,10 +2244,7 @@ void main() {
         prepareCacheSupportDirectory(),
         throwsA(isA<CachePermissionException>()),
       );
-      expect(
-        statPaths,
-        contains(p.join(support.path, 'envelope_cache')),
-      );
+      expect(statPaths, contains(p.join(support.path, 'envelope_cache')));
       expect(oldImage.existsSync(), isTrue);
 
       await purgeLegacyLinuxImageCache();
@@ -2259,9 +2256,7 @@ void main() {
     },
   );
 
-  test(
-    'startup purge removes old shared cache after TMPDIR changes',
-    () async {
+  test('startup purge removes old shared cache after TMPDIR changes', () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final oldShared = await createCacheTestRoot('media_old_shared_tmp');
@@ -2306,8 +2301,7 @@ void main() {
 
       expect(oldNamespace.existsSync(), isFalse);
       expect(newNamespace.existsSync(), isFalse);
-    },
-  );
+  });
 
   test(
     'startup purge removes old /var/tmp cache when TMPDIR returns to /tmp',
@@ -2383,10 +2377,9 @@ void main() {
       final secondService = _RecordingFileService();
       final coldCache = AccountImageCacheManager(fileService: secondService);
       addTearDown(coldCache.dispose);
-      final offline = await coldCache.forAccount(account).getSingleFile(
-        imageUrl,
-        key: key,
-      );
+      final offline = await coldCache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
 
       expect(secondService.requests, 0);
       expect(offline.readAsStringSync(), 'media');
@@ -2434,8 +2427,9 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         return switch (call.method) {
-          'getApplicationSupportDirectory' =>
-            throw StateError('support lookup failed'),
+          'getApplicationSupportDirectory' => throw StateError(
+            'support lookup failed',
+          ),
           'getTemporaryDirectory' => support.path,
           _ => null,
         };
@@ -2458,10 +2452,9 @@ void main() {
         fileService: offlineService,
       );
       addTearDown(offlineCache.dispose);
-      final offline = await offlineCache.forAccount(account).getSingleFile(
-        imageUrl,
-        key: key,
-      );
+      final offline = await offlineCache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
 
       expect(offlineService.requests, 0);
       expect(offline.readAsStringSync(), 'media');
@@ -2549,6 +2542,38 @@ void main() {
     },
   );
 
+  test('a delayed Linux index save recreates the file owner-only', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_delayed_index_mode');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    _mockPathProvider(support, root);
+    const account = 'https://planka.example#delayed-index-mode';
+    const imageUrl = 'https://planka.example/media/delayed-index.png';
+    final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+    final index = File(p.join(support.path, '$namespace.json'));
+    final cache = AccountImageCacheManager(
+      fileService: _RecordingFileService(),
+    );
+    addTearDown(cache.dispose);
+    final handle = cache.forAccount(account);
+    final key = plankaImageCacheKey(account, imageUrl);
+
+    await handle.putFile(
+      imageUrl,
+      Uint8List.fromList('cached'.codeUnits),
+      key: key,
+    );
+    expect(index.existsSync(), isTrue);
+    await index.delete();
+
+    await Future<void>.delayed(const Duration(seconds: 4));
+
+    expect(index.existsSync(), isTrue);
+    expect(FileStat.statSync(index.path).mode & 0x1FF, 0x180);
+  });
+
   test(
     'a linked default index is rejected without changing its target',
     () async {
@@ -2561,8 +2586,7 @@ void main() {
         ..writeAsStringSync('{"preserve":"exact bytes"}');
       const account = 'https://planka.example#linked-index';
       const imageUrl = 'https://planka.example/media/linked-index.png';
-      final namespace =
-          'planka-images-${sha256.convert(utf8.encode(account))}';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
       final index = p.join(support.path, '$namespace.json');
       Link(index).createSync(target.path);
       _mockPathProvider(support, root);
@@ -2585,9 +2609,7 @@ void main() {
     },
   );
 
-  test(
-    'the macOS metadata database and its sidecars are owner-only',
-    () async {
+  test('the macOS metadata database and its sidecars are owner-only', () async {
       if (!Platform.isMacOS) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       // The host test run has no native sqflite plugin, so the metadata
@@ -2636,8 +2658,7 @@ void main() {
           reason: suffix,
         );
       }
-    },
-  );
+  });
 
   test(
     'an absent macOS cache base is created owner-only before its namespace',
@@ -2647,9 +2668,7 @@ void main() {
       cachePlatformName = () => 'macos';
       final root = await createCacheTestRoot('media_macos_base_mode');
       addTearDown(() => root.delete(recursive: true));
-      final base = Directory(
-        p.join(root.path, 'Library', 'Caches', 'planka'),
-      );
+      final base = Directory(p.join(root.path, 'Library', 'Caches', 'planka'));
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       const account = 'https://planka.example#macos-base-mode';
       const imageUrl = 'https://planka.example/media/macos-base-mode.png';
@@ -2668,10 +2687,9 @@ void main() {
       );
       addTearDown(cache.dispose);
 
-      await cache.forAccount(account).getSingleFile(
-        imageUrl,
-        key: plankaImageCacheKey(account, imageUrl),
-      );
+      await cache
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
       expect(FileStat.statSync(base.path).mode & 0x1FF, 0x1C0);
       expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
@@ -2756,9 +2774,7 @@ void main() {
         () => failBasePath,
         resolutionError,
       );
-      final seedRepository = JsonCacheInfoRepository.withFile(
-        File(indexPath),
-      );
+      final seedRepository = JsonCacheInfoRepository.withFile(File(indexPath));
       final fileService = _RecordingFileService();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
@@ -2794,9 +2810,7 @@ void main() {
     },
   );
 
-  test(
-    'a failed namespace walk stays memoized across requests',
-    () async {
+  test('a failed namespace walk stays memoized across requests', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final root = await createCacheTestRoot('media_ns_walk_failure');
@@ -2835,17 +2849,18 @@ void main() {
 
       final firstUrl = 'https://planka.example/attachments/1/cover.png';
       await expectLater(
-        firstCache.forAccount(account).getSingleFile(
-          firstUrl,
-          key: plankaImageCacheKey(account, firstUrl),
-        ),
+      firstCache
+          .forAccount(account)
+          .getSingleFile(firstUrl, key: plankaImageCacheKey(account, firstUrl)),
         throwsA(isA<CacheOperationException>()),
       );
       expect(legacyChmodAttempts, 1);
 
       final secondUrl = 'https://planka.example/attachments/2/cover.png';
       await expectLater(
-        firstCache.forAccount(account).getSingleFile(
+      firstCache
+          .forAccount(account)
+          .getSingleFile(
           secondUrl,
           key: plankaImageCacheKey(account, secondUrl),
         ),
@@ -2856,8 +2871,7 @@ void main() {
       expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
       expect(FileStat.statSync(legacyFile.path).mode & 0x1FF, 0x1A4);
       expect(File(p.join(namespace.path, '.owner-only')).existsSync(), isFalse);
-    },
-  );
+  });
 
   test('a transient namespace create failure is retried', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -2885,19 +2899,17 @@ void main() {
     final firstUrl = 'https://planka.example/attachments/1/retry.png';
 
     await expectLater(
-      cache.forAccount(account).getSingleFile(
-        firstUrl,
-        key: plankaImageCacheKey(account, firstUrl),
-      ),
+      cache
+          .forAccount(account)
+          .getSingleFile(firstUrl, key: plankaImageCacheKey(account, firstUrl)),
       throwsA(isA<CacheOperationException>()),
     );
     expect(fileSystem.directoryCreateAttempts, 1);
 
     final secondUrl = 'https://planka.example/attachments/2/retry.png';
-    final recovered = await cache.forAccount(account).getSingleFile(
-      secondUrl,
-      key: plankaImageCacheKey(account, secondUrl),
-    );
+    final recovered = await cache
+        .forAccount(account)
+        .getSingleFile(secondUrl, key: plankaImageCacheKey(account, secondUrl));
 
     expect(recovered.readAsStringSync(), 'media');
     expect(fileSystem.directoryCreateAttempts, 2);
@@ -3340,10 +3352,7 @@ void main() {
           ),
         );
 
-    await expectLater(
-      fetch(22),
-      throwsA(isA<CacheOperationException>()),
-    );
+    await expectLater(fetch(22), throwsA(isA<CacheOperationException>()));
     expect(repository.opens, 1);
     expect(repository.closes, 1);
 
@@ -3372,7 +3381,7 @@ void main() {
   });
 
   test(
-    'a purge fails while the index cannot be restricted, and a retry removes everything',
+    'a purge closes a widened index through the owner-only writer',
     () async {
       if (!Platform.isLinux) return;
       const account = 'https://planka.example#purge-index';
@@ -3391,31 +3400,22 @@ void main() {
           .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
       final cached = cachedFiles();
       expect(cached, hasLength(1));
-      // Widen the index so the purge has to restrict it, then refuse the chmod.
+      // Widen the live JSON file, then refuse chmod on that path. Closing the
+      // manager must replace it with an owner-only sibling before purge.
       await Process.run('chmod', ['644', fixture.index]);
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
+      var refusedIndexChmod = false;
       chmodProcess = (executable, arguments) async {
         if (arguments.contains(fixture.index)) {
+          refusedIndexChmod = true;
           return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
         }
         return realChmod(executable, arguments);
       };
 
-      // A refused index must fail the purge, never pass as an empty index.
-      await expectLater(
-        fixture.cache.purgeAccount(account),
-        throwsA(
-          isA<CachePurgeException>().having(
-            (e) => e.cause.message,
-            'cause',
-            contains('could not be restricted'),
-          ),
-        ),
-      );
-
-      chmodProcess = realChmod;
       await fixture.cache.purgeAccount(account);
+      expect(refusedIndexChmod, isFalse);
       expect(cachedFiles(), isEmpty);
     },
   );
@@ -3533,12 +3533,15 @@ void main() {
     expect(await seedFile.readAsString(), 'media');
     expect(await preserved.readAsString(), 'keep');
     expect(
-      messages.where((message) => message.startsWith('cache file permissions not set')),
+      messages.where(
+        (message) => message.startsWith('cache file permissions not set'),
+      ),
       hasLength(1),
     );
     expect(
       messages.where(
-        (message) => message.startsWith('cache delegate reported a failed write'),
+        (message) =>
+            message.startsWith('cache delegate reported a failed write'),
       ),
       isEmpty,
     );
@@ -3608,10 +3611,7 @@ void main() {
       );
       final download = cache
           .forAccount(account)
-          .getSingleFile(
-            imageUrl,
-            key: plankaImageCacheKey(account, imageUrl),
-          )
+          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl))
           .then<Object?>((_) => null, onError: (Object error) => error);
       await service.started.future;
       await cache.purgeAccount(account).then((_) {}, onError: (_) {});
@@ -3853,9 +3853,7 @@ void main() {
     expect(written.every((file) => file.lengthSync() == 0), isTrue);
   });
 
-  test(
-    'an interrupted download leaves its partial file owner-only',
-    () async {
+  test('an interrupted download leaves its partial file owner-only', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       final root = await Directory.systemTemp.createTemp('media_partial');
       addTearDown(() => root.delete(recursive: true));
@@ -3872,7 +3870,10 @@ void main() {
       const account = 'https://planka.example#interrupted';
       const imageUrl = 'https://planka.example/attachments/9/cover.png';
       final namespace = Directory(
-        p.join(root.path, 'planka-images-${sha256.convert(utf8.encode(account))}'),
+      p.join(
+        root.path,
+        'planka-images-${sha256.convert(utf8.encode(account))}',
+      ),
       );
 
       await expectLater(
@@ -3890,8 +3891,7 @@ void main() {
       expect(partials, hasLength(1));
       expect(partials.single.lengthSync(), greaterThan(0));
       expect(FileStat.statSync(partials.single.path).mode & 0x1FF, 0x180);
-    },
-  );
+  });
 
   test(
     'a delegate open failure is logged when the owner sink settles',
@@ -3927,10 +3927,7 @@ void main() {
       final cached = await handle.getFileFromCache(key, ignoreMemCache: true);
       final sink = cached!.file.openWrite();
       sink.write('replacement');
-      await expectLater(
-        sink.close(),
-        throwsA(isA<FileSystemException>()),
-      );
+      await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
 
       expect(
         messages.where(
@@ -4649,11 +4646,11 @@ void main() {
                 isEmpty,
               );
             }
-            final metadataFile =
-                File(p.join(metadata.path, '$namespaceA.json'));
+            final metadataFile = File(
+              p.join(metadata.path, '$namespaceA.json'),
+            );
             if (await metadataFile.exists()) {
-              final repository =
-                  JsonCacheInfoRepository.withFile(metadataFile);
+              final repository = JsonCacheInfoRepository.withFile(metadataFile);
               await repository.open();
               try {
                 expect(await repository.getAllObjects(), isEmpty);
@@ -4873,9 +4870,7 @@ void main() {
       );
 
       chmodProcess = realChmod;
-      await cache
-          .purgeAccount(account)
-          .timeout(const Duration(seconds: 10));
+      await cache.purgeAccount(account).timeout(const Duration(seconds: 10));
       // A removed account stays closed until it is signed in again.
       lifecycle.completeRemoval(account);
       lifecycle.reopen(account);
@@ -4918,7 +4913,10 @@ void main() {
 
         final file = await cache
             .forAccount(account)
-            .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl))
+            .getSingleFile(
+              imageUrl,
+              key: plankaImageCacheKey(account, imageUrl),
+            )
             .timeout(const Duration(seconds: 10));
 
         expect(file.readAsStringSync(), 'media');
@@ -4930,7 +4928,9 @@ void main() {
     );
   }
 
-  test('purging resolves the image namespace once, however many images are cached', () async {
+  test(
+    'purging resolves the image namespace once, however many images are cached',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#resolve-once';
@@ -4963,5 +4963,6 @@ void main() {
     }
 
     expect(await resolutionsForPurge(20), await resolutionsForPurge(2));
-  });
+    },
+  );
 }

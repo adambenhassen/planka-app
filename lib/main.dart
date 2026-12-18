@@ -6,12 +6,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'api/planka_api.dart';
 import 'attachment_copies.dart';
 import 'auth/auth_providers.dart';
+import 'cache_permissions.dart';
 import 'l10n/gen/app_localizations.dart';
 import 'router.dart';
 import 'ui/theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Restrict caches left by earlier desktop builds even when no account is
+  // restored. A later cache read awaits its own preparation before using data.
+  unawaited(prepareDesktopCachePermissionsAtLaunch());
   // Image caches that earlier Linux builds left under /tmp. Not awaited so a
   // slow delete never holds the first frame; the purge logs its own failures
   // and never throws.

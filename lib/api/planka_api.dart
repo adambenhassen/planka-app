@@ -1180,12 +1180,231 @@ class AccountImageCacheManager {
   }
 }
 
-/// Builds the metadata store behind the default image cache. Tests replace it
+/// JSON cache metadata needs its own delayed writer so an index recreated after
+/// removal still receives owner-only permissions. Tests replace this factory
 /// to simulate a store whose open fails.
 CacheInfoRepository Function(String index) indexStoreFactory = (index) {
   if (Platform.isMacOS) return CacheObjectProvider(path: index);
+  if (cachePermissionsApply) {
+    return _OwnerOnlyJsonCacheInfoRepository(File(index));
+  }
   return JsonCacheInfoRepository.withFile(File(index));
 };
+
+final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
+  _OwnerOnlyJsonCacheInfoRepository(this._file);
+
+  final File _file;
+  final Map<String, CacheObject> _cacheObjects = {};
+  final Map<int, Map<String, dynamic>> _jsonCache = {};
+  var _openConnections = 0;
+  Completer<bool>? _opening;
+  Timer? _saveTimer;
+  Future<void> _saveTail = Future<void>.value();
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<bool> open() async {
+    _openConnections++;
+    final opening = _opening;
+    if (opening != null) return opening.future;
+    if (_openConnections > 1) return true;
+
+    final attempt = Completer<bool>();
+    _opening = attempt;
+    try {
+      await _readFile();
+      attempt.complete(true);
+      return true;
+    } catch (error, stackTrace) {
+      _openConnections = 0;
+      attempt.completeError(error, stackTrace);
+      rethrow;
+    } finally {
+      if (identical(_opening, attempt)) _opening = null;
+    }
+  }
+
+  Future<void> _readFile() async {
+    _cacheObjects.clear();
+    _jsonCache.clear();
+    if (!await _file.exists()) return;
+    try {
+      final decoded = jsonDecode(await _file.readAsString()) as List<dynamic>;
+      for (final element in decoded) {
+        if (element is! Map<String, dynamic>) continue;
+        final object = CacheObject.fromMap(element);
+        _jsonCache[object.id!] = element;
+        _cacheObjects[object.key] = object;
+      }
+    } on Object catch (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'flutter cache manager',
+          context: ErrorDescription(
+            'The cached image metadata could not be read and will be fetched again.',
+          ),
+        ),
+      );
+      _cacheObjects.clear();
+      _jsonCache.clear();
+    }
+  }
+
+  @override
+  Future<dynamic> updateOrInsert(CacheObject cacheObject) =>
+      cacheObject.id == null ? insert(cacheObject) : update(cacheObject);
+
+  @override
+  Future<CacheObject> insert(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async {
+    if (cacheObject.id != null) {
+      throw ArgumentError("Inserted objects shouldn't have an existing id.");
+    }
+    final id = _jsonCache.keys.isEmpty
+        ? 1
+        : _jsonCache.keys.reduce((left, right) => left > right ? left : right) +
+              1;
+    return _put(cacheObject.copyWith(id: id), setTouchedToNow);
+  }
+
+  @override
+  Future<int> update(
+    CacheObject cacheObject, {
+    bool setTouchedToNow = true,
+  }) async {
+    if (cacheObject.id == null) {
+      throw ArgumentError('Updated objects should have an existing id.');
+    }
+    _put(cacheObject, setTouchedToNow);
+    return 1;
+  }
+
+  CacheObject _put(CacheObject cacheObject, bool setTouchedToNow) {
+    final map = cacheObject.toMap(setTouchedToNow: setTouchedToNow);
+    _jsonCache[cacheObject.id!] = map;
+    final updated = CacheObject.fromMap(map);
+    _cacheObjects[updated.key] = updated;
+    _scheduleSave();
+    return updated;
+  }
+
+  @override
+  Future<CacheObject?> get(String key) async => _cacheObjects[key];
+
+  @override
+  Future<int> delete(int id) async {
+    CacheObject? target;
+    for (final object in _cacheObjects.values) {
+      if (object.id == id) {
+        target = object;
+        break;
+      }
+    }
+    if (target == null) return 0;
+    _cacheObjects.remove(target.key);
+    _jsonCache.remove(id);
+    _scheduleSave();
+    return 1;
+  }
+
+  @override
+  Future<int> deleteAll(Iterable<int> ids) async {
+    var deleted = 0;
+    for (final id in ids) {
+      deleted += await delete(id);
+    }
+    return deleted;
+  }
+
+  @override
+  Future<List<CacheObject>> getAllObjects() async =>
+      _cacheObjects.values.toList();
+
+  @override
+  Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async {
+    final sorted = _cacheObjects.values.toList()
+      ..sort((left, right) => left.touched!.compareTo(right.touched!));
+    if (sorted.length <= capacity) return [];
+    return sorted.sublist(0, sorted.length - capacity);
+  }
+
+  @override
+  Future<List<CacheObject>> getOldObjects(Duration maxAge) async {
+    final oldest = DateTime.now().subtract(maxAge);
+    return _cacheObjects.values
+        .where((object) => object.touched!.isBefore(oldest))
+        .toList();
+  }
+
+  @override
+  Future<bool> close() async {
+    if (_openConnections == 0) return false;
+    _openConnections--;
+    if (_openConnections > 0) return false;
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    await _saveSnapshot();
+    return true;
+  }
+
+  @override
+  Future<void> deleteDataFile() async {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    try {
+      await _saveTail;
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'cache index persistence failed before deletion',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    _cacheObjects.clear();
+    _jsonCache.clear();
+    if (await _file.exists()) await _file.delete();
+  }
+
+  void _scheduleSave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(seconds: 3), () {
+      _saveTimer = null;
+      unawaited(
+        _saveSnapshot().catchError((Object error, StackTrace stackTrace) {
+          logCacheFailure(
+            'cache index persistence failed',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }),
+      );
+    });
+  }
+
+  Future<void> _saveSnapshot() {
+    final contents = jsonEncode(
+      _jsonCache.values.map((object) => object).toList(),
+    );
+    final save = _saveTail
+        .catchError((Object error, StackTrace stackTrace) {
+          logCacheFailure(
+            'previous cache index persistence failed',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        })
+        .then<void>((_) => writeCacheFile(_file, contents));
+    _saveTail = save;
+    return save;
+  }
+}
 
 sealed class _IndexStoreState {
   const _IndexStoreState();
