@@ -193,23 +193,67 @@ Future<void> _restrictExistingCacheEntries(Directory support) async {
     return;
   }
   for (final name in _boardCacheRoots) {
-    final root = Directory(p.join(support.path, name));
-    if (await FileSystemEntity.type(root.path, followLinks: false) ==
-        FileSystemEntityType.directory) {
-      await restrictCacheTree(root.path);
-    }
+    await _restrictExistingCacheTree(Directory(p.join(support.path, name)));
   }
   await for (final entry in support.list(followLinks: false)) {
     final name = p.basename(entry.path);
     if (entry is Directory && _legacyImageNamespace.hasMatch(name)) {
-      await restrictCacheTree(entry.path);
+      await _restrictExistingCacheTree(entry);
     } else if (entry is File &&
         _legacyImageIndex.hasMatch(name) &&
         !name.endsWith('-journal') &&
         !name.endsWith('-wal') &&
         !name.endsWith('-shm')) {
-      await restrictCacheIndex(entry.path);
+      try {
+        await restrictCacheIndex(entry.path);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing cache index permission sweep failed '
+          'path=${redactDiagnostic(entry.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
     }
+  }
+}
+
+Future<void> _restrictExistingCacheTree(Directory root) async {
+  try {
+    if (await FileSystemEntity.type(root.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return;
+    }
+    await restrictCacheDirectory(root.path);
+    if (await _hasCompletedCacheTreeSweep(root)) return;
+    await restrictCacheTree(root.path);
+    // Future app writes use owner-only files, so only a completed legacy walk
+    // can make this marker safe to trust on later launches.
+    await writeCacheFile(
+      File(p.join(root.path, _cacheTreeSweepMarkerName)),
+      _cacheTreeSweepMarkerContents,
+    );
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'existing cache tree permission sweep failed '
+      'root=${redactDiagnostic(root.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+Future<bool> _hasCompletedCacheTreeSweep(Directory root) async {
+  final marker = File(p.join(root.path, _cacheTreeSweepMarkerName));
+  try {
+    if (await FileSystemEntity.type(marker.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return false;
+    }
+    await restrictCacheFile(marker.path);
+    return await marker.readAsString() == _cacheTreeSweepMarkerContents;
+  } on Object {
+    return false;
   }
 }
 
@@ -686,6 +730,8 @@ const _boardCacheRoots = {
   _envelopeBoardRoot,
   ..._markerBoardRoots,
 };
+const _cacheTreeSweepMarkerName = '.cache-permissions-sweep-v1';
+const _cacheTreeSweepMarkerContents = 'complete';
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 final _legacyImageIndex = RegExp(
   r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',

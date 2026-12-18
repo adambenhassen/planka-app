@@ -168,6 +168,111 @@ void main() {
     },
   );
 
+  test(
+    'startup continues sweeping independent roots after one root fails',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(p.join(pathFixtures.path, 'partial-sweep'))
+        ..createSync(recursive: true);
+      final failedRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final failedBoard = File(p.join(failedRoot.path, 'board.json'))
+        ..writeAsStringSync('{}');
+      final nextRoot = Directory(
+        p.join(support.path, 'envelope_cache_invalidations'),
+      )..createSync();
+      final nextMarker = File(p.join(nextRoot.path, 'account.json'))
+        ..writeAsStringSync('{}');
+      final imageHash = List.filled(64, 'e').join();
+      final images = Directory(p.join(support.path, 'planka-images-$imageHash'))
+        ..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('image');
+      final index = File(p.join(support.path, 'planka-images-$imageHash.json'))
+        ..writeAsStringSync('[]');
+      for (final directory in [failedRoot, nextRoot, images]) {
+        await Process.run('chmod', ['755', directory.path]);
+      }
+      for (final file in [failedBoard, nextMarker, image, index]) {
+        await Process.run('chmod', ['644', file.path]);
+      }
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(failedRoot.path)) {
+          return ProcessResult(0, 1, '', 'chmod denied');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(_mode(failedRoot.path), 0x1ED); // The injected chmod failure.
+      expect(_mode(failedBoard.path), 0x1A4);
+      expect(_mode(nextRoot.path), 0x1C0);
+      expect(_mode(nextMarker.path), 0x180);
+      expect(_mode(images.path), 0x1C0);
+      expect(_mode(image.path), 0x180);
+      expect(_mode(index.path), 0x180);
+    },
+  );
+
+  test(
+    'a completed root sweep is skipped on the next launch',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(p.join(pathFixtures.path, 'marked-sweep'))
+        ..createSync(recursive: true);
+      final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final board = File(p.join(boardRoot.path, 'board.json'))
+        ..writeAsStringSync('{}');
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await prepareDesktopCachePermissionsAtLaunch();
+      expect(_mode(board.path), 0x180);
+
+      // Widen a file to make a repeat walk observable after process reset.
+      await Process.run('chmod', ['644', board.path]);
+      resetCachePermissionProcessStateForTesting();
+      var boardChmodAttempts = 0;
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(board.path)) boardChmodAttempts++;
+        return realChmod(executable, arguments);
+      };
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(boardChmodAttempts, 0);
+      expect(_mode(board.path), 0x1A4);
+      await Process.run('chmod', ['600', board.path]);
+    },
+  );
+
   test('restrictCacheFile on a missing path is a no-op', () async {
     await restrictCacheFile(p.join(root.path, 'missing.json'));
     expect(File(p.join(root.path, 'missing.json')).existsSync(), isFalse);
