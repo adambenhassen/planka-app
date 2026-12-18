@@ -1396,6 +1396,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     }
     if (kind != null) {
       final value = await _files.read(key);
+      if (key == _removalKey.storageKey &&
+          readThisLaunch &&
+          kind == _mergeKind) {
+        return _combine(_removalKey, value, _keyringRead(key));
+      }
       if (key == _AccountStorageKey.accounts.storageKey) {
         _rememberSharedKeyringAccounts(value);
         _rememberFileAccountList(value, kind);

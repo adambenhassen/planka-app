@@ -2906,6 +2906,32 @@ void main() {
     });
 
     test(
+      'a failed removal merge keeps keyring pending failures in the next read',
+      () async {
+        final keyring = _FakeKeyring()
+          ..data['accountRemovalFailures'] = jsonEncode(['A']);
+        final files = FileKeyValueStore(dir);
+        final store = LinuxKeyringStore(keyring: keyring, files: files);
+
+        expect(await store.read('accountRemovalFailures'), jsonEncode(['A']));
+
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        keyring.unwritableKeys.add('accountRemovalFailures');
+
+        await expectLater(
+          store.write('accountRemovalFailures', jsonEncode(['B'])),
+          throwsA(isA<ProfileStateUnavailableException>()),
+        );
+
+        expect(
+          jsonDecode((await store.read('accountRemovalFailures'))!),
+          contains('A'),
+        );
+      },
+    );
+
+    test(
       'a failed removal merge marker clear lets a file-only intent be retried',
       () async {
         final accountA = _userAccount('a', 'a-token');
