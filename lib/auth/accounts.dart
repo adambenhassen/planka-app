@@ -516,6 +516,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   /// read while reconciling accounts. Reads return them first, so a fallback
   /// cannot discard a value already verified in the keyring.
   final _launchValues = <_AccountStorageKey, String?>{};
+  // Cached account lists still need to register their ids as keyring-backed.
+  final _keyringBackedLaunchValues = <_AccountStorageKey>{};
 
   /// Keys whose rollback records could not be read or recovered. Their values
   /// are never served until a later recovery verifies the journal.
@@ -527,6 +529,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   /// a replace from a partial merge.
   final _keyringReads = <_AccountStorageKey, String?>{};
   final _successfulKeyringReads = <_AccountStorageKey>{};
+  // A marker read failed after the probe; retain that probe through reconcile
+  // so the file-read retry can decide whether it still applies.
+  var _accountProbeMarkerRetry = false;
 
   var _accountListState = _AccountListState.initial;
 
@@ -609,14 +614,26 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     return dataKey == null ? null : _launchValues[dataKey];
   }
 
-  void _setLaunchValue(String key, String? value) {
+  void _setLaunchValue(
+    String key,
+    String? value, {
+    bool keyringBacked = false,
+  }) {
     final dataKey = _dataKey(key);
-    if (dataKey != null) _launchValues[dataKey] = value;
+    if (dataKey == null) return;
+    _launchValues[dataKey] = value;
+    if (keyringBacked) {
+      _keyringBackedLaunchValues.add(dataKey);
+    } else {
+      _keyringBackedLaunchValues.remove(dataKey);
+    }
   }
 
   void _removeLaunchValue(String key) {
     final dataKey = _dataKey(key);
-    if (dataKey != null) _launchValues.remove(dataKey);
+    if (dataKey == null) return;
+    _launchValues.remove(dataKey);
+    _keyringBackedLaunchValues.remove(dataKey);
   }
 
   bool _hasKeyringRead(String key) {
@@ -752,10 +769,17 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         probeStorageKey = _preMergeKey(probeKey);
       } else if (marker == _replaceKind) {
         probeOnlyChecksPresence = true;
-        if (_flagged && await _files.read(probeKey) != null) {
+        if (_flagged) {
+          // A failed file read must not let fallback serve this replacement
+          // before the removal state has been checked.
           _accountListState = _accountListState.copyWith(
             removalStateUnavailable: true,
           );
+          if (await _files.read(probeKey) == null) {
+            _accountListState = _accountListState.copyWith(
+              removalStateUnavailable: false,
+            );
+          }
         }
       }
     } on FormatException catch (e) {
@@ -829,7 +853,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     for (final storageKey in _storedKeys) {
       final key = storageKey.storageKey;
       if (await _reconcileKey(storageKey)) continue;
-      if (!_hasLaunchValue(key)) _forgetCachedKeyringRead(key);
+      if (!_hasLaunchValue(key) &&
+          !(storageKey == _AccountStorageKey.accounts &&
+              _accountProbeMarkerRetry)) {
+        _forgetCachedKeyringRead(key);
+      }
       allReconciled = false;
     }
     if (!allReconciled &&
@@ -976,7 +1004,16 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   Future<bool> _reconcileKey(_AccountStorageKey storageKey) async {
     final key = storageKey.storageKey;
     try {
-      final marker = await _markerKind(key);
+      final _FallbackMarkerKind? marker;
+      try {
+        marker = await _markerKind(key);
+      } on FileSystemException {
+        if (storageKey == _AccountStorageKey.accounts &&
+            _hasSuccessfulKeyringRead(key)) {
+          _accountProbeMarkerRetry = true;
+        }
+        rethrow;
+      }
       final String? fileValue;
       try {
         fileValue = await _files.read(key);
@@ -986,7 +1023,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         if (storageKey == _AccountStorageKey.accounts &&
             marker == null &&
             _hasSuccessfulKeyringRead(key)) {
-          _setLaunchValue(key, _keyringRead(key));
+          _setLaunchValue(key, _keyringRead(key), keyringBacked: true);
         }
         rethrow;
       }
@@ -1147,6 +1184,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       await _verifyRemovalState();
     }
     final combined = _combine(storageKey, fileValue, keyringSide);
+    if (storageKey == _removalKey) {
+      // The staged snapshot and file together remain the verified removal
+      // state even if committing their union to the main keyring entry fails.
+      _setLaunchValue(key, combined);
+    }
     if (combined != null) {
       await _ensureFlag();
       await _keyring.write(key, combined);
@@ -1175,7 +1217,11 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (!await _deleteStagedFile(key)) {
       // The merged value is verified, so it remains authoritative this launch
       // even though the leftover stage prevents reconciliation from finishing.
-      _setLaunchValue(key, combined);
+      _setLaunchValue(
+        key,
+        combined,
+        keyringBacked: storageKey == _AccountStorageKey.accounts,
+      );
       return false;
     }
     return true;
@@ -1189,12 +1235,15 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final key = _removalKey.storageKey;
     final marker = await _markerKind(key);
     final fileValue = await _files.read(key);
+    final staged = await _files.read(_stagedKey(key)) != null;
+    if (staged && marker != _mergeKind) {
+      throw const ProfileStateUnavailableException();
+    }
     String? removalValue;
     if (marker == _replaceKind) {
       if (fileValue != null) _decodeRemovalFailures(fileValue);
       removalValue = fileValue;
     } else {
-      final staged = await _files.read(_stagedKey(key)) != null;
       final keyringValue = marker == _mergeKind && staged
           ? await _keyring.read(_preMergeKey(key))
           : await _readKeyring(key);
@@ -1316,7 +1365,14 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (_rollbackUnavailable(key)) {
       throw const ProfileStateUnavailableException();
     }
-    if (_hasLaunchValue(key)) return _launchValue(key);
+    if (_hasLaunchValue(key)) {
+      final value = _launchValue(key);
+      if (key == _AccountStorageKey.accounts.storageKey &&
+          _keyringBackedLaunchValues.contains(_AccountStorageKey.accounts)) {
+        _rememberKeyringAccounts(value);
+      }
+      return value;
+    }
     if (await _keyringReady()) {
       if (_rollbackUnavailable(key)) {
         throw const ProfileStateUnavailableException();
@@ -1359,16 +1415,23 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       _reportCorruptProfileData('read', key, e);
       throw const ProfileStateUnavailableException();
     }
+    if (key == _AccountStorageKey.accounts.storageKey) {
+      _accountProbeMarkerRetry = false;
+    }
     final readThisLaunch = _hasKeyringRead(key);
     if (key == _AccountStorageKey.accounts.storageKey &&
         _accountListState.removalStateUnavailable &&
         kind == _replaceKind) {
       try {
-        if (await _markerKind(_removalKey.storageKey) == _replaceKind) {
-          await _verifyRemovalState();
-        }
+        await _verifyRemovalState();
       } on FormatException catch (e) {
         _reportCorruptProfileData('removal state', _removalKey.storageKey, e);
+      } on PlatformException catch (e) {
+        _reportKeyringFailure('removal state', _removalKey.storageKey, e);
+      } on MissingPluginException catch (e) {
+        _reportKeyringFailure('removal state', _removalKey.storageKey, e);
+      } on FileSystemException catch (e) {
+        _reportFileStorageFailure('removal state', _removalKey.storageKey, e);
       }
     }
     if (key == _AccountStorageKey.accounts.storageKey &&
@@ -1455,7 +1518,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
           _reportKeyringFailure('write', key, e);
         }
         if (stored) {
-          _setLaunchValue(key, value);
+          _setLaunchValue(key, value, keyringBacked: true);
           if (key == _AccountStorageKey.accounts.storageKey) {
             _rememberKeyringAccounts(value);
           }
