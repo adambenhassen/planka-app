@@ -3335,9 +3335,9 @@ void main() {
       await chmodStarted.future.timeout(const Duration(seconds: 5));
       final populatedWriter = file.openWrite(mode: FileMode.append);
       populatedWriter.write('first');
+      releaseChmod.complete();
       await populatedWriter.flush().timeout(const Duration(seconds: 5));
       await populatedWriter.close().timeout(const Duration(seconds: 5));
-      releaseChmod.complete();
       await firstWriter.close().timeout(const Duration(seconds: 5));
 
       expect(await File(file.path).readAsString(), 'first');

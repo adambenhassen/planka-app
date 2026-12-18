@@ -908,6 +908,12 @@ class AccountImageCacheManager {
   }) {
     final namespace = _plankaImageCacheNamespace(accountId);
     final storageFileSystem = fileSystem ?? LocalFileSystem();
+    Future<Directory> repositorySupportDirectory() async {
+      final override = supportDirectoryOverride;
+      if (override != null) return override;
+      return prepareCacheSupportDirectory();
+    }
+
     final location = _AccountImageCacheLocation(() async {
       if (supportDirectoryOverride != null) {
         return CacheSupportLocation(supportDirectoryOverride);
@@ -950,7 +956,10 @@ class AccountImageCacheManager {
     } else if (directory == null && cachePermissionsApply) {
       baseConfig = Config(
         namespace,
-        repo: _OwnerOnlyCacheInfoRepository(namespace, location.resolve),
+        repo: _OwnerOnlyCacheInfoRepository(
+          namespace,
+          repositorySupportDirectory,
+        ),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
@@ -1298,6 +1307,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   final String _namespace;
   final Future<Directory> Function() _supportDirectory;
   _IndexStoreState _storeState = const _IndexStoreAbsent();
+  String? _failedIndexPath;
 
   _IndexStoreReady? get _readyStore {
     final state = _storeState;
@@ -1336,6 +1346,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   }
 
   Future<CacheInfoRepository> _createStore() async {
+    _failedIndexPath = null;
     final support = await _supportDirectory();
     await support.create(recursive: true);
     await restrictCacheDirectory(support.path);
@@ -1343,13 +1354,22 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       support.path,
       Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
     );
+    _failedIndexPath = index;
     await restrictCacheIndex(index);
     if (!Platform.isMacOS && !await File(index).exists()) {
       await writeCacheFile(File(index), '[]');
     }
     final store = indexStoreFactory(index);
     _storeState = _IndexStoreReady(index, store, _IndexOpenState());
+    _failedIndexPath = null;
     return store;
+  }
+
+  Future<void> _verifyFailedIndexIfPresent() async {
+    final index = _failedIndexPath;
+    if (index == null) return;
+    await restrictCacheIndex(index);
+    _failedIndexPath = null;
   }
 
   Future<void> _restrictIndex() async {
@@ -1557,7 +1577,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   @override
   Future<bool> close() async {
     final state = _storeState;
-    if (state is _IndexStoreAbsent) return true;
+    if (state is _IndexStoreAbsent) {
+      await _verifyFailedIndexIfPresent();
+      return true;
+    }
     final CacheInfoRepository store;
     try {
       store = state is _IndexStoreReady
@@ -1566,6 +1589,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     } catch (_) {
       // Failed index preparation left no store to close. Do not retry its
       // location resolution as part of disposal.
+      await _verifyFailedIndexIfPresent();
       return true;
     }
     final openState = _readyStore?.openState;

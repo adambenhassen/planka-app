@@ -300,7 +300,15 @@ class _RecordingSocket extends PlankaSocket {
   void dispose() => disposed = true;
 }
 
+// Keep loopback HTTP tests real while cache tests mock plugin channels.
+class _AccountsTestBinding extends AutomatedTestWidgetsFlutterBinding {
+  @override
+  bool get overrideHttpClient => false;
+}
+
 void main() {
+  _AccountsTestBinding();
+
   test(
     'removal after restart purges the prior fallback for one of two accounts',
     () async {
