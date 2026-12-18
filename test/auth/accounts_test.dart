@@ -429,6 +429,152 @@ void main() {
     },
   );
 
+  test(
+    'account removal succeeds when unrelated shared cache data is foreign-owned',
+    () async {
+      if (!Platform.isLinux) return;
+      final root = Directory(
+        p.join(
+          Directory.current.path,
+          '.dart_tool',
+          'account_remove_foreign_${pid}_${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      )..createSync(recursive: true);
+      addTearDown(() => root.delete(recursive: true));
+      final dataHome = Directory(p.join(root.path, 'shared-data'))
+        ..createSync();
+      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync();
+      await Process.run('chmod', ['775', dataHome.path]);
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      await Process.run('chmod', ['700', fallback.path]);
+
+      final accountA = Account(
+        serverUrl: 'https://foreign-removal.example',
+        token: 'foreign-removal-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final accountB = Account(
+        serverUrl: accountA.serverUrl,
+        token: 'foreign-removal-b-token',
+        userId: 'b',
+        displayName: 'B',
+      );
+      Directory boardBucket(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      Directory imageNamespace(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'planka-images-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      final targetBucket = boardBucket(accountA)..createSync(recursive: true);
+      File(p.join(targetBucket.path, 'board.json')).writeAsStringSync('A');
+      final foreignBoard = File(
+        p.join(
+          support.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(accountB.id))}',
+          'foreign-board.json',
+        ),
+      )..createSync(recursive: true);
+      foreignBoard.writeAsStringSync('keep');
+      for (final account in [accountA, accountB]) {
+        final namespace = imageNamespace(account)..createSync(recursive: true);
+        File(p.join(namespace.path, 'image.bin'))
+            .writeAsStringSync(account.userId);
+        File('${namespace.path}.json').writeAsStringSync('[]');
+      }
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnership;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+      final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
+        if (executable == 'stat') {
+          final paths = arguments.skip(3).toList();
+          return ProcessResult(
+            0,
+            0,
+            paths
+                .map(
+                  (path) =>
+                      p.equals(path, foreignBoard.path) ? foreignUid : uid,
+                )
+                .join('\n'),
+            '',
+          );
+        }
+        return realOwnership(executable, arguments);
+      };
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final store = AccountStore(FakeStorage());
+      await store.save([accountA, accountB]);
+      final lifecycle = AccountCacheLifecycle();
+      final images = AccountImageCacheManager(lifecycle: lifecycle);
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          envelopeCacheProvider.overrideWithValue(
+            EnvelopeCache(lifecycle: lifecycle),
+          ),
+          imageCacheProvider.overrideWithValue(images),
+          cacheLifecycleProvider.overrideWithValue(lifecycle),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+      await container.read(accountsProvider.future);
+
+      await container.read(accountsProvider.notifier).remove(accountA.id);
+
+      expect((await store.load()).map((account) => account.id), [accountB.id]);
+      expect(targetBucket.existsSync(), isFalse);
+      expect(foreignBoard.readAsStringSync(), 'keep');
+      expect(imageNamespace(accountA).existsSync(), isFalse);
+      expect(File('${imageNamespace(accountA).path}.json').existsSync(), isFalse);
+      expect(imageNamespace(accountB).existsSync(), isTrue);
+      expect(File('${imageNamespace(accountB).path}.json').existsSync(), isTrue);
+    },
+  );
+
   test('account removal clears the selected account after local cleanup',
       () async {
     final accountA = Account(

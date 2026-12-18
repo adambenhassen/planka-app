@@ -2462,7 +2462,7 @@ void main() {
         throwsA(isA<CacheOperationException>()),
       );
 
-      await expectLater(cache.dispose(), throwsA(isA<CachePurgeException>()));
+      await cache.dispose();
       expect(target.readAsStringSync(), '{"preserve":"exact bytes"}');
     },
   );
@@ -3113,6 +3113,84 @@ void main() {
     expect(FileStat.statSync(fixture.index).mode & 0x1FF, 0x180);
   });
 
+  test(
+    'disposing an unused image manager does not retry a failed support migration',
+    () async {
+      if (!Platform.isLinux) return;
+      final root = await createCacheTestRoot('media_dispose_absent_store');
+      addTearDown(() => root.delete(recursive: true));
+      final dataHome = Directory(p.join(root.path, 'shared-data'))
+        ..createSync();
+      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync();
+      await Process.run('chmod', ['775', dataHome.path]);
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      );
+      final legacyBoard = File(
+        p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
+      )..createSync(recursive: true);
+      legacyBoard.writeAsStringSync('legacy');
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnership;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+      var ownershipChecks = 0;
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
+        if (executable == 'stat') {
+          ownershipChecks++;
+          return ProcessResult(0, 1, '', 'stat denied');
+        }
+        return realOwnership(executable, arguments);
+      };
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final location = await resolveCacheSupportLocation();
+      await expectLater(
+        location.prepare(),
+        throwsA(isA<CachePermissionException>()),
+      );
+      final checksAfterFailure = ownershipChecks;
+      expect(checksAfterFailure, greaterThan(0));
+
+      final cache = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      cache.forAccount('https://planka.example#unused-manager');
+      await cache.dispose();
+
+      expect(ownershipChecks, checksAfterFailure);
+    },
+  );
+
   test('a close failure releases the index connection for a retry', () async {
     if (!Platform.isLinux) return;
     const account = 'https://planka.example#close-failure-release';
@@ -3286,6 +3364,12 @@ void main() {
     const imageUrl = 'https://planka.example/attachments/41/cover.png';
     final fixture = await _indexReadinessFixture(account);
     final namespace = fixture.namespace;
+    const seedUrl = 'https://planka.example/attachments/41/seed.png';
+    final seedFile = await fixture.cache
+        .forAccount(account)
+        .getSingleFile(seedUrl, key: plankaImageCacheKey(account, seedUrl));
+    final preserved = File(p.join(namespace.path, 'preserved.bin'))
+      ..writeAsStringSync('keep');
     final messages = <String>[];
     final previousDebugPrint = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
@@ -3302,6 +3386,7 @@ void main() {
     );
     final realChmod = chmodProcess;
     addTearDown(() => chmodProcess = realChmod);
+    String? failedPath;
     chmodProcess = (executable, arguments) async {
       final target = arguments.last;
       final isCacheFile =
@@ -3309,6 +3394,7 @@ void main() {
           !p.basename(target).startsWith('.') &&
           FileSystemEntity.typeSync(target) == FileSystemEntityType.file;
       if (isCacheFile) {
+        failedPath ??= target;
         return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
       }
       return realChmod(executable, arguments);
@@ -3321,14 +3407,10 @@ void main() {
       throwsA(isA<CacheOperationException>()),
     );
 
-    final written = !namespace.existsSync()
-        ? <File>[]
-        : namespace
-              .listSync(recursive: true)
-              .whereType<File>()
-              .where((entry) => !p.basename(entry.path).startsWith('.'))
-              .toList();
-    expect(written.every((file) => file.lengthSync() == 0), isTrue);
+    expect(failedPath, isNotNull);
+    expect(File(failedPath!).existsSync(), isFalse);
+    expect(await seedFile.readAsString(), 'media');
+    expect(await preserved.readAsString(), 'keep');
     expect(
       messages.where((message) => message.startsWith('cache file permissions not set')),
       hasLength(1),

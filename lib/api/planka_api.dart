@@ -667,6 +667,8 @@ class AccountImageCacheManager {
     if (accountId.isEmpty) {
       throw ArgumentError.value(accountId, 'accountId');
     }
+    final purgeDefaultLinuxNamespace =
+        _usesDefaultCacheLayout && cachePlatformName() == 'linux';
     _purgedImageAccounts.add(accountId);
     Object? firstFailure;
     StackTrace? firstFailureStack;
@@ -702,14 +704,19 @@ class AccountImageCacheManager {
       firstFailure ??= e;
       firstFailureStack ??= s;
     });
-    final targets = await _mediaFiles(manager, (e, s) {
-      firstFailure ??= e;
-      firstFailureStack ??= s;
-    });
+    // Linux namespaces and indexes are per-account. Remove those account-owned
+    // paths directly instead of letting an unrelated rejected index entry
+    // block removal after the namespace itself is gone.
+    final targets = purgeDefaultLinuxNamespace
+        ? null
+        : await _mediaFiles(manager, (e, s) {
+            firstFailure ??= e;
+            firstFailureStack ??= s;
+          });
+    if (manager case CacheManager concrete) {
+      concrete.store.emptyMemoryCache();
+    }
     if (targets != null) {
-      if (manager case CacheManager concrete) {
-        concrete.store.emptyMemoryCache();
-      }
       await Future.wait(
         targets.map((target) async {
           try {
@@ -737,7 +744,7 @@ class AccountImageCacheManager {
       firstFailureStack ??= s;
     });
     try {
-      if (firstFailure == null) {
+      if (firstFailure == null && !purgeDefaultLinuxNamespace) {
         await manager.emptyCache();
         await _waitForPending(manager, (e, s) {
           firstFailure ??= e;
@@ -757,7 +764,7 @@ class AccountImageCacheManager {
       firstFailureStack ??= s;
     }
 
-    if (firstFailure == null) {
+    if (firstFailure == null && !purgeDefaultLinuxNamespace) {
       if (manager case CacheManager concrete) {
         try {
           final fileSystem = _rawFileSystem(concrete.config.fileSystem);
@@ -778,7 +785,7 @@ class AccountImageCacheManager {
       }
     }
 
-    if (firstFailure == null) {
+    if (firstFailure == null && !purgeDefaultLinuxNamespace) {
       BaseCacheManager? reconstructed;
       try {
         reconstructed = _createManager(accountId);
@@ -796,7 +803,7 @@ class AccountImageCacheManager {
       }
     }
 
-    if (_usesDefaultCacheLayout && cachePlatformName() == 'linux') {
+    if (purgeDefaultLinuxNamespace) {
       try {
         final namespace = _plankaImageCacheNamespace(accountId);
         final directories = await cacheSupportDirectoriesForPurge();
@@ -1541,7 +1548,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   @override
   Future<bool> close() async {
-    final ready = await _store;
+    final state = _storeState;
+    if (state is _IndexStoreAbsent) return true;
+    final ready = state is _IndexStoreReady
+        ? state
+        : await (state as _IndexStoreCreating).future;
     final store = ready.repository;
     final openState = ready.openState;
     final closed = openState.connections > 0
@@ -2236,14 +2247,70 @@ final AccountImageCacheManager plankaImageCacheManager =
 /// because an append-mode write keeps its bytes.
 Future<void> _prepareOwnerOnlyFile(String path) async {
   final file = io.File(path);
+  var created = false;
+  final initialType = await FileSystemEntity.type(path, followLinks: false);
+  if (initialType == FileSystemEntityType.notFound) {
+    try {
+      await file.create(exclusive: true);
+      created = true;
+    } on FileSystemException {
+      // Another writer may have created the file after the initial type check.
+      if (await FileSystemEntity.type(path, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        rethrow;
+      }
+    }
+  }
   // Validate an existing path before opening it, since append mode would
-  // otherwise follow a symlink before the type check.
-  await restrictCacheFile(path);
-  final handle = await file.open(mode: io.FileMode.append);
+  // otherwise follow a symlink before the type check. A new file was created
+  // exclusively above, so this call will not mistake it for an existing link.
+  if (!created) await restrictCacheFile(path);
+
+  io.RandomAccessFile? handle;
+  Object? failure;
+  StackTrace? failureStack;
   try {
+    handle = await file.open(mode: io.FileMode.append);
     await restrictCacheFile(path);
-  } finally {
-    await handle.close();
+  } catch (error, stackTrace) {
+    failure = error;
+    failureStack = stackTrace;
+  }
+  try {
+    await handle?.close();
+  } catch (error, stackTrace) {
+    if (failure == null) {
+      failure = error;
+      failureStack = stackTrace;
+    } else {
+      logCacheFailure(
+        'cache file close failed after owner-only setup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+  if (failure != null) {
+    if (created) await _deleteNewEmptyCacheFile(file);
+    Error.throwWithStackTrace(failure, failureStack ?? StackTrace.current);
+  }
+}
+
+Future<void> _deleteNewEmptyCacheFile(io.File file) async {
+  try {
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return;
+    }
+    if (await file.length() != 0) return;
+    await file.delete();
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'new cache file not removed after owner-only setup failed at '
+      '${redactDiagnostic(file.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
   }
 }
 
