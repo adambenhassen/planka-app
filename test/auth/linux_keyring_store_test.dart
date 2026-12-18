@@ -2466,6 +2466,78 @@ void main() {
     );
 
     test(
+      'a failed replace marker probe keeps its pending account closed',
+      () async {
+        final account = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.writeCurrentId(account.id);
+        await seed.markRemovalFailed(account.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accounts', jsonEncode([account.toJson()]));
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write('currentAccountId', account.id);
+        await files.write(_markerKey('currentAccountId'), 'replace');
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailNthFileRead(files, _markerKey('accounts'), 1),
+          ),
+        );
+        final lifecycle = AccountCacheLifecycle();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, account.id);
+        expect(lifecycle.isUsable(account.id), isFalse);
+        expect(
+          () => lifecycle.acquire(account.id),
+          throwsA(isA<AccountCacheClosedException>()),
+        );
+        expect(await store.loadRemovalFailures(), {account.id});
+        expect(keyring.touched, contains('read accountRemovalFailures'));
+      },
+    );
+
+    test(
+      'cached accounts after migration failure require removal state',
+      () async {
+        final account = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([account]);
+        await seed.writeCurrentId(account.id);
+        await seed.markRemovalFailed(account.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        keyring.unreadableKeys.add('accountRemovalFailures');
+        final recovering = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: _FailNthFileRead(files, 'accounts', 2),
+          ),
+        );
+
+        expect(_tokens(await recovering.load()), ['a-token']);
+        await expectLater(
+          recovering.loadRemovalFailures(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
+      },
+    );
+
+    test(
       'a replace restore repairs an unreadable keyring list and keeps removals',
       () async {
         final accountA = _userAccount('a', 'a-token');
@@ -3106,6 +3178,47 @@ void main() {
           jsonDecode((await store.read('accountRemovalFailures'))!),
           contains('A'),
         );
+      },
+    );
+
+    test(
+      'a failed staged removal merge keeps its snapshot removal retryable',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA, accountB]);
+        await seed.writeCurrentId(accountB.id);
+        await seed.markRemovalFailed(accountA.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        await files.write(
+          'staged.accountRemovalFailures',
+          'accountRemovalFailures',
+        );
+        keyring.data['accountRemovalFailures.premerge'] = jsonEncode([
+          accountA.id,
+        ]);
+        keyring.unwritableKeys.add('accountRemovalFailures');
+        final recovering = _launch(keyring, dir);
+
+        expect(_tokens(await recovering.load()), ['a-token', 'b-token']);
+        expect(await recovering.loadRemovalFailures(), {accountA.id});
+        await expectLater(
+          recovering.clearRemovalFailed(accountA.id),
+          throwsA(isA<ProfileStateUnavailableException>()),
+        );
+        expect(await files.read('accountRemovalFailures'), jsonEncode([]));
+        expect(await files.read(_markerKey('accountRemovalFailures')), 'merge');
+
+        keyring.unwritableKeys.clear();
+        final restarted = _launch(keyring, dir);
+        expect(await restarted.loadRemovalFailures(), {accountA.id});
+        await restarted.clearRemovalFailed(accountA.id);
+        expect(await _launch(keyring, dir).loadRemovalFailures(), isEmpty);
       },
     );
 
@@ -4089,6 +4202,8 @@ void main() {
         await inner.write(_markerKey('accounts'), 'replace');
         await inner.write('currentAccountId', accountB.id);
         await inner.write(_markerKey('currentAccountId'), 'replace');
+        await inner.write('accountRemovalFailures', jsonEncode([]));
+        await inner.write(_markerKey('accountRemovalFailures'), 'replace');
         await inner.write(
           'rollback.accounts',
           jsonEncode({'file': null, 'marker': null, 'state': 'committed'}),
@@ -4988,6 +5103,47 @@ void main() {
           afterRemoval.read(currentAccountProvider)?.token,
           'fresh-token',
         );
+      },
+    );
+
+    test(
+      'an unstaged removal merge keeps accounts available when staging fails',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA, accountB]);
+        await seed.writeCurrentId(accountB.id);
+        await seed.markRemovalFailed(accountA.id);
+
+        final files = FileKeyValueStore(dir);
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        keyring.unwritableKeys.add('accountRemovalFailures.premerge');
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountB.id);
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id, accountB.id],
+        );
+        expect(lifecycle.isUsable(accountA.id), isFalse);
+        expect(lifecycle.isUsable(accountB.id), isTrue);
+        expect(await store.loadRemovalFailures(), {accountA.id});
+        expect(await files.read(_markerKey('accountRemovalFailures')), 'merge');
       },
     );
 
