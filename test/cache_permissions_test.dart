@@ -387,75 +387,34 @@ void main() {
     );
   });
 
-  test('legacy board purge logs every failed entry', () async {
+  test('migration skips a support symlink that resolves to its fallback', () async {
     if (!Platform.isLinux) return;
-    TestWidgetsFlutterBinding.ensureInitialized();
-    const account = 'https://planka.example#board-purge-logging';
-    final support = Directory(
-      p.join(pathFixtures.path, 'shared-root', 'board-purge-support'),
-    )..createSync(recursive: true);
-    final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+    final home = Directory(p.join(pathFixtures.path, 'symlinked-home'))
       ..createSync();
-    final bucket = Directory(
-      p.join(
-        boardRoot.path,
-        'account-${sha256.convert(utf8.encode(account))}',
-      ),
-    )..createSync();
-    final legacyKey = '$account-projects';
-    final encodedKey = base64Url.encode(utf8.encode(legacyKey));
-    final legacyFile = File(p.join(boardRoot.path, '$encodedKey.json'))
-      ..writeAsStringSync('{}');
-    final realPlatform = cachePlatformName;
-    addTearDown(() => cachePlatformName = realPlatform);
-    cachePlatformName = () => 'linux';
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      return call.method == 'getApplicationSupportDirectory'
-          ? support.path
-          : null;
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await resolveCacheSupportLocation();
-
-    final realDelete = legacySharedCacheEntryDelete;
-    addTearDown(() => legacySharedCacheEntryDelete = realDelete);
-    legacySharedCacheEntryDelete = (path) async {
-      if (p.equals(path, bucket.path) || p.equals(path, legacyFile.path)) {
-        throw FileSystemException('delete denied', path);
-      }
-      await realDelete(path);
-    };
-    final messages = <String>[];
-    final realDebugPrint = debugPrint;
-    debugPrint = (String? message, {int? wrapWidth}) {
-      if (message != null) messages.add(message);
-    };
-    addTearDown(() => debugPrint = realDebugPrint);
-
-    await expectLater(
-      purgeLegacyBoardCache(account),
-      throwsA(isA<FileSystemException>()),
-    );
-
-    final failures = messages.where(
-      (message) => message.startsWith('legacy board cache entry not removed'),
-    );
-    expect(failures, hasLength(2));
-    expect(failures.join('\n'), contains(bucket.path));
-    expect(failures.join('\n'), contains(legacyFile.path));
-  });
-
-  test('group-writable support uses the default fallback', () async {
-    if (!Platform.isLinux) return;
-    final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))
+    final dataHome = Directory(p.join(pathFixtures.path, 'group-writable-xdg'))
       ..createSync();
-    await Process.run('chmod', ['755', home.path]);
-    final dataHome = Directory(p.join(home.path, '.local', 'share'))
-      ..createSync(recursive: true);
     await Process.run('chmod', ['775', dataHome.path]);
+    final fallback = Directory(
+      p.join(home.path, '.cache', 'app.planka.planka_app'),
+    )..createSync(recursive: true);
+    await Process.run('chmod', ['700', fallback.path]);
+    const account = 'https://planka.example#same-cache-location';
+    final board = File(
+      p.join(
+        fallback.path,
+        'envelope_cache',
+        'account-${sha256.convert(utf8.encode(account))}',
+        'board.json',
+      ),
+    )..createSync(recursive: true);
+    board.writeAsStringSync('active board');
+    final images = Directory(
+      p.join(fallback.path, 'planka-images-${'a' * 64}'),
+    )..createSync();
+    final image = File(p.join(images.path, 'image.bin'))
+      ..writeAsStringSync('active image');
+    final supportLink = Link(p.join(dataHome.path, 'app.planka.planka_app'))
+      ..createSync(fallback.path);
     final realPlatform = cachePlatformName;
     final realDataHome = linuxXdgDataHomePath;
     final realHome = homeDirectory;
@@ -470,7 +429,7 @@ void main() {
     cachePlatformName = () => 'linux';
     linuxXdgDataHomePath = () => dataHome.path;
     homeDirectory = () => home.path;
-    cacheFallbackDirectory = defaultFallbackDirectory;
+    cacheFallbackDirectory = (_) async => fallback;
     const channel = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -478,7 +437,7 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'getApplicationSupportDirectory') {
         providerCalls++;
-        return p.join(dataHome.path, 'app.planka.planka_app');
+        return supportLink.path;
       }
       return null;
     });
@@ -486,13 +445,14 @@ void main() {
 
     final location = await resolveCacheSupportLocation();
 
-    final fallbackPath = p.join(
-      home.path,
-      '.cache',
-      'app.planka.planka_app',
-    );
-    expect(await location.matchesPath(fallbackPath), isTrue);
+    expect(await location.matchesPath(fallback.path), isTrue);
     expect(providerCalls, 0);
+    expect((await location.prepare()).path, fallback.path);
+
+    final relaunched = await resolveCacheSupportLocation();
+    await relaunched.prepare();
+    expect(board.readAsStringSync(), 'active board');
+    expect(image.readAsStringSync(), 'active image');
   });
 
   test('a platform without owner-only caches writes without chmod', () async {
@@ -514,7 +474,7 @@ void main() {
     expect(chmods, 0);
   });
 
-  test('the fallback directory is under HOME', () async {
+  test('the fallback is the data directory under HOME', () async {
     // Not under the system temporary directory, which is shared on Linux.
     final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');
     final realHome = homeDirectory;
@@ -1483,7 +1443,7 @@ void main() {
 
     for (final failedCommand in ['id', 'stat']) {
       test(
-        'a failed $failedCommand ownership check stays failed for the process',
+        'a failed $failedCommand ownership check is retried after recovery',
         () async {
           if (!posix) return;
           final source = Directory(
@@ -1513,9 +1473,7 @@ void main() {
           final realOwnershipProcess = cacheOwnershipProcess;
           addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
           final uid = (await Process.run('id', ['-u'])).stdout as String;
-          var ownershipCalls = 0;
           cacheOwnershipProcess = (executable, arguments) async {
-            ownershipCalls++;
             if (executable == 'id' && failedCommand == 'id') {
               return ProcessResult(0, 1, '', 'id denied');
             }
@@ -1546,19 +1504,18 @@ void main() {
             contains(startsWith('legacy cache ownership check failed')),
           );
 
-          final callsAfterFailure = ownershipCalls;
+          cacheOwnershipProcess = realOwnershipProcess;
           await expectLater(
             prepareCacheSupportDirectory(),
-            throwsA(isA<CachePermissionException>()),
+            completes,
           );
 
-          expect(ownershipCalls, callsAfterFailure);
-          expect(bucket.existsSync(), isTrue);
+          expect(bucket.existsSync(), isFalse);
           expect(
             File(
               p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
-            ).existsSync(),
-            isFalse,
+            ).readAsStringSync(),
+            'board',
           );
         },
       );

@@ -32,10 +32,7 @@ String Function() cachePlatformName = () => Platform.operatingSystem;
 /// A resolved cache directory and any one-time preparation it requires.
 /// Callers can access its path only after [prepare] completes.
 class CacheSupportLocation {
-  factory CacheSupportLocation.forTestOverride(Directory directory) =>
-      CacheSupportLocation._withoutPreparation(directory);
-
-  CacheSupportLocation._withoutPreparation(Directory directory)
+  CacheSupportLocation(Directory directory)
     : _directory = directory,
       _prepare = null;
 
@@ -83,35 +80,17 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     resolvedSupport.path,
   );
   if (!supportOriginIsShared && !supportTargetIsShared) {
-    return CacheSupportLocation._withoutPreparation(resolvedSupport);
+    return CacheSupportLocation(resolvedSupport);
   }
   _legacySharedSupportDirectories.add(resolvedSupport.path);
-  final fallback = await cacheFallbackDirectory(_linuxApplicationId);
-  final resolvedFallback = Directory(await _resolveLinks(fallback.path));
-  if (await isSharedTemporaryLocation(resolvedFallback.path)) {
-    throw CachePermissionException(
-      'Cache fallback ${redactDiagnostic(resolvedFallback.path)} is in a shared '
-      'temporary directory',
+  final resolvedFallback = await resolvePrivateCacheSupportDirectory();
+  return CacheSupportLocation._withPreparation(resolvedFallback, () async {
+    debugPrint(
+      'Cache support location is not private; using '
+      '${redactDiagnostic(resolvedFallback.path)}',
     );
-  }
-  if (cachePlatformName() == 'linux' &&
-      await _directoryIsWritableByOthers(p.dirname(resolvedFallback.path))) {
-    throw CachePermissionException(
-      'Cache fallback parent ${redactDiagnostic(p.dirname(resolvedFallback.path))} '
-      'is writable by other users',
-    );
-  }
-  _privateCacheSupportDirectories.add(resolvedFallback.path);
-  return CacheSupportLocation._withPreparation(
-    resolvedFallback,
-    () async {
-      debugPrint(
-        'Cache support location is not private; using '
-        '${redactDiagnostic(resolvedFallback.path)}',
-      );
-      await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
-    },
-  );
+    await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
+  });
 }
 
 const _linuxApplicationId = 'app.planka.planka_app';
@@ -152,15 +131,25 @@ Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
 Future<Directory> cacheSupportDirectory() async =>
     (await resolveCacheSupportLocation()).prepare();
 
-/// Resolves the platform temporary directory for image caches that do not use
-/// the application support directory.
-Future<CacheSupportLocation> resolveTemporaryCacheLocation() async =>
-    CacheSupportLocation._withoutPreparation(await getTemporaryDirectory());
-
 /// Resolves the support location and completes its one-time cache migration.
 Future<Directory> prepareCacheSupportDirectory() async {
   final location = await resolveCacheSupportLocation();
   return location.prepare();
+}
+
+/// Resolves private cache roots that account removal must inspect without
+/// running a pending migration. On Linux the fallback may contain account
+/// data from an earlier launch even after the XDG data home becomes private.
+Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
+  final current = await resolveCacheSupportLocation();
+  final directories = <Directory>[current._directory];
+  if (cachePlatformName() == 'linux') {
+    directories.add(await resolvePrivateCacheSupportDirectory());
+  }
+  final seen = <String>{};
+  return directories
+      .where((directory) => seen.add(p.normalize(directory.path)))
+      .toList();
 }
 
 /// Resolves the private fallback for [appName]. Replaced in tests so they do
@@ -172,8 +161,6 @@ Future<Directory> Function(String appName) cacheFallbackDirectory =
 /// cannot change the process environment.
 String? Function() homeDirectory = () => Platform.environment['HOME'];
 
-/// Keeps Linux's fallback outside the default XDG data home, which may be
-/// group-writable and unsafe to use for owner-only caches.
 Future<Directory> _userCacheDirectory(String appName) async {
   final home = homeDirectory();
   if (home == null || home.isEmpty) {
@@ -184,20 +171,35 @@ Future<Directory> _userCacheDirectory(String appName) async {
         ? p.join(home, '.cache', appName)
         : p.join(home, '.local', 'share', appName),
   );
-  if (await isSharedTemporaryLocation(directory.path)) {
+  return _validatePrivateCacheSupportDirectory(directory);
+}
+
+/// Resolves the private fallback independently of cache migration. Removal
+/// uses this after restart, when no migration path is retained in memory.
+Future<Directory> resolvePrivateCacheSupportDirectory() async {
+  final fallback = await cacheFallbackDirectory(_linuxApplicationId);
+  return _validatePrivateCacheSupportDirectory(fallback);
+}
+
+Future<Directory> _validatePrivateCacheSupportDirectory(
+  Directory directory,
+) async {
+  final resolved = Directory(await _resolveLinks(directory.path));
+  if (await isSharedTemporaryLocation(resolved.path)) {
     throw CachePermissionException(
-      'Cache fallback ${redactDiagnostic(directory.path)} is in a shared '
+      'Cache fallback ${redactDiagnostic(resolved.path)} is in a shared '
       'temporary directory',
     );
   }
   if (cachePlatformName() == 'linux' &&
-      await _directoryIsWritableByOthers(p.dirname(directory.path))) {
+      await _directoryIsWritableByOthers(p.dirname(resolved.path))) {
     throw CachePermissionException(
-      'Cache fallback parent ${redactDiagnostic(p.dirname(directory.path))} '
+      'Cache fallback parent ${redactDiagnostic(p.dirname(resolved.path))} '
       'is writable by other users',
     );
   }
-  return directory;
+  _privateCacheSupportDirectories.add(resolved.path);
+  return resolved;
 }
 
 List<String> Function() cacheSharedTemporaryRoots = () => const [
@@ -317,13 +319,19 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
         error: StateError('Shared cache migration was incomplete'),
         stackTrace: StackTrace.current,
       );
-      throw CacheSupportMigrationException(
+      throw CachePermissionException(
+        'Shared cache migration could not verify all cache entries',
         cause: RedactedCacheCause(
           StateError('Shared cache migration was incomplete'),
           StackTrace.current,
         ),
       );
     }
+  }).catchError((Object error, StackTrace stackTrace) {
+    if (identical(_sharedSupportMigrations[key], migration)) {
+      _sharedSupportMigrations.remove(key);
+    }
+    Error.throwWithStackTrace(error, stackTrace);
   });
   _sharedSupportMigrations[key] = migration;
   return migration;
@@ -343,6 +351,8 @@ Future<bool> _migrateSharedSupport(Directory from, Directory to) async {
   try {
     final resolvedFrom = await _resolveLinks(from.path);
     sourceRoot = resolvedFrom;
+    final resolvedTo = await _resolveLinks(to.path);
+    if (p.equals(resolvedFrom, resolvedTo)) return true;
     if (await _isSharedTemporaryRoot(resolvedFrom)) return true;
     final source = Directory(resolvedFrom);
     final type = await FileSystemEntity.type(source.path, followLinks: false);
@@ -482,7 +492,7 @@ bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
     (type == FileSystemEntityType.link &&
         _legacyImageNamespace.hasMatch(name));
 
-/// Replaced in tests to model an unremovable legacy shared cache entry.
+/// Replaced in tests to model a legacy image entry that cannot be removed.
 Future<void> Function(String path) legacySharedCacheEntryDelete =
     deleteOwnedLegacyCacheEntry;
 
@@ -668,10 +678,19 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
   final bucket = 'account-${sha256.convert(utf8.encode(accountId))}';
   Object? firstFailure;
   StackTrace? firstFailureStack;
-  for (final base in {
+  final bases = {
     ..._legacySharedSupportDirectories,
     ..._privateCacheSupportDirectories,
-  }) {
+  };
+  try {
+    bases.addAll(
+      (await cacheSupportDirectoriesForPurge()).map((directory) => directory.path),
+    );
+  } catch (error, stackTrace) {
+    firstFailure ??= error;
+    firstFailureStack ??= stackTrace;
+  }
+  for (final base in bases) {
     final sharedSource = _legacySharedSupportDirectories.contains(base);
     try {
       final resolved = await _resolveLinks(base);
@@ -695,7 +714,6 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           } catch (error, stackTrace) {
             firstFailure ??= error;
             firstFailureStack ??= stackTrace;
-            _logLegacyBoardCachePurgeFailure(target, error, stackTrace);
           }
         }
         if (rootName != _envelopeBoardRoot) continue;
@@ -713,14 +731,12 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           } catch (error, stackTrace) {
             firstFailure ??= error;
             firstFailureStack ??= stackTrace;
-            _logLegacyBoardCachePurgeFailure(entry.path, error, stackTrace);
           }
         }
       }
     } catch (error, stackTrace) {
       firstFailure ??= error;
       firstFailureStack ??= stackTrace;
-      _logLegacyBoardCachePurgeFailure(base, error, stackTrace);
     }
   }
   if (firstFailure != null) {
@@ -731,23 +747,11 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
   }
 }
 
-void _logLegacyBoardCachePurgeFailure(
-  String path,
-  Object error,
-  StackTrace stackTrace,
-) {
-  logCacheFailure(
-    'legacy board cache entry not removed at ${redactDiagnostic(path)}',
-    error: error,
-    stackTrace: stackTrace,
-  );
-}
-
 Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
   if (sharedSource) {
-    await legacySharedCacheEntryDelete(path);
+    await deleteOwnedLegacyCacheEntry(path);
   } else {
     await _removeWithoutFollowing(path);
   }
@@ -1029,14 +1033,6 @@ class CachePermissionException implements Exception {
   String toString() => cause == null
       ? 'CachePermissionException: $message'
       : 'CachePermissionException: $message ($cause)';
-}
-
-class CacheSupportMigrationException extends CachePermissionException {
-  CacheSupportMigrationException({RedactedCacheCause? cause})
-    : super(
-        'Shared cache migration could not verify all cache entries',
-        cause: cause,
-      );
 }
 
 const _ownerDirectoryMode = 0x1C0; // 0700
