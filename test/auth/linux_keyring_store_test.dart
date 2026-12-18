@@ -357,6 +357,38 @@ class _TruncatingMarkerFiles
       (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
+/// File store whose [key] read fails exactly on [failureNumber].
+class _FailNthFileRead
+    extends SecureKeyValueStore implements TemporaryFileCleaner {
+  _FailNthFileRead(this._inner, this._key, this._failureNumber);
+
+  final SecureKeyValueStore _inner;
+  final String _key;
+  final int _failureNumber;
+  var _reads = 0;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == _key && ++_reads == _failureNumber) {
+      throw FileSystemException('file read failed once', key);
+    }
+    return _inner.read(key);
+  }
+
+  @override
+  Future<bool> containsKey(String key) => _inner.containsKey(key);
+
+  @override
+  Future<void> write(String key, String value) => _inner.write(key, value);
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
 /// File store whose writes or deletes fail for the keys it names.
 class _FaultyFiles extends SecureKeyValueStore implements TemporaryFileCleaner {
   _FaultyFiles(
@@ -1458,6 +1490,54 @@ void main() {
     );
 
     test(
+      'a complete file removal state restores the remaining account during an outage',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final keyring = _FakeKeyring();
+        final seed = _launch(keyring, dir);
+        await seed.save([accountA, accountB]);
+        await seed.writeCurrentId(accountB.id);
+
+        final active = _launch(keyring, dir);
+        expect(_tokens(await active.load()), ['a-token', 'b-token']);
+        expect(await active.readCurrentId(), accountB.id);
+        expect(await active.loadRemovalFailures(), isEmpty);
+
+        keyring.reachable = false;
+        await active.save([accountA]);
+        await active.writeCurrentId(accountA.id);
+        await active.clearRemovalFailed(accountB.id);
+
+        final files = FileKeyValueStore(dir);
+        for (final key in [
+          'accounts',
+          'currentAccountId',
+          'accountRemovalFailures',
+        ]) {
+          expect(await files.read(_markerKey(key)), 'replace');
+        }
+
+        final outageRestart = _launch(keyring, dir);
+        expect(_tokens(await outageRestart.load()), ['a-token']);
+        expect(await outageRestart.readCurrentId(), accountA.id);
+
+        keyring.reachable = true;
+        final recovered = _launch(keyring, dir);
+        expect(_tokens(await recovered.load()), ['a-token']);
+        expect(await recovered.readCurrentId(), accountA.id);
+        expect(keyring.data['accounts'], jsonEncode([accountA.toJson()]));
+        for (final key in [
+          'accounts',
+          'currentAccountId',
+          'accountRemovalFailures',
+        ]) {
+          expect(await files.read(_markerKey(key)), isNull);
+        }
+      },
+    );
+
+    test(
       'switching accounts during removal does not recover the accounts journal',
       () async {
         final keyring = _FakeKeyring();
@@ -1928,6 +2008,32 @@ void main() {
     );
 
     test(
+      'a failed second accounts-file read preserves the probed list when signing in',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()]);
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        final files = _FailNthFileRead(innerFiles, 'accounts', 2);
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+
+        final accounts = await store.load();
+        await store.save([...accounts, accountC]);
+
+        final restarted = _launch(keyring, dir);
+        expect(_tokens(await restarted.load()), ['a-token', 'c-token']);
+        expect(
+          keyring.data['accounts'],
+          jsonEncode([accountA.toJson(), accountC.toJson()]),
+        );
+      },
+    );
+
+    test(
       'a cold-outage save neither serves nor keeps a stale file copy',
       () async {
         final keyring = _FakeKeyring();
@@ -2038,6 +2144,26 @@ void main() {
         final next = _launch(keyring, dir);
         expect(_tokens(await next.load()), ['a-token', 'c-token']);
         expect(_fileExists(dir, _markerKey('accounts')), isFalse);
+      },
+    );
+
+    test(
+      'an unstaged merge removes an unreadable pre-merge leftover before staging',
+      () async {
+        final account = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()..nonStringKeys.add('accounts.premerge');
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        await files.write('accounts', jsonEncode([account.toJson()]));
+        await files.write(_markerKey('accounts'), 'merge');
+
+        final store = _launch(keyring, dir);
+
+        expect(_tokens(await store.load()), ['c-token']);
+        expect(keyring.data['accounts'], jsonEncode([account.toJson()]));
+        expect(keyring.nonStringKeys, isNot(contains('accounts.premerge')));
+        expect(_fileExists(dir, 'accounts'), isFalse);
+        expect(await files.read(_markerKey('accounts')), isNull);
       },
     );
 

@@ -977,7 +977,19 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final key = storageKey.storageKey;
     try {
       final marker = await _markerKind(key);
-      final fileValue = await _files.read(key);
+      final String? fileValue;
+      try {
+        fileValue = await _files.read(key);
+      } on FileSystemException {
+        // The keyring remains authoritative when an unmarked file cannot be
+        // checked. Keep its verified list available for this launch.
+        if (storageKey == _AccountStorageKey.accounts &&
+            marker == null &&
+            _hasSuccessfulKeyringRead(key)) {
+          _setLaunchValue(key, _keyringRead(key));
+        }
+        rethrow;
+      }
       final bool reconciled;
       if (marker == _FallbackMarkerKind.merge) {
         reconciled = await _restoreMerged(storageKey, fileValue);
@@ -1101,9 +1113,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     final main = await _readKeyring(key);
     final preMerge = _preMergeKey(key);
     if (main == null) {
-      if (await _keyring.read(preMerge) != null) {
+      if (await _keyring.containsKey(preMerge)) {
         await _keyring.delete(preMerge);
-        if (await _keyring.read(preMerge) != null) {
+        if (await _keyring.containsKey(preMerge)) {
           return _unverified('stage merge', key, 'value-still-present');
         }
       }
@@ -1348,6 +1360,17 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       throw const ProfileStateUnavailableException();
     }
     final readThisLaunch = _hasKeyringRead(key);
+    if (key == _AccountStorageKey.accounts.storageKey &&
+        _accountListState.removalStateUnavailable &&
+        kind == _replaceKind) {
+      try {
+        if (await _markerKind(_removalKey.storageKey) == _replaceKind) {
+          await _verifyRemovalState();
+        }
+      } on FormatException catch (e) {
+        _reportCorruptProfileData('removal state', _removalKey.storageKey, e);
+      }
+    }
     if (key == _AccountStorageKey.accounts.storageKey &&
         _accountListState.removalStateUnavailable) {
       _logFailure(
