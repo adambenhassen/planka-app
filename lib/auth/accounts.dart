@@ -1399,7 +1399,12 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       if (key == _removalKey.storageKey &&
           readThisLaunch &&
           kind == _mergeKind) {
-        return _combine(_removalKey, value, _keyringRead(key));
+        try {
+          return _combine(_removalKey, value, _keyringRead(key));
+        } on FormatException catch (e) {
+          _reportCorruptProfileData('removal state', key, e);
+          throw const ProfileStateUnavailableException();
+        }
       }
       if (key == _AccountStorageKey.accounts.storageKey) {
         _rememberSharedKeyringAccounts(value);

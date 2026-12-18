@@ -2906,6 +2906,29 @@ void main() {
     });
 
     test(
+      'a malformed merge-marked removal value fails closed after a keyring read',
+      () async {
+        final keyring = _FakeKeyring()
+          ..data['accountRemovalFailures'] = jsonEncode(['A']);
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        final storage = LinuxKeyringStore(keyring: keyring, files: files);
+        final store = AccountStore(storage);
+
+        expect(await store.loadRemovalFailures(), {'A'});
+        await files.write('accountRemovalFailures', 'malformed');
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        keyring.unreadableKeys.add('unrelated');
+        expect(await storage.read('unrelated'), isNull);
+
+        await expectLater(
+          store.loadRemovalFailures(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
+      },
+    );
+
+    test(
       'a failed removal merge keeps keyring pending failures in the next read',
       () async {
         final keyring = _FakeKeyring()
