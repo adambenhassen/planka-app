@@ -95,9 +95,20 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
         (homeDirectory()?.isNotEmpty ?? false)) {
       final fallback = await cacheFallbackDirectory(_linuxApplicationId);
       if (await Directory(fallback.path).exists()) {
-        final validatedFallback = await _validatePrivateCacheSupportDirectory(
-          fallback,
-        );
+        final Directory validatedFallback;
+        try {
+          validatedFallback = await _validatePrivateCacheSupportDirectory(
+            fallback,
+          );
+        } on CachePermissionFailure {
+          // An empty fallback contains no data worth switching to. Keep the
+          // private XDG support location active if the fallback's parent has
+          // become unsafe since a previous launch.
+          if (await _isEmptyDirectoryWithoutFollowingLinks(fallback)) {
+            return CacheSupportLocation._withoutPreparation(resolvedSupport);
+          }
+          rethrow;
+        }
         if (await _hasSuccessfulSharedSupportMigration(validatedFallback)) {
           return CacheSupportLocation._withoutPreparation(validatedFallback);
         }
@@ -118,6 +129,18 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     );
     await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
   });
+}
+
+Future<bool> _isEmptyDirectoryWithoutFollowingLinks(Directory directory) async {
+  try {
+    if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return false;
+    }
+    return await directory.list(followLinks: false).isEmpty;
+  } catch (_) {
+    return false;
+  }
 }
 
 const _linuxApplicationId = 'app.planka.planka_app';
@@ -600,7 +623,8 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   final directories = <Directory>[resolvedSupport];
   final fallbacks = <String>{
     ..._privateCacheSupportDirectories,
-    if (cachePlatformName() == 'linux')
+    if (cachePlatformName() == 'linux' &&
+        (homeDirectory()?.isNotEmpty ?? false))
       (await cacheFallbackDirectory(_linuxApplicationId)).path,
   };
   for (final fallback in fallbacks) {
@@ -1769,13 +1793,16 @@ Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
 /// Directories are checked before listing them, and each set of children is
 /// checked before recursing, so shared temporary roots are never walked through
 /// another user's directory.
-Future<void> deleteOwnedLegacyCacheEntry(String path) =>
-    _deleteOwnedLegacyCacheEntry(path);
+Future<void> deleteOwnedLegacyCacheEntry(
+  String path, {
+  bool allowDirectory = true,
+}) => _deleteOwnedLegacyCacheEntry(path, allowDirectory: allowDirectory);
 
 Future<void> _deleteOwnedLegacyCacheEntry(
   String path, {
   bool ownershipVerified = false,
   FileSystemEntityType? expectedType,
+  bool allowDirectory = true,
 }) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
@@ -1802,6 +1829,12 @@ Future<void> _deleteOwnedLegacyCacheEntry(
     case FileSystemEntityType.file:
       await File(path).delete();
     case FileSystemEntityType.directory:
+      if (!allowDirectory) {
+        throw FileSystemException(
+          'Legacy cache entry is unexpectedly a directory',
+          path,
+        );
+      }
       final ownedDirectory = await _entriesOwnedByCurrentUser([path]);
       if (ownedDirectory == null || !ownedDirectory.contains(path)) {
         _logLegacyCacheEntryRejection(

@@ -14,10 +14,12 @@ import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
+import 'package:planka_app/state/envelope_cache.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _ControlledMediaCache implements BaseCacheManager {
@@ -2206,6 +2208,202 @@ void main() {
 
       expect(abandoned.map((file) => file.existsSync()), everyElement(isFalse));
       expect(other.map((file) => file.existsSync()), everyElement(isTrue));
+    },
+  );
+
+  test(
+    'Linux account purge rejects directories at index and sidecar paths',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_index_directory_purge');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+      final fallback = Directory(p.join(root.path, 'fallback'));
+      _mockPathProvider(support, temporary);
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      cacheFallbackDirectory = (_) async => fallback;
+
+      final fixtures = <(String, Directory, File)>[];
+      for (final (account, suffix) in [
+        ('https://planka.example#directory-index', '.json'),
+        ('https://planka.example#directory-sidecar', '.json.corrupt-123456'),
+      ]) {
+        final namespace =
+            'planka-images-${sha256.convert(utf8.encode(account))}';
+        final target = Directory(p.join(support.path, '$namespace$suffix'))
+          ..createSync();
+        final unrelated = File(p.join(target.path, 'unrelated.txt'))
+          ..writeAsStringSync('keep');
+        fixtures.add((account, target, unrelated));
+      }
+
+      for (final (account, target, unrelated) in fixtures) {
+        final cache = AccountImageCacheManager(
+          fileService: _RecordingFileService(),
+        );
+        await expectLater(
+          cache.purgeAccount(account),
+          throwsA(isA<CachePurgeException>()),
+        );
+        expect(await target.exists(), isTrue);
+        expect(await unrelated.readAsString(), 'keep');
+        await cache.dispose();
+      }
+    },
+  );
+
+  test(
+    'private XDG support serves both offline caches beside an empty unsafe fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_empty_unsafe_fallback');
+      addTearDown(() => root.delete(recursive: true));
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final dataHome = Directory(p.join(root.path, 'private-xdg'))
+        ..createSync();
+      const appName = 'app.planka.planka_app';
+      final support = Directory(p.join(dataHome.path, appName));
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+
+      final realPlatform = cachePlatformName;
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      final realNsswitch = cacheNsswitchConfiguration;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        cacheNsswitchConfiguration = realNsswitch;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => dataHome.path;
+      cacheFallbackDirectory = originalFallbackDirectory;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files sss\ngroup: files sss\n';
+      resetCachePermissionProcessStateForTesting();
+      _mockPathProvider(support, temporary);
+
+      const account = 'https://planka.example#empty-unsafe-fallback';
+      const boardKey = '$account-projects';
+      const imageUrl = 'https://planka.example/media/offline.png';
+      final imageKey = plankaImageCacheKey(account, imageUrl);
+      final lifecycle = AccountCacheLifecycle();
+      await EnvelopeCache(lifecycle: lifecycle).put(
+        boardKey,
+        Envelope.parse({
+          'item': {'id': 'offline-board', 'name': 'offline'},
+        }),
+      );
+      final initialImages = AccountImageCacheManager(
+        lifecycle: lifecycle,
+        fileService: _RecordingFileService(),
+      );
+      final cachedImage = await initialImages
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: imageKey);
+      await initialImages.dispose();
+
+      final fallback = await cacheFallbackDirectory(appName);
+      await fallback.create(recursive: true);
+      final chmod = await Process.run('chmod', ['0775', fallback.parent.path]);
+      expect(chmod.exitCode, 0, reason: chmod.stderr.toString());
+      expect(fallback.listSync(), isEmpty);
+      resetCachePermissionProcessStateForTesting();
+
+      final restartedEnvelope = await EnvelopeCache(
+        lifecycle: AccountCacheLifecycle(),
+      ).get(boardKey);
+      final restartedImages = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      final offlineImage = await restartedImages
+          .forAccount(account)
+          .getFileFromCache(imageKey, ignoreMemCache: true);
+
+      expect(restartedEnvelope?.item['name'], 'offline');
+      expect(offlineImage, isNotNull);
+      expect(await offlineImage!.file.readAsString(), 'media');
+      expect(cachedImage.existsSync(), isTrue);
+      await restartedImages.dispose();
+    },
+  );
+
+  test(
+    'Linux account removal purges both caches when HOME is unset',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_purge_without_home');
+      addTearDown(() => root.delete(recursive: true));
+      final dataHome = Directory(p.join(root.path, 'private-xdg'))
+        ..createSync();
+      const appName = 'app.planka.planka_app';
+      final support = Directory(p.join(dataHome.path, appName));
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+
+      final realPlatform = cachePlatformName;
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => null;
+      linuxXdgDataHomePath = () => dataHome.path;
+      cacheFallbackDirectory = originalFallbackDirectory;
+      resetCachePermissionProcessStateForTesting();
+      _mockPathProvider(support, temporary);
+
+      const account = 'https://planka.example#purge-without-home';
+      const boardKey = '$account-projects';
+      const imageUrl = 'https://planka.example/media/purge-without-home.png';
+      final imageKey = plankaImageCacheKey(account, imageUrl);
+      final lifecycle = AccountCacheLifecycle();
+      final envelopes = EnvelopeCache(lifecycle: lifecycle);
+      await envelopes.put(
+        boardKey,
+        Envelope.parse({
+          'item': {'id': 'offline-board', 'name': 'remove'},
+        }),
+      );
+      final images = AccountImageCacheManager(
+        lifecycle: lifecycle,
+        fileService: _RecordingFileService(),
+      );
+      final cachedImage = await images
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: imageKey);
+      final boardFile = File(
+        p.join(
+          support.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+          '${sha256.convert(utf8.encode(boardKey))}.json',
+        ),
+      );
+      expect(boardFile.existsSync(), isTrue);
+      expect(cachedImage.existsSync(), isTrue);
+
+      await envelopes.purgeAccount(account);
+      await images.purgeAccount(account);
+
+      expect(boardFile.existsSync(), isFalse);
+      expect(cachedImage.existsSync(), isFalse);
+      await images.dispose();
     },
   );
 

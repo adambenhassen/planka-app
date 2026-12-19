@@ -381,7 +381,7 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
-Future<List<File>> _linuxIndexPurgeSiblings(
+Future<List<FileSystemEntity>> _linuxIndexPurgeSiblings(
   Directory directory,
   String namespace,
 ) async {
@@ -393,9 +393,9 @@ Future<List<File>> _linuxIndexPurgeSiblings(
     '^${RegExp.escape(namespace)}\\.json\\.'
     '(?:[0-9]+\\.[0-9]+\\.tmp|corrupt-[0-9]+(?:-[0-9]+)?)\$',
   );
-  final siblings = <File>[];
+  final siblings = <FileSystemEntity>[];
   await for (final entry in directory.list(followLinks: false)) {
-    if (entry is File && pattern.hasMatch(p.basename(entry.path))) {
+    if (pattern.hasMatch(p.basename(entry.path))) {
       siblings.add(entry);
     }
   }
@@ -884,7 +884,10 @@ class AccountImageCacheManager {
             p.join(directory.path, '$namespace.json'),
           ]) {
             try {
-              await deleteOwnedLegacyCacheEntry(target);
+              await deleteOwnedLegacyCacheEntry(
+                target,
+                allowDirectory: target == namespacePath,
+              );
               if (await FileSystemEntity.type(target, followLinks: false) !=
                   FileSystemEntityType.notFound) {
                 throw FileSystemException('Media cache target remains', target);
@@ -903,7 +906,7 @@ class AccountImageCacheManager {
               firstFailureStack ??= stackTrace;
             }
           }
-          final List<File> siblings;
+          final List<FileSystemEntity> siblings;
           try {
             siblings = await _linuxIndexPurgeSiblings(
               directory,
@@ -922,14 +925,17 @@ class AccountImageCacheManager {
           }
           for (final sibling in siblings) {
             try {
-              await deleteOwnedLegacyCacheEntry(sibling.path);
+              await deleteOwnedLegacyCacheEntry(
+                sibling.path,
+                allowDirectory: false,
+              );
               if (await FileSystemEntity.type(
                     sibling.path,
                     followLinks: false,
                   ) !=
                   FileSystemEntityType.notFound) {
                 throw FileSystemException(
-                  'Media cache sibling file remains',
+                  'Media cache sibling remains',
                   sibling.path,
                 );
               }
