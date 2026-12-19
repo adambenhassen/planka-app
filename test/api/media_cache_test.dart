@@ -3829,8 +3829,9 @@ void main() {
       await expectLater(
         fixture.cache
             .forAccount(account)
-            .getSingleFile(
+            .putFile(
               imageUrl,
+              Uint8List.fromList('image bytes'.codeUnits),
               key: plankaImageCacheKey(account, imageUrl),
             ),
         throwsA(isA<CacheOperationException>()),
