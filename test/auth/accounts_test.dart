@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:file/file.dart' as file;
 import 'package:file/memory.dart' as file_memory;
 import 'package:flutter/foundation.dart';
@@ -9,6 +11,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/planka_socket.dart';
@@ -16,6 +19,7 @@ import 'package:planka_app/auth/account_removal.dart';
 import 'package:planka_app/auth/auth_providers.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/cache_lifecycle.dart';
+import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/state/board_state.dart';
 import 'package:planka_app/state/envelope_cache.dart';
@@ -440,8 +444,332 @@ class _RecordingSocket extends PlankaSocket {
   void dispose() => disposed = true;
 }
 
+// Keep loopback HTTP tests real while cache tests mock plugin channels.
+class _AccountsTestBinding extends AutomatedTestWidgetsFlutterBinding {
+  @override
+  bool get overrideHttpClient => false;
+}
+
 void main() {
-  test('account removal clears the selected account after local cleanup',
+  _AccountsTestBinding();
+
+  test(
+    'removal after support becomes shared preserves the other account cache',
+    () async {
+      if (!Platform.isLinux) return;
+      final root = Directory(
+        p.join(
+          Directory.current.path,
+          '.dart_tool',
+          'account_remove_restart_${pid}_${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      )..createSync(recursive: true);
+      addTearDown(() => root.delete(recursive: true));
+      final dataHome = Directory(p.join(root.path, 'xdg-data'))..createSync();
+      await Process.run('chmod', ['755', dataHome.path]);
+      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync();
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      await Process.run('chmod', ['700', fallback.path]);
+
+      final accountA = Account(
+        serverUrl: 'https://fallback-removal.example',
+        token: 'fallback-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final accountB = Account(
+        serverUrl: accountA.serverUrl,
+        token: 'fallback-b-token',
+        userId: 'b',
+        displayName: 'B',
+      );
+      Directory boardBucket(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      Directory imageNamespace(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'planka-images-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      final seedLifecycle = AccountCacheLifecycle();
+      final seedBoards = EnvelopeCache(
+        directory: support,
+        lifecycle: seedLifecycle,
+      );
+      for (final account in [accountA, accountB]) {
+        await seedBoards.put(
+          '${account.id}-projects',
+          Envelope.parse({
+            'item': {
+              'id': 'board-${account.userId}',
+              'name': 'cached board ${account.userId}',
+            },
+          }),
+        );
+      }
+      final seedImages = AccountImageCacheManager(
+        directory: support,
+        lifecycle: seedLifecycle,
+      );
+      for (final account in [accountA, accountB]) {
+        final url = 'https://fallback-removal.example/${account.userId}.png';
+        await seedImages
+            .forAccount(account.id)
+            .putFile(
+          url,
+          Uint8List.fromList(account.userId.codeUnits),
+          key: plankaImageCacheKey(account.id, url),
+        );
+      }
+      await seedImages.dispose();
+      await Process.run('chmod', ['775', dataHome.path]);
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final store = AccountStore(FakeStorage());
+      await store.save([accountA, accountB]);
+      final lifecycle = AccountCacheLifecycle();
+      final envelopes = EnvelopeCache(lifecycle: lifecycle);
+      final images = AccountImageCacheManager(lifecycle: lifecycle);
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          envelopeCacheProvider.overrideWithValue(envelopes),
+          imageCacheProvider.overrideWithValue(images),
+          cacheLifecycleProvider.overrideWithValue(lifecycle),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+      await container.read(accountsProvider.future);
+
+      await container.read(accountsProvider.notifier).remove(accountA.id);
+
+      expect((await store.load()).map((account) => account.id), [accountB.id]);
+      expect(boardBucket(accountA).existsSync(), isFalse);
+      expect(imageNamespace(accountA).existsSync(), isFalse);
+      expect(
+        File('${imageNamespace(accountA).path}.json').existsSync(),
+        isFalse,
+      );
+      expect(boardBucket(accountB).existsSync(), isTrue);
+      expect(imageNamespace(accountB).existsSync(), isTrue);
+      expect(
+        File('${imageNamespace(accountB).path}.json').existsSync(),
+        isTrue,
+      );
+
+      final relaunchedBoards = EnvelopeCache(lifecycle: lifecycle);
+      final offlineBoard = await relaunchedBoards.get(
+        '${accountB.id}-projects',
+      );
+      expect(offlineBoard?.item['name'], 'cached board b');
+
+      final relaunchedImages = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(relaunchedImages.dispose);
+      final imageUrl =
+          'https://fallback-removal.example/${accountB.userId}.png';
+      final offlineImage = await relaunchedImages
+          .forAccount(accountB.id)
+          .getFileFromCache(
+            plankaImageCacheKey(accountB.id, imageUrl),
+            ignoreMemCache: true,
+          );
+      expect(offlineImage, isNotNull);
+      expect(await offlineImage!.file.readAsBytes(), accountB.userId.codeUnits);
+    },
+  );
+
+  test(
+    'account removal succeeds when unrelated shared cache data is foreign-owned',
+    () async {
+      if (!Platform.isLinux) return;
+      final root = Directory(
+        p.join(
+          Directory.current.path,
+          '.dart_tool',
+          'account_remove_foreign_${pid}_${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      )..createSync(recursive: true);
+      addTearDown(() => root.delete(recursive: true));
+      final dataHome = Directory(p.join(root.path, 'shared-data'))
+        ..createSync();
+      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync();
+      await Process.run('chmod', ['775', dataHome.path]);
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      await Process.run('chmod', ['700', fallback.path]);
+
+      final accountA = Account(
+        serverUrl: 'https://foreign-removal.example',
+        token: 'foreign-removal-a-token',
+        userId: 'a',
+        displayName: 'A',
+      );
+      final accountB = Account(
+        serverUrl: accountA.serverUrl,
+        token: 'foreign-removal-b-token',
+        userId: 'b',
+        displayName: 'B',
+      );
+      Directory boardBucket(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      Directory imageNamespace(Account account) => Directory(
+        p.join(
+          fallback.path,
+          'planka-images-${sha256.convert(utf8.encode(account.id))}',
+        ),
+      );
+      final targetBucket = boardBucket(accountA)..createSync(recursive: true);
+      File(p.join(targetBucket.path, 'board.json')).writeAsStringSync('A');
+      final foreignBoard = File(
+        p.join(
+          support.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(accountB.id))}',
+          'foreign-board.json',
+        ),
+      )..createSync(recursive: true);
+      foreignBoard.writeAsStringSync('keep');
+      for (final account in [accountA, accountB]) {
+        final namespace = imageNamespace(account)..createSync(recursive: true);
+        File(
+          p.join(namespace.path, 'image.bin'),
+        ).writeAsStringSync(account.userId);
+        File('${namespace.path}.json').writeAsStringSync('[]');
+      }
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cacheOwnershipProcess = realOwnership;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+      final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
+        if (executable == 'stat') {
+          final paths = arguments.skip(3).toList();
+          return ProcessResult(
+            0,
+            0,
+            paths
+                .map(
+                  (path) =>
+                      p.equals(path, foreignBoard.path) ? foreignUid : uid,
+                )
+                .join('\n'),
+            '',
+          );
+        }
+        return realOwnership(executable, arguments);
+      };
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final store = AccountStore(FakeStorage());
+      await store.save([accountA, accountB]);
+      final lifecycle = AccountCacheLifecycle();
+      final images = AccountImageCacheManager(lifecycle: lifecycle);
+      final container = ProviderContainer(
+        overrides: [
+          accountStoreProvider.overrideWithValue(store),
+          envelopeCacheProvider.overrideWithValue(
+            EnvelopeCache(lifecycle: lifecycle),
+          ),
+          imageCacheProvider.overrideWithValue(images),
+          cacheLifecycleProvider.overrideWithValue(lifecycle),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(images.dispose);
+      await container.read(accountsProvider.future);
+
+      await container.read(accountsProvider.notifier).remove(accountA.id);
+
+      expect((await store.load()).map((account) => account.id), [accountB.id]);
+      expect(targetBucket.existsSync(), isFalse);
+      expect(foreignBoard.readAsStringSync(), 'keep');
+      expect(imageNamespace(accountA).existsSync(), isFalse);
+      expect(
+        File('${imageNamespace(accountA).path}.json').existsSync(),
+        isFalse,
+      );
+      expect(imageNamespace(accountB).existsSync(), isTrue);
+      expect(
+        File('${imageNamespace(accountB).path}.json').existsSync(),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'account removal clears the selected account after local cleanup',
       () async {
     final accountA = Account(
       serverUrl: 'https://selected-removal.example',
@@ -478,7 +806,9 @@ void main() {
     await container.read(currentAccountProvider.notifier).select(accountA);
     final epochBefore = container.read(accountStateEpochProvider);
 
-    final result = await container.read(accountRemovalProvider).remove(accountA);
+      final result = await container
+          .read(accountRemovalProvider)
+          .remove(accountA);
 
     expect(result.status, AccountRemovalStatus.removed);
     expect(container.read(currentAccountProvider), isNull);
@@ -488,9 +818,11 @@ void main() {
       [accountB.id],
     );
     expect(images.purgedAccountIds, [accountA.id]);
-  });
+    },
+  );
 
-  test('a 401 logs out the selected account and evicts decoded media',
+  test(
+    'a 401 logs out the selected account and evicts decoded media',
       () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((request) {
@@ -517,10 +849,12 @@ void main() {
       createManager: (_) => _MemoryMediaCache(),
       evictImageKey: (key) async => evicted.add(key),
     );
-    final container = ProviderContainer(overrides: [
+      final container = ProviderContainer(
+        overrides: [
       accountStoreProvider.overrideWithValue(store),
       imageCacheProvider.overrideWithValue(images),
-    ]);
+        ],
+      );
     addTearDown(container.dispose);
     addTearDown(images.dispose);
 
@@ -543,7 +877,9 @@ void main() {
     expect((await store.load()).single.token, account.token);
   });
 
-  test('session expiry is visible before delayed current-id deletion', () async {
+  test(
+    'session expiry is visible before delayed current-id deletion',
+    () async {
     final account = Account(
       serverUrl: 'https://delayed-expiry.example',
       token: 'delayed-expiry-token',
@@ -556,10 +892,12 @@ void main() {
     final images = AccountImageCacheManager(
       createManager: (_) => _MemoryMediaCache(),
     );
-    final container = ProviderContainer(overrides: [
+      final container = ProviderContainer(
+        overrides: [
       accountStoreProvider.overrideWithValue(store),
       imageCacheProvider.overrideWithValue(images),
-    ]);
+        ],
+      );
     addTearDown(container.dispose);
     addTearDown(() async {
       if (!storage.releaseDelete.isCompleted) {
@@ -580,7 +918,8 @@ void main() {
     storage.releaseDelete.complete();
     await expiry;
     expect(await storage.read('currentAccountId'), isNull);
-  });
+    },
+  );
 
   test('a late 401 from account A cannot log out account B', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
@@ -666,9 +1005,7 @@ void main() {
     expect(authorization, 'Bearer old-token');
 
     await container.read(accountsProvider.notifier).upsert(replacement);
-    await container
-        .read(currentAccountProvider.notifier)
-        .select(replacement);
+    await container.read(currentAccountProvider.notifier).select(replacement);
     releaseResponse.complete();
 
     await expectLater(lateRequest, throwsA(isA<ApiException>()));
@@ -770,10 +1107,12 @@ void main() {
         }
       },
     );
-    final container = ProviderContainer(overrides: [
+    final container = ProviderContainer(
+      overrides: [
       accountStoreProvider.overrideWithValue(store),
       imageCacheProvider.overrideWithValue(images),
-    ]);
+      ],
+    );
     addTearDown(container.dispose);
     addTearDown(() async {
       if (!releaseResponse.isCompleted) releaseResponse.complete();
@@ -808,26 +1147,29 @@ void main() {
     expect(container.read(authExpiredProvider), isNull);
   });
 
-  test('replacement account stays selected while target revocation waits',
+  test(
+    'replacement account stays selected while target revocation waits',
       () async {
     final server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((request) async {
-      final isAccountB = request.headers.value(
-            HttpHeaders.authorizationHeader,
-          ) ==
+        final isAccountB =
+            request.headers.value(HttpHeaders.authorizationHeader) ==
           'Bearer remove-b-token';
       request.response.headers.contentType = ContentType.json;
       if (request.uri.path == '/api/projects') {
-        request.response.write(jsonEncode({
+          request.response.write(
+            jsonEncode({
           'items': [
             {
               'id': isAccountB ? 'project-b' : 'project-a',
               'name': isAccountB ? 'Project B' : 'Project A',
             },
           ],
-        }));
+            }),
+          );
       } else if (request.uri.path == '/api/users') {
-        request.response.write(jsonEncode({
+          request.response.write(
+            jsonEncode({
           'items': [
             {
               'id': isAccountB ? 'user-b' : 'user-a',
@@ -835,7 +1177,8 @@ void main() {
               'role': 'admin',
             },
           ],
-        }));
+            }),
+          );
       } else {
         request.response.statusCode = 404;
         request.response.write('{"message":"not found"}');
@@ -859,8 +1202,9 @@ void main() {
     final store = AccountStore(FakeStorage());
     await store.save([accountA, accountB]);
     final lifecycle = _PauseAfterRemovalLifecycle();
-    final cacheDirectory =
-        await Directory.systemTemp.createTemp('account_removal_switch');
+      final cacheDirectory = await Directory.systemTemp.createTemp(
+        'account_removal_switch',
+      );
     final envelopes = EnvelopeCache(
       directory: cacheDirectory,
       lifecycle: lifecycle,
@@ -892,10 +1236,11 @@ void main() {
       await images.dispose();
       await cacheDirectory.delete(recursive: true);
     });
-    final projectsSubscription =
-        container.listen(projectsProvider, (_, _) {});
-    final usersSubscription =
-        container.listen(allUsersProvider, (_, _) {});
+      final projectsSubscription = container.listen(
+        projectsProvider,
+        (_, _) {},
+      );
+      final usersSubscription = container.listen(allUsersProvider, (_, _) {});
     addTearDown(projectsSubscription.close);
     addTearDown(usersSubscription.close);
 
@@ -915,10 +1260,7 @@ void main() {
     ]);
 
     expect(container.read(currentAccountProvider), same(accountA));
-    expect(
-      () => container.read(apiProvider),
-      throwsA(isA<Exception>()),
-    );
+      expect(() => container.read(apiProvider), throwsA(isA<Exception>()));
     await container.read(currentAccountProvider.notifier).select(accountB);
     expect(container.read(currentAccountProvider), same(accountB));
     final apiB = container.read(apiProvider);
@@ -928,10 +1270,7 @@ void main() {
 
     lifecycle.releaseBarrier.complete();
     gateApi.release.complete();
-    expect(
-      (await removal).status,
-      AccountRemovalStatus.removed,
-    );
+      expect((await removal).status, AccountRemovalStatus.removed);
     expect(container.read(currentAccountProvider), same(accountB));
     expect((await store.load()).map((account) => account.id), [accountB.id]);
     expect(container.read(apiProvider), same(apiB));
@@ -941,10 +1280,7 @@ void main() {
       container.read(projectsProvider).value?.projects.single.name,
       'Project B',
     );
-    expect(
-      container.read(allUsersProvider).value?.single.name,
-      'User B',
-    );
+      expect(container.read(allUsersProvider).value?.single.name, 'User B');
     expect(await envelopes.get('${accountB.id}-projects'), isNotNull);
     expect(images.forAccount(accountB.id), same(imageCacheB));
     expect(socketA.disposed, isTrue);
@@ -953,9 +1289,12 @@ void main() {
     expect(socketB.serverUrl, accountB.serverUrl);
     expect(socketB.token, accountB.token);
     expect(evictedImages, [same(imageA)]);
-  });
+    },
+  );
 
-  test('removal cannot sign out a replacement queued behind eviction', () async {
+  test(
+    'removal cannot sign out a replacement queued behind eviction',
+    () async {
     final accountA = Account(
       serverUrl: 'https://queued-removal-a.example',
       token: 'queued-removal-a-token',
@@ -985,13 +1324,15 @@ void main() {
         }
       },
     );
-    final container = ProviderContainer(overrides: [
+      final container = ProviderContainer(
+        overrides: [
       accountStoreProvider.overrideWithValue(store),
       cacheLifecycleProvider.overrideWithValue(lifecycle),
       envelopeCacheProvider.overrideWithValue(_RecordingEnvelopeCache()),
       imageCacheProvider.overrideWithValue(images),
       accountApiFactoryProvider.overrideWithValue((_) => gateApi),
-    ]);
+        ],
+      );
     addTearDown(container.dispose);
     addTearDown(() async {
       if (!gateApi.release.isCompleted) gateApi.release.complete();
@@ -1029,7 +1370,8 @@ void main() {
     expect(container.read(currentAccountProvider), same(accountB));
     expect(await storage.read('currentAccountId'), accountB.id);
     expect((await store.load()).map((account) => account.id), [accountB.id]);
-  });
+    },
+  );
 
   test('Account json round-trip', () {
     final a = Account(
@@ -1794,7 +2136,7 @@ void main() {
       expect(error, isA<CachePurgeException>());
       expect('$error', isNot(contains(account.token)));
       expect(
-        (error as CachePurgeException).cause,
+        (error as CachePurgeException).cause.message,
         isNot(contains(account.token)),
       );
       expect(envelopes.purgedAccountIds, [account.id]);
@@ -1844,7 +2186,7 @@ void main() {
 
       expect(error, isA<CachePurgeException>());
       expect(
-        (error as CachePurgeException).cause,
+        (error as CachePurgeException).cause.message,
         contains('removal barrier failed'),
       );
       expect(
@@ -1898,7 +2240,7 @@ void main() {
 
       expect(error, isA<CachePurgeException>());
       expect(
-        (error as CachePurgeException).cause,
+        (error as CachePurgeException).cause.message,
         contains('primary removal marker clear failed'),
       );
       final output = logged.join('\n');
@@ -1969,19 +2311,21 @@ void main() {
 
       await container.read(accountsProvider.future);
       await container.read(currentAccountProvider.notifier).select(accountA);
-      final failed =
-          await container.read(accountRemovalProvider).remove(accountA);
+      final failed = await container
+          .read(accountRemovalProvider)
+          .remove(accountA);
       expect(failed.status, AccountRemovalStatus.localCleanupFailed);
       expect(container.read(currentAccountProvider), same(accountA));
-      expect(
-        (await store.load()).map((account) => account.id),
-        [accountA.id, accountB.id],
-      );
+      expect((await store.load()).map((account) => account.id), [
+        accountA.id,
+        accountB.id,
+      ]);
       expect(envelopes.purgedAccountIds, [accountA.id]);
       expect(images.purgedAccountIds, [accountA.id]);
 
-      final retried =
-          await container.read(accountRemovalProvider).remove(accountA);
+      final retried = await container
+          .read(accountRemovalProvider)
+          .remove(accountA);
       expect(retried.status, AccountRemovalStatus.removed);
       expect(container.read(currentAccountProvider), isNull);
       expect(envelopes.purgedAccountIds, [accountA.id, accountA.id]);

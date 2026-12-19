@@ -1,0 +1,1957 @@
+import 'dart:convert';
+import 'dart:ffi' as ffi;
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import 'cache_log.dart';
+import 'cache_purge.dart';
+import 'security_redaction.dart';
+
+/// Owner-only permissions for the board and image caches.
+///
+/// Dart's stdlib cannot create files with a mode, so POSIX open and fchmod set
+/// 0600 before cache bytes are written. Existing entries and directories use
+/// chmod. Cache directories are owner-only, so their creation window is private.
+///
+/// Only Linux and macOS are restricted. Windows uses a different permission
+/// model, and iOS and Android keep their caches in app-private sandboxes.
+bool get cachePermissionsApply {
+  final os = cachePlatformName();
+  return os == 'linux' || os == 'macos';
+}
+
+/// The operating system name that decides whether caches are restricted and
+/// where the default image cache lives. Tests replace it, because the test
+/// host is always Linux or macOS.
+String Function() cachePlatformName = () => Platform.operatingSystem;
+
+/// A resolved cache directory and any one-time preparation it requires.
+/// Callers can access its path only after [prepare] completes.
+class CacheSupportLocation {
+  factory CacheSupportLocation.forTestOverride(Directory directory) =>
+      CacheSupportLocation._withoutPreparation(directory);
+
+  CacheSupportLocation._withoutPreparation(Directory directory)
+    : _directory = directory,
+      _prepare = null;
+
+  CacheSupportLocation._withPreparation(Directory directory, this._prepare)
+    : _directory = directory;
+
+  final Directory _directory;
+  final Future<void> Function()? _prepare;
+  Future<Directory>? _prepared;
+
+  Future<Directory> prepare() async {
+    final existing = _prepared;
+    if (existing != null) return existing;
+    final attempt = _prepareLocation();
+    _prepared = attempt;
+    try {
+      return await attempt;
+    } catch (_) {
+      if (identical(_prepared, attempt)) _prepared = null;
+      rethrow;
+    }
+  }
+
+  /// Checks whether [path] resolves to this support location without preparing
+  /// it or running its migration.
+  Future<bool> matchesPath(String path) async =>
+      p.equals(await _resolveLinks(path), _directory.path);
+
+  Future<Directory> _prepareLocation() async {
+    await _prepare?.call();
+    return _directory;
+  }
+}
+
+/// Resolves the application support location without migrating cache data.
+/// On Linux, path_provider honours XDG_DATA_HOME, which can point into shared
+/// temporary storage; that location resolves to a private fallback instead.
+Future<CacheSupportLocation> resolveCacheSupportLocation() async {
+  final support = await _applicationSupportDirectoryWithoutSharedCreation();
+  final resolvedSupport = Directory(await _resolveLinks(support.path));
+  final supportOriginIsShared =
+      isSharedTemporaryPath(support.path) ||
+      (cachePlatformName() == 'linux' &&
+          await _directoryIsWritableByOthers(p.dirname(support.path)));
+  final supportTargetIsShared = await _isSharedOrWritableCacheDirectory(
+    resolvedSupport.path,
+  );
+  if (!supportOriginIsShared && !supportTargetIsShared) {
+    // Keep using a private fallback from an earlier launch. If the XDG data
+    // home has since become private, switching to its empty support directory
+    // would hide the boards and images already stored in the fallback.
+    if (cachePlatformName() == 'linux' &&
+        (homeDirectory()?.isNotEmpty ?? false)) {
+      final fallback = await cacheFallbackDirectory(_linuxApplicationId);
+      if (await Directory(fallback.path).exists()) {
+        final validatedFallback = await _validatePrivateCacheSupportDirectory(
+          fallback,
+        );
+        if (await _hasSuccessfulSharedSupportMigration(validatedFallback)) {
+          return CacheSupportLocation._withoutPreparation(validatedFallback);
+        }
+        return CacheSupportLocation._withPreparation(
+          validatedFallback,
+          () => _migrateSharedSupportOnce(resolvedSupport, validatedFallback),
+        );
+      }
+    }
+    return CacheSupportLocation._withoutPreparation(resolvedSupport);
+  }
+  _legacySharedSupportDirectories.add(resolvedSupport.path);
+  final resolvedFallback = await resolvePrivateCacheSupportDirectory();
+  return CacheSupportLocation._withPreparation(resolvedFallback, () async {
+    debugPrint(
+      'Cache support location is not private; using '
+      '${redactDiagnostic(resolvedFallback.path)}',
+    );
+    await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
+  });
+}
+
+const _linuxApplicationId = 'app.planka.planka_app';
+const _sharedSupportMigrationMarker = '.shared-support-migration-complete';
+const _sharedSupportMigrationMarkerContents = 'complete';
+
+/// The data home path used by path_provider_linux. Tests replace this to model
+/// XDG_DATA_HOME without changing the process environment.
+String? Function() linuxXdgDataHomePath = () {
+  final xdgDataHome = Platform.environment['XDG_DATA_HOME'];
+  if (xdgDataHome != null && xdgDataHome.isNotEmpty) return xdgDataHome;
+  final home = homeDirectory();
+  return home == null || home.isEmpty ? null : p.join(home, '.local', 'share');
+};
+
+Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
+  if (cachePlatformName() != 'linux') return getApplicationSupportDirectory();
+  final dataHome = linuxXdgDataHomePath();
+  if (dataHome == null ||
+      (!await isSharedTemporaryLocation(dataHome) &&
+          !await _directoryIsWritableByOthers(dataHome))) {
+    return getApplicationSupportDirectory();
+  }
+
+  // path_provider_linux creates the app-specific directory while resolving
+  // this path. When XDG_DATA_HOME is shared, select its existing location
+  // without invoking that creation path; migration will move it to the private
+  // fallback below.
+  final candidates = <String>[
+    p.join(dataHome, _linuxApplicationId),
+    p.join(dataHome, p.basenameWithoutExtension(Platform.resolvedExecutable)),
+  ];
+  for (final candidate in candidates) {
+    if (await Directory(candidate).exists()) return Directory(candidate);
+  }
+  return Directory(candidates.first);
+}
+
+/// The prepared application support directory every cache lives under.
+Future<Directory> cacheSupportDirectory() async =>
+    (await resolveCacheSupportLocation()).prepare();
+
+/// Resolves the platform temporary directory for image caches that do not use
+/// the application support directory.
+Future<CacheSupportLocation> resolveTemporaryCacheLocation() async =>
+    CacheSupportLocation._withoutPreparation(await getTemporaryDirectory());
+
+/// Resolves the support location and completes its one-time cache migration.
+Future<Directory> prepareCacheSupportDirectory() async {
+  final location = await resolveCacheSupportLocation();
+  return location.prepare();
+}
+
+/// Secures existing desktop caches during startup, including signed-out
+/// launches. Startup calls this without waiting for it; the first cache read
+/// still awaits the same preparation before accessing its data.
+Future<void> prepareDesktopCachePermissionsAtLaunch() async {
+  if (!cachePermissionsApply) return;
+  try {
+    final support = await prepareCacheSupportDirectory();
+    await _restrictExistingCacheEntries(support);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'desktop cache permission preparation failed at startup',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+  if (cachePlatformName() == 'macos') {
+    try {
+      await _restrictExistingCacheEntries(
+        await getTemporaryDirectory(),
+        includeBoardCaches: false,
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'temporary image cache permission preparation failed at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+}
+
+Future<void> _restrictExistingCacheEntries(
+  Directory support, {
+  bool includeBoardCaches = true,
+}) async {
+  if (!cachePermissionsApply ||
+      await FileSystemEntity.type(support.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+    return;
+  }
+  if (includeBoardCaches) {
+    for (final name in _boardCacheRoots) {
+      await _restrictExistingCacheTree(Directory(p.join(support.path, name)));
+    }
+  }
+  await for (final entry in support.list(followLinks: false)) {
+    final name = p.basename(entry.path);
+    if (entry is Directory && _legacyImageNamespace.hasMatch(name)) {
+      await _restrictExistingCacheTree(entry);
+    } else if (entry is File &&
+        _legacyImageIndex.hasMatch(name) &&
+        !name.endsWith('-journal') &&
+        !name.endsWith('-wal') &&
+        !name.endsWith('-shm')) {
+      try {
+        await restrictCacheIndex(entry.path);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing cache index permission sweep failed '
+          'path=${redactDiagnostic(entry.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+  }
+}
+
+Future<void> _restrictExistingCacheTree(Directory root) async {
+  try {
+    await restrictCacheTreeOnce(root);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'existing cache tree permission sweep failed '
+      'root=${redactDiagnostic(root.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+/// Restricts an existing cache tree once across startup and first access.
+/// The durable marker lets later launches skip the legacy walk, while this
+/// process-local future makes concurrent callers share the same walk.
+Future<void> restrictCacheTreeOnce(Directory root) async {
+  if (!cachePermissionsApply) return;
+  final path = p.normalize(root.path);
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return;
+  }
+  await restrictCacheDirectory(path);
+  if (_completedCacheTreeSweeps.contains(path)) {
+    if (p.basename(path) == _envelopeBoardRoot) {
+      await _markExistingBoardBuckets(Directory(path));
+    }
+    return;
+  }
+  final existing = _cacheTreeSweepOperations[path];
+  if (existing != null) {
+    await existing;
+    return;
+  }
+
+  late final Future<void> sweep;
+  sweep = _prepareCacheTreeSweep(Directory(path)).then<void>(
+    (_) {
+      _completedCacheTreeSweeps.add(path);
+      _cacheTreeSweepOperations.remove(path);
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      Error.throwWithStackTrace(error, stackTrace);
+    },
+  );
+  _cacheTreeSweepOperations[path] = sweep;
+  await sweep;
+}
+
+Future<void> _prepareCacheTreeSweep(Directory root) async {
+  final state = await _cacheTreeSweepState(root);
+  final marker = File(p.join(root.path, _cacheTreeSweepMarkerName));
+  if (!state.completed) {
+    await restrictCacheTree(root.path);
+  }
+  if (!state.hasCurrentMarker) {
+    // Future app writes use owner-only files, so only a completed legacy walk
+    // can make this marker safe to trust on later launches.
+    await writeCacheFile(marker, _cacheTreeSweepMarkerContents);
+  }
+  if (p.basename(root.path) == _envelopeBoardRoot) {
+    await _markExistingBoardBuckets(
+      root,
+      treeAlreadyRestricted: !state.completed,
+    );
+  }
+}
+
+Future<void> _markExistingBoardBuckets(
+  Directory root, {
+  bool treeAlreadyRestricted = false,
+}) async {
+  await for (final entry in root.list(followLinks: false)) {
+    if (entry is! Directory || !p.basename(entry.path).startsWith('account-')) {
+      continue;
+    }
+    final marker = cacheBucketPreparationMarker(entry);
+    if (await FileSystemEntity.type(marker.path, followLinks: false) ==
+        FileSystemEntityType.file) {
+      await restrictCacheFile(marker.path);
+    } else {
+      if (!treeAlreadyRestricted) await restrictCacheTree(entry.path);
+      await writeCacheFile(marker, '');
+    }
+  }
+}
+
+Future<({bool completed, bool hasCurrentMarker})> _cacheTreeSweepState(
+  Directory root,
+) async {
+  final currentMarker = File(p.join(root.path, _cacheTreeSweepMarkerName));
+  if (await FileSystemEntity.type(currentMarker.path, followLinks: false) ==
+      FileSystemEntityType.file) {
+    try {
+      await restrictCacheFile(currentMarker.path);
+      if (await currentMarker.readAsString() == _cacheTreeSweepMarkerContents) {
+        return (completed: true, hasCurrentMarker: true);
+      }
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'cache permission sweep marker read failed '
+        'path=${redactDiagnostic(currentMarker.path)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  final legacyMarker = File(p.join(root.path, _legacyOwnerOnlyTreeMarkerName));
+  if (await FileSystemEntity.type(legacyMarker.path, followLinks: false) ==
+      FileSystemEntityType.file) {
+    try {
+      await restrictCacheFile(legacyMarker.path);
+      if (await legacyMarker.readAsString() == '') {
+        return (completed: true, hasCurrentMarker: false);
+      }
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'cache permission sweep marker read failed '
+        'path=${redactDiagnostic(legacyMarker.path)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+  return (completed: false, hasCurrentMarker: false);
+}
+
+/// Removes process-local completion state after a namespace is purged.
+void forgetCacheTreePreparation(String path) {
+  final normalized = p.normalize(path);
+  _completedCacheTreeSweeps.remove(normalized);
+  _cacheTreeSweepOperations.remove(normalized);
+}
+
+/// Returns the durable marker for a prepared account bucket.
+File cacheBucketPreparationMarker(Directory bucket) => File(
+  p.join(
+    bucket.parent.path,
+    '$_bucketPreparationMarkerPrefix${p.basename(bucket.path)}',
+  ),
+);
+
+/// Resolves locations account removal must inspect without preparing them.
+/// Fallbacks are only validated when they exist, since purge has nothing to
+/// access there otherwise.
+Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
+  final support = await _applicationSupportDirectoryWithoutSharedCreation();
+  final resolvedSupport = Directory(await _resolveLinks(support.path));
+  final supportIsShared =
+      isSharedTemporaryPath(support.path) ||
+      (cachePlatformName() == 'linux' &&
+          await _directoryIsWritableByOthers(p.dirname(support.path))) ||
+      await _isSharedOrWritableCacheDirectory(resolvedSupport.path);
+  if (supportIsShared) {
+    _legacySharedSupportDirectories.add(resolvedSupport.path);
+  }
+
+  final directories = <Directory>[resolvedSupport];
+  final fallbacks = <String>{
+    ..._privateCacheSupportDirectories,
+    if (cachePlatformName() == 'linux')
+      (await cacheFallbackDirectory(_linuxApplicationId)).path,
+  };
+  for (final fallback in fallbacks) {
+    if (await FileSystemEntity.type(fallback, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      continue;
+    }
+    directories.add(
+      await _validatePrivateCacheSupportDirectory(Directory(fallback)),
+    );
+  }
+
+  final seen = <String>{};
+  return directories
+      .where((directory) => seen.add(p.normalize(directory.path)))
+      .toList();
+}
+
+/// Resolves the private fallback for [appName]. Replaced in tests so they do
+/// not write into the real home directory.
+Future<Directory> Function(String appName) cacheFallbackDirectory =
+    _userCacheDirectory;
+
+/// Resolves and validates the private fallback for [appName]. Purge paths
+/// check existence before calling this, so an absent fallback needs no checks.
+Future<Directory> resolvePrivateCacheSupportDirectory({
+  String appName = _linuxApplicationId,
+}) async {
+  final fallback = await cacheFallbackDirectory(appName);
+  return _validatePrivateCacheSupportDirectory(fallback);
+}
+
+/// The home directory the fallback is built from. Replaced in tests, which
+/// cannot change the process environment.
+String? Function() homeDirectory = () => Platform.environment['HOME'];
+
+/// Keeps Linux's fallback outside the default XDG data home, which may be
+/// group-writable and unsafe to use for owner-only caches.
+Future<Directory> _userCacheDirectory(String appName) async {
+  final home = homeDirectory();
+  if (home == null || home.isEmpty) {
+    throw CachePermissionException('No home directory for the cache fallback');
+  }
+  final directory = Directory(
+    cachePlatformName() == 'linux'
+        ? p.join(home, '.cache', appName)
+        : p.join(home, '.local', 'share', appName),
+  );
+  return directory;
+}
+
+Future<Directory> _validatePrivateCacheSupportDirectory(
+  Directory directory,
+) async {
+  final resolved = Directory(await _resolveLinks(directory.path));
+  if (await isSharedTemporaryLocation(resolved.path)) {
+    throw CachePermissionException(
+      'Cache fallback ${redactDiagnostic(resolved.path)} is in a shared '
+      'temporary directory',
+    );
+  }
+  if (cachePlatformName() == 'linux' &&
+      await _directoryIsWritableByOthers(p.dirname(resolved.path))) {
+    throw CachePermissionException(
+      'Cache fallback parent ${redactDiagnostic(p.dirname(resolved.path))} '
+      'is writable by other users',
+    );
+  }
+  _privateCacheSupportDirectories.add(resolved.path);
+  return resolved;
+}
+
+List<String> Function() cacheSharedTemporaryRoots = () => const [
+  '/tmp',
+  '/var/tmp',
+];
+
+List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
+
+final _legacySharedSupportDirectories = <String>{};
+final _privateCacheSupportDirectories = <String>{};
+final _cacheTreeSweepOperations = <String, Future<void>>{};
+final _completedCacheTreeSweeps = <String>{};
+
+@visibleForTesting
+void resetCachePermissionProcessStateForTesting() {
+  _legacySharedSupportDirectories.clear();
+  _privateCacheSupportDirectories.clear();
+  _sharedSupportMigrations.clear();
+  _cacheTreeSweepOperations.clear();
+  _completedCacheTreeSweeps.clear();
+}
+
+/// Whether [path] is the shared temporary directory or lies inside it. Other
+/// local users can write there, so no cache may live under it.
+bool isSharedTemporaryPath(String path) => _sharedTemporaryRoots.any(
+  (shared) => p.equals(shared, path) || p.isWithin(shared, path),
+);
+
+/// Whether [path], once every symbolic link in it is resolved, lies in shared
+/// temporary storage. A link in an ancestor can redirect a path that looks
+/// private, so the resolved location is what counts. The roots are resolved
+/// too, because /tmp is itself a link on macOS.
+Future<bool> isSharedTemporaryLocation(String path) async {
+  if (isSharedTemporaryPath(path)) return true;
+  final resolved = await _resolveLinks(path);
+  if (isSharedTemporaryPath(resolved)) return true;
+  for (final root in _sharedTemporaryRoots) {
+    final realRoot = await _resolveLinks(root);
+    if (p.equals(realRoot, resolved) || p.isWithin(realRoot, resolved)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Future<bool> _isSharedOrWritableCacheDirectory(String path) async =>
+    await isSharedTemporaryLocation(path) ||
+    (cachePlatformName() == 'linux' &&
+        await _directoryIsWritableByOthers(p.dirname(path)));
+
+/// Checks each existing ancestor, so a not-yet-created cache path inherits its
+/// nearest directory's permissions.
+Future<bool> _directoryIsWritableByOthers(String path) async {
+  var existing = p.normalize(path);
+  while (await FileSystemEntity.type(existing, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    final parent = p.dirname(existing);
+    if (parent == existing) break;
+    existing = parent;
+  }
+  existing = await _resolveLinks(existing);
+  while (true) {
+    final stat = await FileStat.stat(existing);
+    if (stat.type != FileSystemEntityType.directory ||
+        (stat.mode & 0x12) != 0) {
+      // Group membership is not verified, so group-write can let another
+      // local user replace a cache directory before it is restricted.
+      return true;
+    }
+    final parent = p.dirname(existing);
+    if (parent == existing) return false;
+    existing = parent;
+  }
+}
+
+/// [path] with its symbolic links resolved. A part that does not exist yet is
+/// appended to the resolved nearest existing ancestor, so a link above it still
+/// counts. A link that cannot be resolved, such as a dangling one, is refused:
+/// creating through it would write to an unknown location.
+Future<String> _resolveLinks(String path) async {
+  var existing = p.normalize(path);
+  final missing = <String>[];
+  while (await FileSystemEntity.type(existing, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    final parent = p.dirname(existing);
+    if (parent == existing) break;
+    missing.insert(0, p.basename(existing));
+    existing = parent;
+  }
+  if (await FileSystemEntity.type(existing, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    try {
+      existing = await File(existing).resolveSymbolicLinks();
+    } catch (error, stackTrace) {
+      final cause = RedactedCacheCause(error, stackTrace);
+      logCacheFailure(
+        'cache location resolution failed',
+        error: cause,
+        stackTrace: cause.stackTrace,
+      );
+      throw CachePermissionException(
+        'Cache location ${redactDiagnostic(path)} cannot be resolved',
+        cause: cause,
+      );
+    }
+  }
+  return p.joinAll([existing, ...missing]);
+}
+
+/// Resolves symbolic links in a cache path without creating missing parts.
+Future<String> resolveCacheLocationPath(String path) => _resolveLinks(path);
+
+/// Coalesces migrations for the same support and fallback paths.
+final _sharedSupportMigrations = <String, Future<void>>{};
+
+final class _SharedSupportMigrationResult {
+  const _SharedSupportMigrationResult({
+    required this.boardsComplete,
+    required this.imagesComplete,
+  });
+
+  final bool boardsComplete;
+  final bool imagesComplete;
+}
+
+Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
+  final key = '${from.path}\u0000${to.path}';
+  final existing = _sharedSupportMigrations[key];
+  if (existing != null) return existing;
+  late final Future<void> migration;
+  migration = () async {
+    await _removeSharedSupportMigrationMarker(to);
+    final result = await _migrateSharedSupport(from, to);
+    if (!result.boardsComplete) {
+      logCacheFailure(
+        'shared cache migration incomplete '
+        'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+        error: StateError('Shared cache migration was incomplete'),
+        stackTrace: StackTrace.current,
+      );
+      throw CacheSupportMigrationException(
+        cause: RedactedCacheCause(
+          StateError('Shared cache migration was incomplete'),
+          StackTrace.current,
+        ),
+      );
+    }
+    if (!result.imagesComplete) {
+      logCacheFailure(
+        'shared image cache migration incomplete '
+        'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+        error: StateError('Shared image cache migration was incomplete'),
+        stackTrace: StackTrace.current,
+      );
+      _sharedSupportMigrations.remove(key);
+      return;
+    }
+    await _writeSharedSupportMigrationMarker(to);
+  }();
+  _sharedSupportMigrations[key] = migration;
+  return migration;
+}
+
+Future<bool> _hasSuccessfulSharedSupportMigration(Directory support) async {
+  final marker = File(p.join(support.path, _sharedSupportMigrationMarker));
+  if (await FileSystemEntity.type(marker.path, followLinks: false) !=
+      FileSystemEntityType.file) {
+    return false;
+  }
+  await restrictCacheFile(marker.path);
+  try {
+    return await marker.readAsString() == _sharedSupportMigrationMarkerContents;
+  } on FileSystemException catch (error, stackTrace) {
+    logCacheFailure(
+      'shared cache migration marker could not be read',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
+}
+
+Future<void> _removeSharedSupportMigrationMarker(Directory support) async {
+  final marker = File(p.join(support.path, _sharedSupportMigrationMarker));
+  final type = await FileSystemEntity.type(marker.path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if (type != FileSystemEntityType.file && type != FileSystemEntityType.link) {
+    throw FileSystemException(
+      'Unexpected cache migration marker type',
+      marker.path,
+    );
+  }
+  await marker.delete();
+  if (await FileSystemEntity.type(marker.path, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    throw FileSystemException('Cache migration marker remains', marker.path);
+  }
+}
+
+Future<void> _writeSharedSupportMigrationMarker(Directory support) async {
+  await _createRestrictedDirectory(support.path);
+  await writeCacheFile(
+    File(p.join(support.path, _sharedSupportMigrationMarker)),
+    _sharedSupportMigrationMarkerContents,
+  );
+}
+
+/// Moves legacy cache entries from the support directory [from] into [to]. A
+/// symlink at [from] is resolved before migration. Invalidation roots move
+/// before envelopes; every source entry must be owned by the current user;
+/// marker files are verified before their source roots are removed. Verified
+/// current image cache entries move to the fallback; links are never followed.
+///
+/// A board migration failure is logged and fails cache preparation closed for
+/// the process. The next launch retries it. Image migration failures are logged
+/// independently, so they do not block board-cache use and retry next launch.
+Future<_SharedSupportMigrationResult> _migrateSharedSupport(
+  Directory from,
+  Directory to,
+) async {
+  var sourceRoot = from.path;
+  try {
+    final resolvedFrom = await _resolveLinks(from.path);
+    sourceRoot = resolvedFrom;
+    final resolvedTo = await _resolveLinks(to.path);
+    if (p.equals(resolvedFrom, resolvedTo) ||
+        await _isSharedTemporaryRoot(resolvedFrom)) {
+      return const _SharedSupportMigrationResult(
+        boardsComplete: true,
+        imagesComplete: true,
+      );
+    }
+    final source = Directory(resolvedFrom);
+    final type = await FileSystemEntity.type(source.path, followLinks: false);
+    if (type != FileSystemEntityType.directory) {
+      return const _SharedSupportMigrationResult(
+        boardsComplete: true,
+        imagesComplete: true,
+      );
+    }
+    // Created owner-only here, so the directories beneath it are not made under
+    // a base that was left at the default mode.
+    await _createRestrictedDirectory(to.path);
+    final entries = await source.list(followLinks: false).toList();
+    var boardsComplete = true;
+    var imagesComplete = true;
+    var markersComplete = true;
+    // Invalidation and deletion markers must arrive before their envelopes.
+    // Any uncertainty here keeps the envelope root in the shared source, and
+    // the failed preparation prevents offline reads from reaching fallback.
+    for (final name in _markerBoardRoots) {
+      final path = p.join(source.path, name);
+      try {
+        final type = await FileSystemEntity.type(path, followLinks: false);
+        if (type == FileSystemEntityType.notFound) continue;
+        if (type != FileSystemEntityType.directory ||
+            !await _moveBoardRoot(
+              path,
+              to,
+              requireAllEntriesSafe: true,
+              verifyCopiedFiles: true,
+            )) {
+          boardsComplete = false;
+          markersComplete = false;
+          if (type != FileSystemEntityType.directory) {
+            _logSharedBoardRootRejection(
+              path,
+              'expected a directory, found $type',
+              entryPath: path,
+            );
+          }
+        }
+      } catch (error, stackTrace) {
+        boardsComplete = false;
+        markersComplete = false;
+        logCacheFailure(
+          'shared cache invalidation not migrated '
+          'root=${redactDiagnostic(path)} reason=migration threw',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+    for (final entry in entries) {
+      final name = p.basename(entry.path);
+      if (_markerBoardRoots.contains(name)) continue;
+      try {
+        final entryType = await FileSystemEntity.type(
+          entry.path,
+          followLinks: false,
+        );
+        if (_isLegacyImageCacheEntry(name, entryType)) {
+          try {
+            if (entryType == FileSystemEntityType.link) {
+              await legacySharedCacheEntryDelete(entry.path);
+            } else {
+              final moved = entryType == FileSystemEntityType.directory
+                  ? await _moveBoardRoot(
+                      entry.path,
+                      to,
+                      verifyCopiedFiles: true,
+                    )
+                  : await _moveSharedImageCacheFile(entry.path, to);
+              if (!moved) imagesComplete = false;
+            }
+          } catch (error, stackTrace) {
+            logCacheFailure(
+              'shared image cache entry not migrated',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            imagesComplete = false;
+          }
+        } else if (name == _envelopeBoardRoot &&
+            entryType == FileSystemEntityType.directory) {
+          if (markersComplete) {
+            if (!await _moveBoardRoot(entry.path, to)) boardsComplete = false;
+          } else {
+            boardsComplete = false;
+            _logSharedBoardRootRejection(
+              entry.path,
+              'invalidation marker migration was rejected',
+            );
+          }
+        } else if (name == _envelopeBoardRoot &&
+            entryType != FileSystemEntityType.notFound) {
+          boardsComplete = false;
+          _logSharedBoardRootRejection(
+            entry.path,
+            'expected a directory, found $entryType',
+            entryPath: entry.path,
+          );
+        }
+      } catch (error, stackTrace) {
+        if (name == _envelopeBoardRoot || _markerBoardRoots.contains(name)) {
+          boardsComplete = false;
+        } else if (_isLegacyImageCacheEntry(
+          name,
+          await FileSystemEntity.type(entry.path, followLinks: false),
+        )) {
+          imagesComplete = false;
+        }
+        logCacheFailure(
+          'shared cache entry not migrated '
+          'root=${redactDiagnostic(entry.path)} reason=migration threw',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+    return _SharedSupportMigrationResult(
+      boardsComplete: boardsComplete,
+      imagesComplete: imagesComplete,
+    );
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'shared cache migration failed '
+      'root=${redactDiagnostic(sourceRoot)} reason=migration threw',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return const _SharedSupportMigrationResult(
+      boardsComplete: false,
+      imagesComplete: false,
+    );
+  }
+}
+
+Future<bool> _isSharedTemporaryRoot(String path) async {
+  for (final root in _sharedTemporaryRoots) {
+    if (p.equals(path, await _resolveLinks(root))) return true;
+  }
+  return false;
+}
+
+/// Exact board roots and valid image namespace and index names from earlier
+/// builds.
+const _envelopeBoardRoot = 'envelope_cache';
+const _markerBoardRoots = {
+  'envelope_cache_invalidations',
+  'envelope_cache_delete_intents',
+  'envelope_cache_fail_closed',
+};
+const _boardCacheRoots = {_envelopeBoardRoot, ..._markerBoardRoots};
+const _cacheTreeSweepMarkerName = '.cache-permissions-sweep-v1';
+const _cacheTreeSweepMarkerContents = 'complete';
+const _legacyOwnerOnlyTreeMarkerName = '.owner-only';
+const _bucketPreparationMarkerPrefix = '.prepared-';
+final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+final _legacyImageIndex = RegExp(
+  r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',
+);
+
+bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
+    (type == FileSystemEntityType.directory &&
+        _legacyImageNamespace.hasMatch(name)) ||
+    ((type == FileSystemEntityType.file || type == FileSystemEntityType.link) &&
+        _legacyImageIndex.hasMatch(name)) ||
+    (type == FileSystemEntityType.link && _legacyImageNamespace.hasMatch(name));
+
+/// Replaced in tests to model an unremovable legacy shared cache entry.
+Future<void> Function(String path) legacySharedCacheEntryDelete =
+    deleteOwnedLegacyCacheEntry;
+
+Future<bool> _moveBoardRoot(
+  String rootPath,
+  Directory to, {
+  bool requireAllEntriesSafe = false,
+  bool verifyCopiedFiles = false,
+}) async {
+  final directories = <String>[];
+  final files = <String>[];
+  String? unsupportedEntry;
+  final links = <String>[];
+  final rootOwnership = await _entriesOwnedByCurrentUser([rootPath]);
+  if (rootOwnership == null || !rootOwnership.contains(rootPath)) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      rootOwnership == null
+          ? 'directory ownership could not be verified'
+          : 'directory is not owned by the current user',
+      entryPath: rootPath,
+    );
+    return false;
+  }
+
+  Future<bool> collectOwnedEntries(String directoryPath) async {
+    final entries = await Directory(
+      directoryPath,
+    ).list(followLinks: false).toList();
+    final paths = entries.map((entry) => entry.path).toList();
+    final owned = await _entriesOwnedByCurrentUser(paths);
+    if (owned == null) {
+      _logSharedBoardRootRejection(
+        rootPath,
+        'entry ownership could not be verified',
+        entryPath: directoryPath,
+      );
+      return false;
+    }
+    for (final entry in entries) {
+      if (!owned.contains(entry.path)) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'entry is not owned by the current user',
+          entryPath: entry.path,
+        );
+        return false;
+      }
+    }
+    for (final entry in entries) {
+      if (entry is Directory) {
+        directories.add(entry.path);
+        if (!await collectOwnedEntries(entry.path)) return false;
+      } else if (entry is File) {
+        files.add(entry.path);
+      } else if (entry is Link) {
+        links.add(entry.path);
+      } else {
+        unsupportedEntry ??= entry.path;
+      }
+    }
+    return true;
+  }
+
+  if (!await collectOwnedEntries(rootPath)) return false;
+  if (unsupportedEntry != null) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      'unsupported filesystem entry',
+      entryPath: unsupportedEntry,
+    );
+    return false;
+  }
+  if (requireAllEntriesSafe && links.isNotEmpty) {
+    _logSharedBoardRootRejection(
+      rootPath,
+      'symbolic links are not allowed in marker roots',
+      entryPath: links.first,
+    );
+    return false;
+  }
+  for (final link in links) {
+    try {
+      await deleteOwnedLegacyCacheEntry(link);
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'shared cache link not removed '
+        'root=${redactDiagnostic(rootPath)} entry=${redactDiagnostic(link)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
+  }
+  final destination = p.join(to.path, p.basename(rootPath));
+  await _createRestrictedDirectory(destination);
+  directories.sort();
+  for (final directory in directories) {
+    await _createRestrictedDirectory(
+      p.join(destination, p.relative(directory, from: rootPath)),
+    );
+  }
+  for (final file in files) {
+    final target = p.join(destination, p.relative(file, from: rootPath));
+    final targetType = await FileSystemEntity.type(target, followLinks: false);
+    if (targetType != FileSystemEntityType.notFound) {
+      if (targetType != FileSystemEntityType.file) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'destination entry is not a regular file',
+          entryPath: file,
+        );
+        return false;
+      }
+      if (verifyCopiedFiles &&
+          !await _sameFileBytes(File(file), File(target))) {
+        _logSharedBoardRootRejection(
+          rootPath,
+          'destination contents differ',
+          entryPath: file,
+        );
+        return false;
+      }
+      continue;
+    }
+    await writeCacheBytes(File(target), await File(file).readAsBytes());
+    if (verifyCopiedFiles && !await _sameFileBytes(File(file), File(target))) {
+      _logSharedBoardRootRejection(
+        rootPath,
+        'copied contents differ',
+        entryPath: file,
+      );
+      return false;
+    }
+  }
+  try {
+    await deleteOwnedLegacyCacheEntry(rootPath);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'shared cache source not removed '
+      'root=${redactDiagnostic(rootPath)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
+  if (await Directory(rootPath).exists()) {
+    _logSharedBoardRootRejection(rootPath, 'source root remains after move');
+    return false;
+  }
+  return true;
+}
+
+Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
+  final owned = await _entriesOwnedByCurrentUser([sourcePath]);
+  if (owned == null || !owned.contains(sourcePath)) {
+    logCacheFailure(
+      'shared image cache entry not migrated '
+      'path=${redactDiagnostic(sourcePath)} reason=ownership could not be verified',
+      error: StateError('Image cache entry ownership could not be verified'),
+      stackTrace: StackTrace.current,
+    );
+    return false;
+  }
+  final source = File(sourcePath);
+  final target = File(p.join(to.path, p.basename(sourcePath)));
+  final targetType = await FileSystemEntity.type(
+    target.path,
+    followLinks: false,
+  );
+  if (targetType != FileSystemEntityType.notFound &&
+      targetType != FileSystemEntityType.file) {
+    _logSharedBoardRootRejection(
+      sourcePath,
+      'image index destination is not a regular file',
+      entryPath: target.path,
+    );
+    return false;
+  }
+  if (targetType == FileSystemEntityType.notFound) {
+    await writeCacheBytes(target, await source.readAsBytes());
+  } else {
+    await restrictCacheFile(target.path);
+  }
+  if (!await _sameFileBytes(source, target)) {
+    _logSharedBoardRootRejection(
+      sourcePath,
+      'image index destination contents differ',
+      entryPath: target.path,
+    );
+    return false;
+  }
+  try {
+    await legacySharedCacheEntryDelete(sourcePath);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'legacy image cache entry not removed '
+      'path=${redactDiagnostic(sourcePath)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
+  if (await FileSystemEntity.type(sourcePath, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    logCacheFailure(
+      'shared image cache source remains '
+      'path=${redactDiagnostic(sourcePath)}',
+      error: StateError('Image cache source remains after migration'),
+      stackTrace: StackTrace.current,
+    );
+    return false;
+  }
+  return true;
+}
+
+void _logSharedBoardRootRejection(
+  String rootPath,
+  String reason, {
+  String? entryPath,
+}) {
+  final entry = entryPath == null
+      ? ''
+      : ' entry=${redactDiagnostic(entryPath)}';
+  logCacheFailure(
+    'shared cache migration rejected '
+    'root=${redactDiagnostic(rootPath)}$entry reason=$reason',
+  );
+}
+
+Future<bool> _sameFileBytes(File left, File right) async {
+  final leftBytes = await left.readAsBytes();
+  final rightBytes = await right.readAsBytes();
+  if (leftBytes.length != rightBytes.length) return false;
+  for (var i = 0; i < leftBytes.length; i++) {
+    if (leftBytes[i] != rightBytes[i]) return false;
+  }
+  return true;
+}
+
+/// Removes [accountId]'s envelope buckets from both a shared legacy support
+/// location and its private fallback. Account removal calls this before normal
+/// directory preparation, so a failed earlier migration cannot leave data
+/// that a later launch revives.
+Future<void> purgeLegacyBoardCache(String accountId) async {
+  final bucket = 'account-${sha256.convert(utf8.encode(accountId))}';
+  Object? firstFailure;
+  StackTrace? firstFailureStack;
+  final bases = <String>{..._legacySharedSupportDirectories};
+  try {
+    bases.addAll(
+      (await cacheSupportDirectoriesForPurge()).map(
+        (directory) => directory.path,
+      ),
+    );
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'legacy board cache locations could not be resolved',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    firstFailure ??= error;
+    firstFailureStack ??= stackTrace;
+  }
+  for (final base in bases) {
+    final sharedSource = _legacySharedSupportDirectories.contains(base);
+    try {
+      final resolved = await _resolveLinks(base);
+      if (await _isSharedTemporaryRoot(resolved)) continue;
+      if (await FileSystemEntity.type(base, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        continue;
+      }
+      for (final rootName in _boardCacheRoots) {
+        final root = Directory(p.join(base, rootName));
+        if (await FileSystemEntity.type(root.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          continue;
+        }
+        for (final target in [
+          p.join(root.path, bucket),
+          p.join(root.path, '.prepared-$bucket'),
+        ]) {
+          try {
+            await _removeLegacyAccountTarget(target, sharedSource);
+          } catch (error, stackTrace) {
+            _logLegacyBoardCachePurgeFailure(target, error, stackTrace);
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+          }
+        }
+        if (rootName != _envelopeBoardRoot) continue;
+        await for (final entry in root.list(followLinks: false)) {
+          final name = p.basename(entry.path);
+          if (!name.endsWith('.json')) continue;
+          try {
+            final key = utf8.decode(
+              base64Url.decode(name.substring(0, name.length - 5)),
+            );
+            if (!key.startsWith('$accountId-')) continue;
+            await _removeLegacyAccountTarget(entry.path, sharedSource);
+          } on FormatException {
+            debugPrint(
+              'legacy board cache filename could not be decoded: '
+              '${redactDiagnostic(name)}',
+            );
+            continue;
+          } catch (error, stackTrace) {
+            _logLegacyBoardCachePurgeFailure(entry.path, error, stackTrace);
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+          }
+        }
+      }
+    } catch (error, stackTrace) {
+      _logLegacyBoardCachePurgeFailure(base, error, stackTrace);
+      firstFailure ??= error;
+      firstFailureStack ??= stackTrace;
+    }
+  }
+  if (firstFailure != null) {
+    Error.throwWithStackTrace(
+      firstFailure,
+      firstFailureStack ?? StackTrace.current,
+    );
+  }
+}
+
+void _logLegacyBoardCachePurgeFailure(
+  String path,
+  Object error,
+  StackTrace stackTrace,
+) {
+  logCacheFailure(
+    'legacy board cache entry not removed at ${redactDiagnostic(path)}',
+    error: error,
+    stackTrace: stackTrace,
+  );
+}
+
+Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if (sharedSource) {
+    await legacySharedCacheEntryDelete(path);
+  } else {
+    await _removeWithoutFollowing(path);
+  }
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    throw FileSystemException('Cache purge target remains', path);
+  }
+}
+
+Future<void> _createRestrictedDirectory(String path) async {
+  await Directory(path).create(recursive: true);
+  await restrictCacheDirectory(path);
+}
+
+/// The entries that the current user owns. Dart does not expose an owner, so
+/// `stat` reports it. A failed check is unknown, not unowned, so callers keep
+/// the legacy root for a later retry.
+// Keep each ownership subprocess bounded by path count and argument size.
+const _ownershipBatchSize = 64;
+const _ownershipBatchMaxPathBytes = 32 * 1024;
+
+Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
+  final owned = <String>{};
+  if (paths.isEmpty) return owned;
+  final idArguments = ['-u'];
+  final ProcessResult id;
+  try {
+    id = await cacheOwnershipProcess('id', idArguments);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'legacy cache ownership check failed',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return null;
+  }
+  if (id.exitCode != 0) {
+    _logOwnershipProcessFailure('id', idArguments, id);
+    return null;
+  }
+  final uid = (id.stdout as String).trim();
+  if (!RegExp(r'^\d+$').hasMatch(uid)) {
+    logCacheFailure(
+      'legacy cache ownership check failed',
+      error: StateError('id -u returned an invalid user id'),
+      stackTrace: StackTrace.current,
+    );
+    return null;
+  }
+
+  final isMacOS = cachePlatformName() == 'macos';
+  var batchStart = 0;
+  while (batchStart < paths.length) {
+    var batchEnd = batchStart;
+    var batchPathBytes = 0;
+    while (batchEnd < paths.length &&
+        batchEnd - batchStart < _ownershipBatchSize) {
+      final pathBytes = utf8.encode(paths[batchEnd]).length;
+      if (pathBytes > _ownershipBatchMaxPathBytes) {
+        logCacheFailure(
+          'legacy cache ownership check failed',
+          error: StateError(
+            'cache ownership path exceeds the stat batch limit',
+          ),
+          stackTrace: StackTrace.current,
+        );
+        return null;
+      }
+      if (batchEnd > batchStart &&
+          batchPathBytes + pathBytes > _ownershipBatchMaxPathBytes) {
+        break;
+      }
+      batchPathBytes += pathBytes;
+      batchEnd++;
+    }
+    final batch = paths.sublist(batchStart, batchEnd);
+    final arguments = isMacOS
+        ? ['-f', '%u', ...batch]
+        : ['-c', '%u', '--', ...batch];
+    final ProcessResult stat;
+    try {
+      stat = await cacheOwnershipProcess('stat', arguments);
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'legacy cache ownership check failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return null;
+    }
+    if (stat.exitCode != 0) {
+      _logOwnershipProcessFailure('stat', arguments, stat);
+      return null;
+    }
+    final owners = const LineSplitter().convert(stat.stdout as String);
+    final hasInvalidOwner = owners.any(
+      (owner) => !RegExp(r'^\d+$').hasMatch(owner),
+    );
+    if (owners.length != batch.length || hasInvalidOwner) {
+      logCacheFailure(
+        'legacy cache ownership check failed',
+        error: StateError('stat returned an invalid owner list'),
+        stackTrace: StackTrace.current,
+      );
+      return null;
+    }
+    for (var index = 0; index < batch.length; index++) {
+      if (owners[index] == uid) owned.add(batch[index]);
+    }
+    batchStart = batchEnd;
+  }
+  return owned;
+}
+
+/// Deletes a legacy cache entry only when each node is owned by this user.
+/// Directories are checked before listing them, and each set of children is
+/// checked before recursing, so shared temporary roots are never walked through
+/// another user's directory.
+Future<void> deleteOwnedLegacyCacheEntry(String path) =>
+    _deleteOwnedLegacyCacheEntry(path);
+
+Future<void> _deleteOwnedLegacyCacheEntry(
+  String path, {
+  bool ownershipVerified = false,
+  FileSystemEntityType? expectedType,
+}) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if ((!ownershipVerified || (expectedType != null && type != expectedType)) &&
+      type != FileSystemEntityType.directory) {
+    final owned = await _entriesOwnedByCurrentUser([path]);
+    if (owned == null || !owned.contains(path)) {
+      _logLegacyCacheEntryRejection(
+        path,
+        owned == null
+            ? 'ownership could not be verified'
+            : 'entry is not owned by the current user',
+      );
+      throw FileSystemException(
+        'Legacy cache entry ownership was not verified',
+        path,
+      );
+    }
+  }
+
+  switch (type) {
+    case FileSystemEntityType.link:
+      await Link(path).delete();
+    case FileSystemEntityType.file:
+      await File(path).delete();
+    case FileSystemEntityType.directory:
+      final ownedDirectory = await _entriesOwnedByCurrentUser([path]);
+      if (ownedDirectory == null || !ownedDirectory.contains(path)) {
+        _logLegacyCacheEntryRejection(
+          path,
+          ownedDirectory == null
+              ? 'directory ownership could not be verified'
+              : 'directory is not owned by the current user',
+        );
+        throw FileSystemException(
+          'Legacy cache directory ownership was not verified',
+          path,
+        );
+      }
+      final children = await Directory(path).list(followLinks: false).toList();
+      final childPaths = children.map((child) => child.path).toList();
+      final ownedChildren = await _entriesOwnedByCurrentUser(childPaths);
+      if (ownedChildren == null) {
+        _logLegacyCacheEntryRejection(
+          path,
+          'child ownership could not be verified',
+        );
+        throw FileSystemException(
+          'Legacy cache child ownership was not verified',
+          path,
+        );
+      }
+      Object? firstFailure;
+      StackTrace? firstFailureStack;
+      for (final child in children) {
+        if (!ownedChildren.contains(child.path)) {
+          _logLegacyCacheEntryRejection(
+            child.path,
+            'entry is not owned by the current user',
+          );
+          firstFailure ??= FileSystemException(
+            'Legacy cache entry is not owned by the current user',
+            child.path,
+          );
+          firstFailureStack ??= StackTrace.current;
+          continue;
+        }
+        try {
+          await _deleteOwnedLegacyCacheEntry(
+            child.path,
+            ownershipVerified: true,
+            expectedType: switch (child) {
+              Directory() => FileSystemEntityType.directory,
+              File() => FileSystemEntityType.file,
+              Link() => FileSystemEntityType.link,
+              _ => null,
+            },
+          );
+        } catch (error, stackTrace) {
+          firstFailure ??= error;
+          firstFailureStack ??= stackTrace;
+        }
+      }
+      if (firstFailure != null) {
+        Error.throwWithStackTrace(
+          firstFailure,
+          firstFailureStack ?? StackTrace.current,
+        );
+      }
+      await Directory(path).delete();
+    default:
+      _logLegacyCacheEntryRejection(path, 'unsupported filesystem entry');
+      throw FileSystemException('Unsupported legacy cache entry', path);
+  }
+
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    throw FileSystemException('Legacy cache entry remains', path);
+  }
+}
+
+void _logLegacyCacheEntryRejection(String path, String reason) {
+  logCacheFailure(
+    'legacy cache entry not removed '
+    'path=${redactDiagnostic(path)} reason=$reason',
+  );
+}
+
+void _logOwnershipProcessFailure(
+  String executable,
+  List<String> arguments,
+  ProcessResult result,
+) {
+  logCacheFailure(
+    'legacy cache ownership check failed',
+    error: ProcessException(
+      executable,
+      arguments,
+      result.stderr as String,
+      result.exitCode,
+    ),
+    stackTrace: StackTrace.current,
+  );
+}
+
+/// Removes [path] by its own type. A link is removed, never followed.
+Future<void> _removeWithoutFollowing(String path) async {
+  switch (await FileSystemEntity.type(path, followLinks: false)) {
+    case FileSystemEntityType.link:
+      await Link(path).delete();
+    case FileSystemEntityType.directory:
+      await Directory(path).delete(recursive: true);
+    case FileSystemEntityType.file:
+      await File(path).delete();
+    default:
+      break;
+  }
+}
+
+/// A cache entry could not be made owner-only, or is not the kind of entry the
+/// cache expects. Its cause is retained only after redaction.
+///
+/// It is not a [StateError]: that type marks programmer errors, and a
+/// `catch (StateError)` must not swallow a permission failure. The message is
+/// redacted here so no caller can leak a path or chmod output through it.
+class CachePermissionException implements Exception {
+  CachePermissionException(String message, {this.cause})
+    : message = redactDiagnostic(message);
+
+  final String message;
+  final RedactedCacheCause? cause;
+
+  @override
+  String toString() => cause == null
+      ? 'CachePermissionException: $message'
+      : 'CachePermissionException: $message ($cause)';
+}
+
+/// A POSIX syscall failed while creating an owner-only cache file.
+class CacheFileCreationException extends CachePermissionException {
+  CacheFileCreationException({
+    required String path,
+    required this.operation,
+    required this.errorCode,
+  }) : super(
+         'Owner-only cache file setup failed during $operation at '
+         '${redactDiagnostic(path)} (errno $errorCode)',
+         cause: RedactedCacheCause(
+           _CacheFileSyscallFailure(operation, errorCode),
+           StackTrace.current,
+         ),
+       );
+
+  final String operation;
+  final int errorCode;
+}
+
+class CacheSupportMigrationException extends CachePermissionException {
+  CacheSupportMigrationException({RedactedCacheCause? cause})
+    : super(
+        'Shared cache migration could not verify all cache entries',
+        cause: cause,
+      );
+}
+
+const _ownerDirectoryMode = 0x1C0; // 0700
+const _ownerFileMode = 0x180; // 0600
+const _permissionBits = 0x1FF;
+
+typedef _OpenCacheFileNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8>,
+  ffi.Int32,
+  ffi.VarArgs<(ffi.Uint32,)>,
+);
+typedef _OpenCacheFileDart = int Function(ffi.Pointer<Utf8>, int, int);
+typedef _FchmodCacheFileNative = ffi.Int32 Function(ffi.Int32, ffi.Uint32);
+typedef _FchmodCacheFileDart = int Function(int, int);
+typedef _CloseCacheFileNative = ffi.Int32 Function(ffi.Int32);
+typedef _CloseCacheFileDart = int Function(int);
+typedef _ErrnoLocationNative = ffi.Pointer<ffi.Int32> Function();
+typedef _ErrnoLocationDart = ffi.Pointer<ffi.Int32> Function();
+
+typedef CacheFileOpenCall = int Function(String path, int flags, int mode);
+typedef CacheFileFchmodCall = int Function(int descriptor, int mode);
+typedef CacheFileCloseCall = int Function(int descriptor);
+typedef CacheFileErrnoCall = int Function();
+
+/// POSIX syscalls used by owner-only file creation, replaceable by tests.
+@visibleForTesting
+class CacheFileSyscallOverrides {
+  const CacheFileSyscallOverrides({
+    required this.open,
+    required this.fchmod,
+    required this.close,
+    required this.errno,
+  });
+
+  final CacheFileOpenCall open;
+  final CacheFileFchmodCall fchmod;
+  final CacheFileCloseCall close;
+  final CacheFileErrnoCall errno;
+}
+
+final ffi.DynamicLibrary _cachePosixLibrary = ffi.DynamicLibrary.open(
+  Platform.isMacOS ? '/usr/lib/libSystem.dylib' : 'libc.so.6',
+);
+final _OpenCacheFileDart _openCacheFileNative = _cachePosixLibrary
+    .lookupFunction<_OpenCacheFileNative, _OpenCacheFileDart>('open');
+final _FchmodCacheFileDart _fchmodCacheFileNative = _cachePosixLibrary
+    .lookupFunction<_FchmodCacheFileNative, _FchmodCacheFileDart>('fchmod');
+final _CloseCacheFileDart _closeCacheFileNative = _cachePosixLibrary
+    .lookupFunction<_CloseCacheFileNative, _CloseCacheFileDart>('close');
+final _ErrnoLocationDart _cacheErrnoLocation = _cachePosixLibrary
+    .lookupFunction<_ErrnoLocationNative, _ErrnoLocationDart>(
+      Platform.isMacOS ? '__error' : '__errno_location',
+    );
+
+int _openCacheFileWithFfi(String path, int flags, int mode) {
+  final nativePath = path.toNativeUtf8();
+  try {
+    final descriptor = _openCacheFileNative(nativePath, flags, mode);
+    // Capture errno before freeing nativePath can make another libc call.
+    _lastOpenCacheFileError =
+        descriptor < 0 ? _cacheErrnoFromPosix() : null;
+    return descriptor;
+  } finally {
+    malloc.free(nativePath);
+  }
+}
+
+int _cacheErrnoFromPosix() => _cacheErrnoLocation().value;
+
+int? _lastOpenCacheFileError;
+CacheFileOpenCall _openCacheFile = _openCacheFileWithFfi;
+CacheFileFchmodCall _fchmodCacheFile = _fchmodCacheFileNative;
+CacheFileCloseCall _closeCacheFile = _closeCacheFileNative;
+CacheFileErrnoCall _readCacheErrno = _cacheErrnoFromPosix;
+
+@visibleForTesting
+CacheFileSyscallOverrides get cacheFileSyscallOverridesForTesting =>
+    CacheFileSyscallOverrides(
+      open: _openCacheFile,
+      fchmod: _fchmodCacheFile,
+      close: _closeCacheFile,
+      errno: _readCacheErrno,
+    );
+
+@visibleForTesting
+set cacheFileSyscallOverridesForTesting(CacheFileSyscallOverrides overrides) {
+  _lastOpenCacheFileError = null;
+  _openCacheFile = overrides.open;
+  _fchmodCacheFile = overrides.fchmod;
+  _closeCacheFile = overrides.close;
+  _readCacheErrno = overrides.errno;
+}
+
+const _linuxExclusiveCreateFlags = 0xC1; // O_WRONLY | O_CREAT | O_EXCL
+const _macosExclusiveCreateFlags = 0xA01; // O_WRONLY | O_CREAT | O_EXCL
+const _posixEexist = 17;
+
+/// Creates [path] exclusively with mode 0600 on Linux and macOS.
+///
+/// Returns false if another entry already occupies [path].
+Future<bool> createCacheFileOwnerOnly(String path) async {
+  if (!cachePermissionsApply) {
+    throw UnsupportedError('Owner-only file creation requires Linux or macOS');
+  }
+  _lastOpenCacheFileError = null;
+  final descriptor = _openCacheFile(
+    path,
+    Platform.isMacOS ? _macosExclusiveCreateFlags : _linuxExclusiveCreateFlags,
+    _ownerFileMode,
+  );
+  if (descriptor < 0) {
+    final errorCode = _lastOpenCacheFileError ?? _readCacheErrno();
+    if (errorCode == _posixEexist) return false;
+    throw CacheFileCreationException(
+      path: path,
+      operation: 'open',
+      errorCode: errorCode,
+    );
+  }
+
+  final fchmodResult = _fchmodCacheFile(descriptor, _ownerFileMode);
+  final fchmodError = fchmodResult == 0 ? null : _readCacheErrno();
+  final closeResult = _closeCacheFile(descriptor);
+  final closeError = closeResult == 0 ? null : _readCacheErrno();
+  if (fchmodError != null || closeError != null) {
+    await _deleteNewOwnerOnlyFile(File(path));
+    if (fchmodError != null) {
+      if (closeError != null) {
+        logCacheFailure(
+          'owner-only cache file close failed during fchmod cleanup at '
+          '${redactDiagnostic(path)} (errno $closeError)',
+          error: _CacheFileSyscallFailure('close', closeError),
+          stackTrace: StackTrace.current,
+        );
+      }
+      throw CacheFileCreationException(
+        path: path,
+        operation: 'fchmod',
+        errorCode: fchmodError,
+      );
+    }
+    throw CacheFileCreationException(
+      path: path,
+      operation: 'close',
+      errorCode: closeError!,
+    );
+  }
+  return true;
+}
+
+class _CacheFileSyscallFailure implements Exception {
+  const _CacheFileSyscallFailure(this.operation, this.errorCode);
+
+  final String operation;
+  final int errorCode;
+
+  @override
+  String toString() => 'POSIX $operation failed (errno $errorCode)';
+}
+
+Future<void> _deleteNewOwnerOnlyFile(File file) async {
+  try {
+    final type = await FileSystemEntity.type(file.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) return;
+    if (type != FileSystemEntityType.file) {
+      logCacheFailure(
+        'new owner-only cache file cleanup skipped because the entry changed '
+        'type at ${redactDiagnostic(file.path)}',
+      );
+      return;
+    }
+    if (await file.length() != 0) {
+      logCacheFailure(
+        'new owner-only cache file cleanup skipped because it is non-empty at '
+        '${redactDiagnostic(file.path)}',
+      );
+      return;
+    }
+    await file.delete();
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'new cache file not removed after owner-only creation failed at '
+      '${redactDiagnostic(file.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+/// Sets [path] to 0700 when it is an existing directory.
+Future<void> restrictCacheDirectory(String path) =>
+    _restrict(path, FileSystemEntityType.directory, _ownerDirectoryMode);
+
+/// Sets [path] to 0600 when it is an existing file. A missing path is a no-op.
+Future<void> restrictCacheFile(String path) =>
+    _restrict(path, FileSystemEntityType.file, _ownerFileMode);
+
+/// Writes [contents] to [file] owner-only. The bytes go to a temporary sibling
+/// first, which is renamed over [file] only once it is restricted and checked.
+/// The sibling is created empty at 0600 before any byte is written, so no
+/// populated file ever exists at the default mode, even when writing or
+/// cleanup fails. A file that disappears during restriction is not recreated
+/// at the default mode.
+Future<void> writeCacheFile(File file, String contents) =>
+    writeCacheBytes(file, utf8.encode(contents));
+
+/// Writes [contents] to [file] owner-only, preserving arbitrary cache bytes.
+Future<void> writeCacheBytes(File file, List<int> contents) async {
+  if (!cachePermissionsApply) {
+    await file.writeAsBytes(contents);
+    return;
+  }
+  final temporary = File(
+    '${file.path}.${DateTime.now().microsecondsSinceEpoch}'
+    '.${Random().nextInt(1 << 31)}.tmp',
+  );
+  var temporaryCreated = false;
+  try {
+    temporaryCreated = await createCacheFileOwnerOnly(temporary.path);
+    if (!temporaryCreated) {
+      throw FileSystemException(
+        'Cache temporary file already exists',
+        temporary.path,
+      );
+    }
+    final handle = await temporary.open(mode: FileMode.writeOnly);
+    try {
+      await restrictCacheFile(temporary.path);
+      final mode = (await FileStat.stat(temporary.path)).mode & _permissionBits;
+      if (mode != _ownerFileMode) {
+        throw CachePermissionException(
+          'Cache file ${redactDiagnostic(file.path)} was not restricted',
+          cause: RedactedCacheCause(
+            StateError('The cache file mode did not match the owner-only mode'),
+            StackTrace.current,
+          ),
+        );
+      }
+      await handle.writeFrom(contents);
+    } finally {
+      await handle.close();
+    }
+    await temporary.rename(file.path);
+  } catch (_) {
+    try {
+      if (temporaryCreated && await temporary.exists()) {
+        await temporaryFileDelete(temporary);
+      }
+    } catch (error, stackTrace) {
+      // The original failure is the one the caller needs. A temporary file that
+      // cannot be removed is logged here instead of replacing it.
+      logCacheFailure(
+        'cache temporary file not removed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    rethrow;
+  }
+}
+
+/// Removes a temporary sibling left by a failed [writeCacheFile]. Tests replace
+/// it to make the removal fail.
+Future<void> Function(File file) temporaryFileDelete = (file) async {
+  await file.delete();
+};
+
+/// Restricts [root] and every directory and file beneath it. Symbolic links
+/// are skipped entirely: chmod follows links, so a link must never be used to
+/// change the mode of a file outside the cache.
+Future<void> restrictCacheTree(String root) async {
+  if (!cachePermissionsApply) return;
+  if (await FileSystemEntity.type(root, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    return;
+  }
+  cacheTreeSweepObserver(root);
+  await restrictCacheDirectory(root);
+  final directories = <String>[];
+  final files = <String>[];
+  await for (final entry in Directory(
+    root,
+  ).list(recursive: true, followLinks: false)) {
+    if (entry is Directory) {
+      directories.add(entry.path);
+    } else if (entry is File) {
+      files.add(entry.path);
+    }
+  }
+  await _restrictAll(
+    directories,
+    FileSystemEntityType.directory,
+    _ownerDirectoryMode,
+  );
+  await _restrictAll(files, FileSystemEntityType.file, _ownerFileMode);
+}
+
+/// Paths per chmod process. Keeps each command line well under the argument
+/// limit while still avoiding one process per legacy file.
+const _chmodBatchSize = 256;
+
+/// Restricts many entries of one [expected] type. Each entry is type-checked
+/// and mode-checked first, then the ones that need a change share one chmod
+/// process per batch.
+Future<void> _restrictAll(
+  List<String> paths,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final stale = <String>[];
+  for (final path in paths) {
+    final type = await FileSystemEntity.type(path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) continue;
+    if (type != expected) {
+      throw _unexpectedType(path, expected);
+    }
+    if ((await FileStat.stat(path)).mode & _permissionBits != mode) {
+      stale.add(path);
+    }
+  }
+  for (var i = 0; i < stale.length; i += _chmodBatchSize) {
+    final end = min(i + _chmodBatchSize, stale.length);
+    await _chmod(stale.sublist(i, end), expected, mode);
+  }
+}
+
+/// Receives each path before its mode is checked. Tests count these to see how
+/// often a cache's permissions are checked.
+void Function(String path) permissionCheckObserver = (_) {};
+
+/// Receives each root whose full legacy tree walk begins.
+@visibleForTesting
+void Function(String path) cacheTreeSweepObserver = (_) {};
+
+Future<void> _restrict(
+  String path,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  if (!cachePermissionsApply) return;
+  permissionCheckObserver(path);
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  if (type != expected) {
+    throw _unexpectedType(path, expected);
+  }
+  if ((await FileStat.stat(path)).mode & _permissionBits == mode) return;
+  await _chmod([path], expected, mode);
+}
+
+/// Runs chmod. Tests replace it to remove a path between the stat and the
+/// change, the race that [_chmod] must tolerate.
+Future<ProcessResult> Function(String executable, List<String> arguments)
+chmodProcess = _runCachePermissionProcess;
+
+Future<ProcessResult> _runCachePermissionProcess(
+  String executable,
+  List<String> arguments,
+) async {
+  final result = await Isolate.run(() async {
+    final result = await Process.run(executable, arguments);
+    return (result.pid, result.exitCode, result.stdout, result.stderr);
+  });
+  return ProcessResult(result.$1, result.$2, result.$3, result.$4);
+}
+
+/// Runs ownership checks during legacy-cache migration. Tests replace it to
+/// simulate a failed `id` or `stat` command.
+Future<ProcessResult> Function(String executable, List<String> arguments)
+cacheOwnershipProcess = Process.run;
+
+/// chmod fails the whole call when one path disappears after it was checked,
+/// although it still changes the others. A path that is gone, or already has
+/// [mode], counts as restricted. Anything else is a real failure.
+Future<void> _chmod(
+  List<String> paths,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final result = await chmodProcess('chmod', [mode.toRadixString(8), ...paths]);
+  if (result.exitCode == 0) return;
+  for (final path in paths) {
+    if (!await _isRestricted(path, expected, mode)) {
+      final failure = ProcessException(
+        'chmod',
+        [mode.toRadixString(8), ...paths],
+        result.stderr as String,
+        result.exitCode,
+      );
+      throw CachePermissionException(
+        'Cache permissions could not be restricted: '
+        '${redactDiagnostic(path)} to ${mode.toRadixString(8)}: '
+        '${redactDiagnostic(result.stderr)}',
+        cause: RedactedCacheCause(failure, StackTrace.current),
+      );
+    }
+  }
+}
+
+CachePermissionException _unexpectedType(
+  String path,
+  FileSystemEntityType expected,
+) => CachePermissionException(
+  'Cache entry ${redactDiagnostic(path)} is not a '
+  '${expected == FileSystemEntityType.directory ? 'directory' : 'file'}',
+  cause: RedactedCacheCause(
+    StateError('Cache entry has an unexpected filesystem type'),
+    StackTrace.current,
+  ),
+);
+
+Future<bool> _isRestricted(
+  String path,
+  FileSystemEntityType expected,
+  int mode,
+) async {
+  final type = await FileSystemEntity.type(path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return true;
+  if (type != expected) return false;
+  return (await FileStat.stat(path)).mode & _permissionBits == mode;
+}
+
+/// Restricts a metadata index at [index] and the sidecar files SQLite creates
+/// beside it. A missing file is a no-op.
+Future<void> restrictCacheIndex(String index) async {
+  for (final suffix in const ['', '-journal', '-wal', '-shm']) {
+    await restrictCacheFile('$index$suffix');
+  }
+}

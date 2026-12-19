@@ -1,0 +1,2318 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:planka_app/api/envelope.dart';
+import 'package:planka_app/api/planka_api.dart';
+import 'package:planka_app/cache_lifecycle.dart';
+import 'package:planka_app/cache_permissions.dart';
+import 'package:planka_app/state/envelope_cache.dart';
+
+int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
+
+void _forceTemporaryMode(int mode) {
+  final realObserver = permissionCheckObserver;
+  addTearDown(() => permissionCheckObserver = realObserver);
+  permissionCheckObserver = (path) {
+    realObserver(path);
+    if (p.basename(path).endsWith('.tmp') && File(path).existsSync()) {
+      Process.runSync('chmod', [mode.toRadixString(8), path]);
+    }
+  };
+}
+
+void main() {
+  final posix = Platform.isLinux || Platform.isMacOS;
+  final defaultFallbackDirectory = cacheFallbackDirectory;
+
+  late Directory root;
+  late Directory pathFixtures;
+
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('cache_permissions_test');
+    pathFixtures = Directory(
+      p.join(Directory.current.path, '.dart_tool', 'cache-paths-$pid'),
+    )..createSync(recursive: true);
+    final realXdgDataHomePath = linuxXdgDataHomePath;
+    final realSharedRoots = cacheSharedTemporaryRoots;
+    final realFallbackDirectory = cacheFallbackDirectory;
+    linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
+    cacheSharedTemporaryRoots = () => [
+      '/tmp',
+      '/var/tmp',
+      p.join(pathFixtures.path, 'shared-root'),
+    ];
+    cacheFallbackDirectory = (appName) async =>
+        Directory(p.join(pathFixtures.path, 'fallback', appName));
+    addTearDown(() {
+      linuxXdgDataHomePath = realXdgDataHomePath;
+      cacheSharedTemporaryRoots = realSharedRoots;
+      cacheFallbackDirectory = realFallbackDirectory;
+      pathFixtures.deleteSync(recursive: true);
+    });
+  });
+
+  tearDown(() => root.deleteSync(recursive: true));
+
+  test('writeCacheFile creates the file owner-only before writing', () async {
+    if (!posix) return;
+    final realSyscalls = cacheFileSyscallOverridesForTesting;
+    addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+    final openModes = <int>[];
+    cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+      open: (path, flags, mode) {
+        if (p.basename(path).endsWith('.tmp')) openModes.add(mode);
+        return realSyscalls.open(path, flags, mode);
+      },
+      fchmod: realSyscalls.fchmod,
+      close: realSyscalls.close,
+      errno: realSyscalls.errno,
+    );
+    final realObserver = permissionCheckObserver;
+    addTearDown(() => permissionCheckObserver = realObserver);
+    final sizesBeforeRestriction = <int>[];
+    final modesBeforeRestriction = <int>[];
+    permissionCheckObserver = (path) {
+      if (p.basename(path).endsWith('.tmp') && File(path).existsSync()) {
+        sizesBeforeRestriction.add(File(path).lengthSync());
+        modesBeforeRestriction.add(_mode(path));
+      }
+    };
+    final file = File(p.join(root.path, 'entry.json'));
+    await writeCacheFile(file, '{"ok":true}');
+
+    expect(openModes, [0x180]); // 0600 passed to open.
+    expect(sizesBeforeRestriction, [0]);
+    expect(modesBeforeRestriction, [0x180]); // 0600 at creation time.
+    expect(file.readAsStringSync(), '{"ok":true}');
+    expect(_mode(file.path), 0x180); // 0600
+  });
+
+  test(
+    'createCacheFileOwnerOnly only treats EEXIST as an existing path',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'existing.json'))
+        ..writeAsStringSync('keep');
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      var fchmodCalls = 0;
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (_, _, _) => -1,
+        fchmod: (_, _) {
+          fchmodCalls++;
+          return 0;
+        },
+        close: realSyscalls.close,
+        errno: () => 17, // EEXIST on Linux and macOS.
+      );
+
+      expect(await createCacheFileOwnerOnly(file.path), isFalse);
+      expect(fchmodCalls, 0);
+
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (_, _, _) => -1,
+        fchmod: realSyscalls.fchmod,
+        close: realSyscalls.close,
+        errno: () => 13, // EACCES must not be mistaken for EEXIST.
+      );
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'open')
+              .having((error) => error.errorCode, 'errno', 13),
+        ),
+      );
+      expect(file.readAsStringSync(), 'keep');
+    },
+  );
+
+  test(
+    'a failed fchmod removes the newly created file and reports errno',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'fchmod-failure.json'));
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: realSyscalls.open,
+        fchmod: (_, _) => -1,
+        close: realSyscalls.close,
+        errno: () => 13,
+      );
+
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'fchmod')
+              .having((error) => error.errorCode, 'errno', 13),
+        ),
+      );
+      expect(file.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'a failed close removes the newly created file and reports errno',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'close-failure.json'));
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: realSyscalls.open,
+        fchmod: realSyscalls.fchmod,
+        close: (descriptor) {
+          realSyscalls.close(descriptor);
+          return -1;
+        },
+        errno: () => 5,
+      );
+
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'close')
+              .having((error) => error.errorCode, 'errno', 5),
+        ),
+      );
+      expect(file.existsSync(), isFalse);
+    },
+  );
+
+  test('writeCacheFile restricts an existing world-readable file', () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'legacy.json'))
+      ..writeAsStringSync('old');
+    await Process.run('chmod', ['644', file.path]);
+
+    await writeCacheFile(file, 'new');
+
+    expect(file.readAsStringSync(), 'new');
+    expect(_mode(file.path), 0x180);
+  });
+
+  test(
+    'restrictCacheTree sets directories to 0700 and files to 0600',
+    () async {
+      if (!posix) return;
+      final nested = Directory(p.join(root.path, 'account-a', 'bucket'))
+        ..createSync(recursive: true);
+      final file = File(p.join(nested.path, 'envelope.json'))
+        ..writeAsStringSync('{}');
+      await Process.run('chmod', ['755', root.path]);
+      await Process.run('chmod', ['755', nested.path]);
+      await Process.run('chmod', ['644', file.path]);
+
+      await restrictCacheTree(root.path);
+
+      expect(_mode(root.path), 0x1C0); // 0700
+      expect(_mode(nested.path), 0x1C0);
+      expect(_mode(file.path), 0x180);
+    },
+  );
+
+  test('restrictCacheTree never chmods through a symlink', () async {
+    if (!posix) return;
+    final outside = File(p.join(root.path, 'outside.txt'))
+      ..writeAsStringSync('not ours');
+    await Process.run('chmod', ['644', outside.path]);
+    final cacheRoot = Directory(p.join(root.path, 'cache'))..createSync();
+    Link(p.join(cacheRoot.path, 'link.json')).createSync(outside.path);
+
+    await restrictCacheTree(cacheRoot.path);
+
+    expect(_mode(outside.path), 0x1A4); // 0644 untouched
+  });
+
+  test(
+    'a signed-out upgrade restricts existing board and image caches',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
+      final support = Directory(p.join(pathFixtures.path, 'signed-out-support'))
+        ..createSync(recursive: true);
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'signed-out-temporary'),
+      )..createSync(recursive: true);
+      final boardBucket = Directory(
+        p.join(support.path, 'envelope_cache', 'account-a'),
+      )..createSync(recursive: true);
+      final board = File(p.join(boardBucket.path, 'board.json'))
+        ..writeAsStringSync('{"board":"offline"}');
+      final imageHash = List.filled(64, 'd').join();
+      final images = Directory(p.join(support.path, 'planka-images-$imageHash'))
+        ..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('offline image');
+      final index = File(p.join(support.path, 'planka-images-$imageHash.json'))
+        ..writeAsStringSync('[]');
+      final temporaryImages = Directory(
+        p.join(temporary.path, 'planka-images-${List.filled(64, 'f').join()}'),
+      )..createSync();
+      final temporaryImage = File(p.join(temporaryImages.path, 'image.bin'))
+        ..writeAsStringSync('offline image');
+      await Process.run('chmod', ['755', boardBucket.parent.path]);
+      await Process.run('chmod', ['755', boardBucket.path]);
+      await Process.run('chmod', ['644', board.path]);
+      await Process.run('chmod', ['755', images.path]);
+      await Process.run('chmod', ['644', image.path]);
+      await Process.run('chmod', ['644', index.path]);
+      await Process.run('chmod', ['755', temporaryImages.path]);
+      await Process.run('chmod', ['644', temporaryImage.path]);
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      // No account or cache manager is opened during this upgrade preparation.
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(_mode(boardBucket.parent.path), 0x1C0);
+      expect(_mode(boardBucket.path), 0x1C0);
+      expect(_mode(board.path), 0x180);
+      expect(_mode(images.path), 0x1C0);
+      expect(_mode(image.path), 0x180);
+      expect(_mode(index.path), 0x180);
+      expect(_mode(temporaryImages.path), 0x1C0);
+      expect(_mode(temporaryImage.path), 0x180);
+    },
+  );
+
+  test(
+    'startup and first cache access share tree sweeps and board buckets',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
+      final support = Directory(
+        p.join(pathFixtures.path, 'shared-sweep-support'),
+      )..createSync(recursive: true);
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'shared-sweep-temporary'),
+      )..createSync(recursive: true);
+      const account = 'https://planka.example#shared-sweep';
+      final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
+      final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final boardBucket = Directory(p.join(boardRoot.path, bucketName))
+        ..createSync();
+      final board = File(p.join(boardBucket.path, 'board.json'))
+        ..writeAsStringSync('{}');
+      final imageRoot = Directory(
+        p.join(temporary.path, 'planka-images-${List.filled(64, 'a').join()}'),
+      )..createSync();
+      final image = File(p.join(imageRoot.path, 'legacy.bin'))
+        ..writeAsStringSync('legacy image');
+      for (final directory in [boardRoot, boardBucket, imageRoot]) {
+        await Process.run('chmod', ['755', directory.path]);
+      }
+      for (final file in [board, image]) {
+        await Process.run('chmod', ['644', file.path]);
+      }
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final sweepPaths = <String>[];
+      final realSweepObserver = cacheTreeSweepObserver;
+      addTearDown(() => cacheTreeSweepObserver = realSweepObserver);
+      cacheTreeSweepObserver = sweepPaths.add;
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      const sweepMarker = '.cache-permissions-sweep-v1';
+      expect(File(p.join(boardRoot.path, sweepMarker)).existsSync(), isTrue);
+      expect(File(p.join(imageRoot.path, sweepMarker)).existsSync(), isTrue);
+      expect(
+        File(p.join(boardRoot.path, '.prepared-$bucketName')).existsSync(),
+        isTrue,
+      );
+
+      final lifecycle = AccountCacheLifecycle()..register(account);
+      final envelopeCache = EnvelopeCache(
+        directory: support,
+        lifecycle: lifecycle,
+      );
+      await envelopeCache.put(
+        '$account-board',
+        Envelope(item: const {}, items: const [], included: Included(null)),
+      );
+      if (Platform.isMacOS) {
+        final previousIndexStoreFactory = indexStoreFactory;
+        indexStoreFactory = (index) => JsonCacheInfoRepository.withFile(
+          File(index),
+        );
+        addTearDown(() => indexStoreFactory = previousIndexStoreFactory);
+      }
+      final mediaCache = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(mediaCache.dispose);
+      const imageUrl = 'https://planka.example/media/shared-sweep.png';
+      expect(
+        await mediaCache
+            .forAccount(account)
+            .getFileFromCache(
+              plankaImageCacheKey(account, imageUrl),
+              ignoreMemCache: true,
+            ),
+        isNull,
+      );
+
+      expect(File(p.join(boardRoot.path, '.owner-only')).existsSync(), isFalse);
+      expect(File(p.join(imageRoot.path, '.owner-only')).existsSync(), isFalse);
+      expect(sweepPaths.where((path) => path == boardRoot.path), hasLength(1));
+      expect(sweepPaths.where((path) => path == imageRoot.path), hasLength(1));
+      expect(sweepPaths, isNot(contains(boardBucket.path)));
+      expect(_mode(board.path), 0x180);
+      expect(_mode(image.path), 0x180);
+    },
+  );
+
+  test('a cache sweep marker read failure is logged', () async {
+    if (!posix) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final support = Directory(
+      p.join(pathFixtures.path, 'unreadable-sweep-marker'),
+    )..createSync(recursive: true);
+    final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+      ..createSync();
+    final marker = File(p.join(boardRoot.path, '.cache-permissions-sweep-v1'))
+      ..writeAsBytesSync([0xff]);
+    await Process.run('chmod', ['600', marker.path]);
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? support.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    addTearDown(() => debugPrint = realDebugPrint);
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+
+    await prepareDesktopCachePermissionsAtLaunch();
+
+    expect(
+      messages,
+      contains(startsWith('cache permission sweep marker read failed')),
+    );
+  });
+
+  test(
+    'startup continues sweeping independent roots after one root fails',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(p.join(pathFixtures.path, 'partial-sweep'))
+        ..createSync(recursive: true);
+      final failedRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final failedBoard = File(p.join(failedRoot.path, 'board.json'))
+        ..writeAsStringSync('{}');
+      final nextRoot = Directory(
+        p.join(support.path, 'envelope_cache_invalidations'),
+      )..createSync();
+      final nextMarker = File(p.join(nextRoot.path, 'account.json'))
+        ..writeAsStringSync('{}');
+      final imageHash = List.filled(64, 'e').join();
+      final images = Directory(p.join(support.path, 'planka-images-$imageHash'))
+        ..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('image');
+      final index = File(p.join(support.path, 'planka-images-$imageHash.json'))
+        ..writeAsStringSync('[]');
+      for (final directory in [failedRoot, nextRoot, images]) {
+        await Process.run('chmod', ['755', directory.path]);
+      }
+      for (final file in [failedBoard, nextMarker, image, index]) {
+        await Process.run('chmod', ['644', file.path]);
+      }
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(failedRoot.path)) {
+          return ProcessResult(0, 1, '', 'chmod denied');
+        }
+        return realChmod(executable, arguments);
+      };
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(_mode(failedRoot.path), 0x1ED); // The injected chmod failure.
+      expect(_mode(failedBoard.path), 0x1A4);
+      expect(_mode(nextRoot.path), 0x1C0);
+      expect(_mode(nextMarker.path), 0x180);
+      expect(_mode(images.path), 0x1C0);
+      expect(_mode(image.path), 0x180);
+      expect(_mode(index.path), 0x180);
+    },
+  );
+
+  test('a completed root sweep is skipped on the next launch', () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(p.join(pathFixtures.path, 'marked-sweep'))
+        ..createSync(recursive: true);
+      final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final board = File(p.join(boardRoot.path, 'board.json'))
+        ..writeAsStringSync('{}');
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await prepareDesktopCachePermissionsAtLaunch();
+      expect(_mode(board.path), 0x180);
+
+      // Widen a file to make a repeat walk observable after process reset.
+      await Process.run('chmod', ['644', board.path]);
+      resetCachePermissionProcessStateForTesting();
+      var boardChmodAttempts = 0;
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(board.path)) boardChmodAttempts++;
+        return realChmod(executable, arguments);
+      };
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(boardChmodAttempts, 0);
+      expect(_mode(board.path), 0x1A4);
+      await Process.run('chmod', ['600', board.path]);
+  });
+
+  test('restrictCacheFile on a missing path is a no-op', () async {
+    await restrictCacheFile(p.join(root.path, 'missing.json'));
+    expect(File(p.join(root.path, 'missing.json')).existsSync(), isFalse);
+  });
+
+  test(
+    'restrictCacheIndex restricts the index and its SQLite sidecars',
+    () async {
+      if (!posix) return;
+      final index = p.join(root.path, 'planka-images-x.db');
+      final names = ['', '-journal', '-wal', '-shm'];
+      for (final suffix in names) {
+        File('$index$suffix').writeAsStringSync('db');
+        await Process.run('chmod', ['644', '$index$suffix']);
+      }
+
+      await restrictCacheIndex(index);
+
+      for (final suffix in names) {
+        expect(_mode('$index$suffix'), 0x180, reason: suffix); // 0600
+      }
+    },
+  );
+
+  test('restrictCacheIndex skips sidecars that do not exist', () async {
+    final index = p.join(root.path, 'planka-images-y.db');
+    await restrictCacheIndex(index);
+    expect(File(index).existsSync(), isFalse);
+  });
+
+  test('only the shared temporary directories count as shared', () {
+    expect(isSharedTemporaryPath('/tmp'), isTrue);
+    expect(isSharedTemporaryPath('/tmp/planka'), isTrue);
+    expect(isSharedTemporaryPath('/var/tmp/planka'), isTrue);
+    expect(isSharedTemporaryPath('/tmp2/planka'), isFalse);
+    expect(isSharedTemporaryPath('/home/user/.local/share/planka'), isFalse);
+  });
+
+  test(
+    'a shared temporary support directory redirects and logs the path',
+    () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getApplicationSupportDirectory' => '/tmp/planka-redirect-$pid',
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() => cacheFallbackDirectory = realFallback);
+    // Not under the system temporary directory, which is /tmp on Linux.
+    final fallback = Directory(
+      p.join(Directory.current.path, '.dart_tool', 'redirect-fallback-$pid'),
+    );
+    addTearDown(() {
+      if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+    });
+    cacheFallbackDirectory = (appName) async {
+      expect(appName, 'app.planka.planka_app');
+      return fallback;
+    };
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    addTearDown(() => debugPrint = realDebugPrint);
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+
+    final support = await prepareCacheSupportDirectory();
+
+    expect(support.path, fallback.path);
+    expect(messages, contains(contains(fallback.path)));
+    },
+  );
+
+  test('purge includes a previously resolved macOS private fallback', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final realPlatform = cachePlatformName;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      cacheFallbackDirectory = realFallback;
+    });
+    cachePlatformName = () => 'macos';
+    final fallback = Directory(p.join(pathFixtures.path, 'macos-fallback'))
+      ..createSync(recursive: true);
+    cacheFallbackDirectory = (appName) async => fallback;
+
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? p.join(pathFixtures.path, 'shared-root', 'support')
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await resolvePrivateCacheSupportDirectory();
+    final directories = await cacheSupportDirectoriesForPurge();
+
+    expect(
+      directories.map((directory) => p.normalize(directory.path)),
+      contains(p.normalize(fallback.path)),
+    );
+  });
+
+  test(
+    'Linux shared XDG data home is resolved without provider creation',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'xdg-shared-$pid'),
+      )..createSync(recursive: true);
+      final fallback = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'xdg-fallback-$pid'),
+      );
+      addTearDown(() {
+        if (sharedDataHome.existsSync()) {
+          sharedDataHome.deleteSync(recursive: true);
+        }
+        if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      });
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => [sharedDataHome.path];
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      var providerCalls = 0;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          final created = Directory(
+            p.join(sharedDataHome.path, 'app.planka.planka_app'),
+          )..createSync(recursive: true);
+          return created.path;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await cacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(providerCalls, 0);
+      expect(
+        Directory(
+          p.join(sharedDataHome.path, 'app.planka.planka_app'),
+        ).existsSync(),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'a support link under shared XDG storage migrates cached boards to fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(p.join(pathFixtures.path, 'shared-xdg'))
+        ..createSync(recursive: true);
+      final target = Directory(p.join(pathFixtures.path, 'linked-target'))
+        ..createSync();
+      const account = 'https://planka.example#linked-target';
+      const key = '$account-projects';
+      final bucket = 'account-${sha256.convert(utf8.encode(account))}';
+      final keyHash = sha256.convert(utf8.encode(key));
+      final board = File(
+        p.join(target.path, 'envelope_cache', bucket, '$keyHash.json'),
+      )..createSync(recursive: true);
+      board.writeAsStringSync(
+        '{"item":{"id":"board-1","name":"private board"}}',
+      );
+      await Process.run('chmod', ['755', target.path]);
+      await Process.run('chmod', ['644', board.path]);
+      Link(
+        p.join(sharedDataHome.path, 'app.planka.planka_app'),
+      ).createSync(target.path);
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => [sharedDataHome.path];
+      final fallback = Directory(p.join(pathFixtures.path, 'private-fallback'));
+      cacheFallbackDirectory = (appName) async {
+        expect(appName, 'app.planka.planka_app');
+        return fallback;
+      };
+
+      final cache = EnvelopeCache();
+      final offline = await cache.get(key);
+      expect(offline?.item['name'], 'private board');
+      final support = await prepareCacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(board.existsSync(), isFalse);
+      expect(_mode(target.path), 0x1ED); // 0755 remains untouched
+      expect(
+        _mode(p.join(fallback.path, 'envelope_cache', bucket, '$keyHash.json')),
+        0x180,
+      ); // 0600
+    },
+  );
+
+  test(
+    'migration skips a support symlink that resolves to its fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      final home = Directory(p.join(pathFixtures.path, 'symlinked-home'))
+        ..createSync();
+      final dataHome = Directory(
+        p.join(pathFixtures.path, 'group-writable-xdg'),
+      )..createSync();
+      await Process.run('chmod', ['775', dataHome.path]);
+      final fallback = Directory(
+        p.join(home.path, '.cache', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      await Process.run('chmod', ['700', fallback.path]);
+      const account = 'https://planka.example#same-cache-location';
+      final board = File(
+        p.join(
+          fallback.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+          'board.json',
+        ),
+      )..createSync(recursive: true);
+      board.writeAsStringSync('active board');
+      final images = Directory(
+        p.join(fallback.path, 'planka-images-${'a' * 64}'),
+      )..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('active image');
+      final supportLink = Link(p.join(dataHome.path, 'app.planka.planka_app'))
+        ..createSync(fallback.path);
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
+      TestWidgetsFlutterBinding.ensureInitialized();
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var providerCalls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          return supportLink.path;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final location = await resolveCacheSupportLocation();
+
+      expect(await location.matchesPath(fallback.path), isTrue);
+      expect(providerCalls, 0);
+      expect((await location.prepare()).path, fallback.path);
+
+      final relaunched = await resolveCacheSupportLocation();
+      await relaunched.prepare();
+      expect(board.readAsStringSync(), 'active board');
+      expect(image.readAsStringSync(), 'active image');
+    },
+  );
+
+  test(
+    'a writable XDG data home outside temporary roots selects a private fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final sharedDataHome = Directory(
+        p.join(pathFixtures.path, 'world-writable-xdg'),
+      )..createSync();
+      await Process.run('chmod', ['777', sharedDataHome.path]);
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        cacheSharedTemporaryRoots = realRoots;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      cacheSharedTemporaryRoots = () => ['/tmp', '/var/tmp'];
+      final fallback = Directory(p.join(pathFixtures.path, 'private-fallback'));
+      cacheFallbackDirectory = (appName) async => fallback;
+      var providerCalls = 0;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          providerCalls++;
+          return p.join(sharedDataHome.path, 'app.planka.planka_app');
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await prepareCacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      expect(providerCalls, 0);
+    },
+  );
+
+  test('a fallback below a writable parent is refused', () async {
+    if (!Platform.isLinux) return;
+    final sharedDataHome = Directory(p.join(pathFixtures.path, 'shared-xdg'))
+      ..createSync(recursive: true);
+    await Process.run('chmod', ['777', sharedDataHome.path]);
+    final writableHome = Directory(p.join(pathFixtures.path, 'writable-home'))
+      ..createSync();
+    await Process.run('chmod', ['777', writableHome.path]);
+    final realPlatform = cachePlatformName;
+    final realDataHome = linuxXdgDataHomePath;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      linuxXdgDataHomePath = realDataHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    cachePlatformName = () => 'linux';
+    linuxXdgDataHomePath = () => sharedDataHome.path;
+    cacheFallbackDirectory = (appName) async =>
+        Directory(p.join(writableHome.path, appName));
+
+    await expectLater(
+      resolveCacheSupportLocation(),
+      throwsA(isA<CachePermissionException>()),
+    );
+  });
+
+  test('legacy board purge logs every failed entry', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const account = 'https://planka.example#board-purge-logging';
+    final support = Directory(
+      p.join(
+        pathFixtures.path,
+        'shared-root',
+        'token=legacysecret',
+        'board-purge-support',
+      ),
+    )..createSync(recursive: true);
+    final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+      ..createSync();
+    final bucket = Directory(
+      p.join(boardRoot.path, 'account-${sha256.convert(utf8.encode(account))}'),
+    )..createSync();
+    final legacyKey = '$account-projects';
+    final encodedKey = base64Url.encode(utf8.encode(legacyKey));
+    final legacyFile = File(p.join(boardRoot.path, '$encodedKey.json'))
+      ..writeAsStringSync('{}');
+    final malformedFile = File(p.join(boardRoot.path, 'invalid-!name.json'))
+      ..writeAsStringSync('{}');
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'linux';
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? support.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await resolveCacheSupportLocation();
+
+    final realDelete = legacySharedCacheEntryDelete;
+    addTearDown(() => legacySharedCacheEntryDelete = realDelete);
+    legacySharedCacheEntryDelete = (path) async {
+      if (p.equals(path, bucket.path) || p.equals(path, legacyFile.path)) {
+        throw FileSystemException('delete denied', path);
+      }
+      await realDelete(path);
+    };
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() => debugPrint = realDebugPrint);
+
+    await expectLater(
+      purgeLegacyBoardCache(account),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    final failures = messages.where(
+      (message) => message.startsWith('legacy board cache entry not removed'),
+    );
+    expect(failures, hasLength(2));
+    expect(failures.join('\n'), contains('[REDACTED]'));
+    expect(failures.join('\n'), isNot(contains('legacysecret')));
+    expect(failures.toSet(), hasLength(2));
+    expect(
+      messages,
+      contains(contains('legacy board cache filename could not be decoded')),
+    );
+    expect(messages.join('\n'), contains(p.basename(malformedFile.path)));
+  });
+
+  test(
+    'purging accounts skips a missing fallback under writable .cache',
+    () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final home = Directory(p.join(pathFixtures.path, 'writable-cache-home'))
+      ..createSync();
+    final cacheHome = Directory(p.join(home.path, '.cache'))..createSync();
+    await Process.run('chmod', ['775', cacheHome.path]);
+    final dataHome = Directory(p.join(pathFixtures.path, 'private-xdg'))
+      ..createSync();
+    await Process.run('chmod', ['755', dataHome.path]);
+    final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'));
+
+    final realPlatform = cachePlatformName;
+    final realDataHome = linuxXdgDataHomePath;
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      linuxXdgDataHomePath = realDataHome;
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    cachePlatformName = () => 'linux';
+    linuxXdgDataHomePath = () => dataHome.path;
+    homeDirectory = () => home.path;
+    cacheFallbackDirectory = defaultFallbackDirectory;
+    resetCachePermissionProcessStateForTesting();
+
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? support.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final cache = EnvelopeCache();
+    await expectLater(cache.purgeAccount('account-removal'), completes);
+    await expectLater(purgeLegacyBoardCache('account-removal'), completes);
+    final images = AccountImageCacheManager();
+    await expectLater(images.purgeAccount('account-removal'), completes);
+    await images.dispose();
+    },
+  );
+
+  test('group-writable support uses the default fallback', () async {
+    if (!Platform.isLinux) return;
+    final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))
+      ..createSync();
+    await Process.run('chmod', ['755', home.path]);
+    final dataHome = Directory(p.join(home.path, '.local', 'share'))
+      ..createSync(recursive: true);
+    await Process.run('chmod', ['775', dataHome.path]);
+    final realPlatform = cachePlatformName;
+    final realDataHome = linuxXdgDataHomePath;
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      cachePlatformName = realPlatform;
+      linuxXdgDataHomePath = realDataHome;
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    TestWidgetsFlutterBinding.ensureInitialized();
+    cachePlatformName = () => 'linux';
+    linuxXdgDataHomePath = () => dataHome.path;
+    homeDirectory = () => home.path;
+    cacheFallbackDirectory = defaultFallbackDirectory;
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var providerCalls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getApplicationSupportDirectory') {
+        providerCalls++;
+        return p.join(dataHome.path, 'app.planka.planka_app');
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final location = await resolveCacheSupportLocation();
+
+    final fallbackPath = p.join(home.path, '.cache', 'app.planka.planka_app');
+    expect(await location.matchesPath(fallbackPath), isTrue);
+    expect(providerCalls, 0);
+  });
+
+  test('a platform without owner-only caches writes without chmod', () async {
+    final realPlatform = cachePlatformName;
+    addTearDown(() => cachePlatformName = realPlatform);
+    cachePlatformName = () => 'ios';
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    var chmods = 0;
+    chmodProcess = (executable, arguments) async {
+      chmods++;
+      return ProcessResult(0, 1, '', 'unexpected chmod');
+    };
+    final file = File(p.join(root.path, 'entry.json'));
+
+    await writeCacheFile(file, '{"ok":true}');
+
+    expect(file.readAsStringSync(), '{"ok":true}');
+    expect(chmods, 0);
+  });
+
+  test('the fallback directory is under HOME', () async {
+    // Not under the system temporary directory, which is shared on Linux.
+    final home = p.join(Directory.current.path, '.dart_tool', 'home-$pid');
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    homeDirectory = () => home;
+    cacheFallbackDirectory = defaultFallbackDirectory;
+
+    final fallback = await cacheFallbackDirectory('planka');
+
+    final expectedPath = cachePlatformName() == 'linux'
+        ? p.join(home, '.cache', 'planka')
+        : p.join(home, '.local', 'share', 'planka');
+    expect(fallback.path, expectedPath);
+  });
+
+  test('the fallback fails without a home directory', () async {
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    homeDirectory = () => null;
+    cacheFallbackDirectory = defaultFallbackDirectory;
+
+    await expectLater(
+      resolvePrivateCacheSupportDirectory(appName: 'planka'),
+      throwsA(isA<CachePermissionException>()),
+    );
+  });
+
+  test(
+    'the fallback fails when HOME is in a shared temporary directory',
+    () async {
+    final realHome = homeDirectory;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      homeDirectory = realHome;
+      cacheFallbackDirectory = realFallback;
+    });
+    homeDirectory = () => '/tmp/planka-home-$pid';
+    cacheFallbackDirectory = defaultFallbackDirectory;
+
+    await expectLater(
+      resolvePrivateCacheSupportDirectory(appName: 'planka'),
+      throwsA(isA<CachePermissionException>()),
+    );
+    },
+  );
+
+  test('a denied chmod publishes no new marker', () async {
+    if (!posix) return;
+    _forceTemporaryMode(0x1A4);
+    final marker = File(p.join(root.path, '.owner-only'));
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    await expectLater(
+      writeCacheFile(marker, ''),
+      throwsA(isA<CachePermissionException>()),
+    );
+
+    expect(marker.existsSync(), isFalse);
+    expect(root.listSync().whereType<File>(), isEmpty);
+  });
+
+  test(
+    'a temporary file that disappears during chmod is not published',
+    () async {
+      if (!posix) return;
+      _forceTemporaryMode(0x1A4);
+      final target = File(p.join(root.path, 'vanishing-marker'));
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async {
+        File(arguments.last).deleteSync();
+        return ProcessResult(0, 1, '', 'chmod: No such file or directory');
+      };
+
+      await expectLater(
+        writeCacheFile(target, 'x'),
+        throwsA(isA<CachePermissionException>()),
+      );
+
+      expect(target.existsSync(), isFalse);
+      expect(root.listSync().whereType<File>(), isEmpty);
+    },
+  );
+
+  test(
+    'a failed chmod names the path, the mode and the redacted stderr',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'named.json'))
+        ..writeAsStringSync('{}');
+      await Process.run('chmod', ['644', file.path]);
+      final realChmod = chmodProcess;
+      addTearDown(() => chmodProcess = realChmod);
+      chmodProcess = (executable, arguments) async => ProcessResult(
+        0,
+        1,
+        '',
+        'chmod: ${file.path}: Operation not permitted token=s3cretvalue',
+      );
+
+      await expectLater(
+        restrictCacheFile(file.path),
+        throwsA(
+          isA<CachePermissionException>()
+              .having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains(file.path),
+              contains('600'),
+              contains('Operation not permitted'),
+              isNot(contains('s3cretvalue')),
+            ),
+              )
+              .having(
+            (e) => e.cause?.errorType,
+            'cause type',
+            'ProcessException',
+              )
+              .having(
+            (e) => e.cause?.message,
+            'cause message',
+            isNot(contains('s3cretvalue')),
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'a file removed before its chmod does not fail the restriction',
+    () async {
+    if (!posix) return;
+    final file = File(p.join(root.path, 'vanishing.json'))
+      ..writeAsStringSync('{}');
+    await Process.run('chmod', ['644', file.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      file.deleteSync();
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(restrictCacheFile(file.path), completes);
+    expect(file.existsSync(), isFalse);
+    },
+  );
+
+  test('a failed cleanup does not replace the chmod error', () async {
+    if (!posix) return;
+    _forceTemporaryMode(0x1A4);
+    final target = File(p.join(root.path, 'unrestricted.json'));
+    final realChmod = chmodProcess;
+    final realDelete = temporaryFileDelete;
+    addTearDown(() {
+      chmodProcess = realChmod;
+      temporaryFileDelete = realDelete;
+    });
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+    temporaryFileDelete = (file) async {
+      throw const FileSystemException('delete denied');
+    };
+
+    await expectLater(
+      writeCacheFile(target, 'new'),
+      throwsA(
+        isA<CachePermissionException>().having(
+          (error) => error.message,
+          'message',
+          contains('could not be restricted'),
+        ),
+      ),
+    );
+
+    expect(target.existsSync(), isFalse);
+    // The temporary sibling survives, but it must hold no board contents.
+    final leftovers = root.listSync().whereType<File>().toList();
+    expect(leftovers, isNotEmpty);
+    for (final leftover in leftovers) {
+      expect(leftover.readAsBytesSync(), isEmpty, reason: leftover.path);
+    }
+  });
+
+  test('a failed chmod is an error and leaves the write undone', () async {
+    if (!posix) return;
+    _forceTemporaryMode(0x1A4);
+    final file = File(p.join(root.path, 'unrestricted.json'))
+      ..writeAsStringSync('old');
+    await Process.run('chmod', ['644', file.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async =>
+        ProcessResult(0, 1, '', 'chmod: Operation not permitted');
+
+    await expectLater(
+      writeCacheFile(file, 'new'),
+      throwsA(isA<CachePermissionException>()),
+    );
+
+    expect(file.readAsStringSync(), 'old');
+    expect(_mode(file.path), 0x1A4); // 0644 still, nothing was restricted
+  });
+
+  test(
+    'a batch chmod that loses one file still restricts the others',
+    () async {
+    if (!posix) return;
+      final gone = File(p.join(root.path, 'gone.json'))
+        ..writeAsStringSync('{}');
+      final kept = File(p.join(root.path, 'kept.json'))
+        ..writeAsStringSync('{}');
+    await Process.run('chmod', ['644', gone.path, kept.path]);
+    final realChmod = chmodProcess;
+    addTearDown(() => chmodProcess = realChmod);
+    chmodProcess = (executable, arguments) async {
+      if (gone.existsSync()) gone.deleteSync();
+      return realChmod(executable, arguments);
+    };
+
+    await expectLater(restrictCacheTree(root.path), completes);
+    expect(_mode(kept.path), 0x180);
+    },
+  );
+
+  group('symbolic links in the cache location', () {
+    // The test root is under the shared temporary directory on Linux, so the
+    // negative cases live under the project instead.
+    late Directory privateRoot;
+
+    setUp(() {
+      privateRoot = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-links-$pid'),
+      )..createSync(recursive: true);
+    });
+
+    tearDown(() => privateRoot.deleteSync(recursive: true));
+
+    test('a symlinked ancestor into shared storage counts as shared', () async {
+      if (!posix) return;
+      Link(p.join(privateRoot.path, 'share')).createSync('/tmp');
+
+      expect(
+        await isSharedTemporaryLocation(
+          p.join(privateRoot.path, 'share', 'planka'),
+        ),
+        isTrue,
+      );
+      expect(
+        await isSharedTemporaryLocation(
+          p.join(privateRoot.path, 'private', 'planka'),
+        ),
+        isFalse,
+      );
+    });
+
+    test('a link that cannot be resolved is refused, not trusted', () async {
+      if (!posix) return;
+      Link(
+        p.join(privateRoot.path, 'dangling'),
+      ).createSync(p.join(privateRoot.path, 'missing-target'));
+
+      await expectLater(
+        isSharedTemporaryLocation(p.join(privateRoot.path, 'dangling', 'x')),
+        throwsA(
+          isA<CachePermissionException>()
+              .having(
+                (error) => error.cause?.errorType,
+                'cause type',
+                anyOf('PathNotFoundException', 'FileSystemException'),
+              )
+              .having(
+                (error) => error.cause?.stackTrace,
+                'cause stack',
+                isNotNull,
+              ),
+        ),
+      );
+    });
+
+    test(
+      'a fallback reached through a symlinked ancestor is refused',
+      () async {
+      if (!posix) return;
+      final home = Directory(p.join(privateRoot.path, 'home'))..createSync();
+      final privateCacheParent = cachePlatformName() == 'linux'
+          ? '.cache'
+          : '.local';
+      Link(p.join(home.path, privateCacheParent)).createSync('/tmp');
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = defaultFallbackDirectory;
+
+      await expectLater(
+        resolvePrivateCacheSupportDirectory(appName: 'planka'),
+        throwsA(isA<CachePermissionException>()),
+      );
+      },
+    );
+
+    test(
+      'a support directory reached through a symlink into /tmp redirects',
+      () async {
+      if (!posix) return;
+      Link(p.join(privateRoot.path, 'share')).createSync('/tmp');
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => p.join(
+            privateRoot.path,
+            'share',
+            'planka-link-$pid',
+          ),
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      final fallback = Directory(p.join(privateRoot.path, 'fallback'));
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      final support = await cacheSupportDirectory();
+
+      expect(support.path, fallback.path);
+      },
+    );
+
+    test(
+      'a private linked support directory resolves before restriction',
+      () async {
+      if (!posix) return;
+      final target = Directory(p.join(privateRoot.path, 'support-target'))
+        ..createSync();
+      final supportLink = Link(p.join(privateRoot.path, 'support-link'))
+        ..createSync(target.path);
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => supportLink.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final support = await cacheSupportDirectory();
+      await restrictCacheDirectory(support.path);
+
+      expect(support.path, target.path);
+      expect(_mode(target.path), 0x1C0);
+      },
+    );
+  });
+
+  group('upgrading a cache left in shared storage', () {
+    late Directory privateRoot;
+    late Directory shared;
+
+    setUp(() {
+      privateRoot = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-upgrade-$pid'),
+      )..createSync(recursive: true);
+      shared = Directory('/tmp/planka-upgrade-$pid')..createSync();
+    });
+
+    tearDown(() {
+      if (shared.existsSync()) shared.deleteSync(recursive: true);
+      privateRoot.deleteSync(recursive: true);
+    });
+
+    test('current board and image caches move to private storage', () async {
+      if (!posix) return;
+      // Default-mode files written by an earlier build.
+      final bucket = Directory(
+        p.join(shared.path, 'envelope_cache', 'account-a'),
+      )..createSync(recursive: true);
+      final board = File(p.join(bucket.path, 'board.json'))
+        ..writeAsStringSync('{"board":"kept"}');
+      await Process.run('chmod', ['644', board.path]);
+      final failed = Directory(
+        p.join(shared.path, 'envelope_cache_fail_closed', 'account-a'),
+      )..createSync(recursive: true);
+      File(p.join(failed.path, 'x.failed')).writeAsStringSync('');
+      final imageHash = List.filled(64, 'a').join();
+      final index = File(p.join(shared.path, 'planka-images-$imageHash.json'))
+        ..writeAsStringSync('[]');
+      final databaseSidecar = File(
+        p.join(shared.path, 'planka-images-$imageHash.db-wal'),
+      )..writeAsStringSync('sidecar');
+      final images = Directory(p.join(shared.path, 'planka-images-$imageHash'))
+        ..createSync();
+      File(p.join(images.path, 'image.bin')).writeAsStringSync('img');
+      final archive = Directory(p.join(shared.path, 'planka-images-archive'))
+        ..createSync();
+      final invalidImageIndex = File(
+        p.join(shared.path, 'planka-images-not-a-hash.json'),
+      )..writeAsStringSync('keep');
+      // A link planted in the shared bucket must never be followed.
+      final outside = File(p.join(privateRoot.path, 'outside.txt'))
+        ..writeAsStringSync('not ours');
+      Link(p.join(bucket.path, 'planted')).createSync(outside.path);
+      final unrelatedLink = Link(p.join(shared.path, 'unrelated-link'))
+        ..createSync(outside.path);
+
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => shared.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      final fallback = Directory(p.join(privateRoot.path, 'private'));
+      cacheFallbackDirectory = (appName) async => fallback;
+
+      // The path is returned only after one-time migration has prepared it.
+      final support = await cacheSupportDirectory();
+      expect(support.path, fallback.path);
+
+      final moved = File(
+        p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
+      );
+      expect(moved.readAsStringSync(), '{"board":"kept"}');
+      expect(_mode(moved.path), 0x180);
+      expect(_mode(moved.parent.path), 0x1C0);
+      expect(
+        File(
+          p.join(
+            support.path,
+            'envelope_cache_fail_closed',
+            'account-a',
+            'x.failed',
+          ),
+        ).existsSync(),
+        isTrue,
+      );
+      expect(bucket.existsSync(), isFalse);
+      final movedIndex = File(p.join(fallback.path, p.basename(index.path)));
+      final movedSidecar = File(
+        p.join(fallback.path, p.basename(databaseSidecar.path)),
+      );
+      final movedImages = Directory(
+        p.join(fallback.path, p.basename(images.path)),
+      );
+      final movedImage = File(p.join(movedImages.path, 'image.bin'));
+      expect(movedIndex.readAsStringSync(), '[]');
+      expect(movedSidecar.readAsStringSync(), 'sidecar');
+      expect(movedImage.readAsStringSync(), 'img');
+      expect(_mode(movedIndex.path), 0x180);
+      expect(_mode(movedSidecar.path), 0x180);
+      expect(_mode(movedImages.path), 0x1C0);
+      expect(_mode(movedImage.path), 0x180);
+      expect(index.existsSync(), isFalse);
+      expect(databaseSidecar.existsSync(), isFalse);
+      expect(images.existsSync(), isFalse);
+      expect(archive.existsSync(), isTrue);
+      expect(invalidImageIndex.readAsStringSync(), 'keep');
+      expect(
+        FileSystemEntity.typeSync(unrelatedLink.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
+      expect(
+        FileSystemEntity.typeSync(
+          p.join(bucket.path, 'planted'),
+          followLinks: false,
+        ),
+        FileSystemEntityType.notFound,
+      );
+      expect(outside.readAsStringSync(), 'not ours');
+    });
+
+    test(
+      'shared cache migration batches ownership checks for board files',
+      () async {
+        if (!posix) return;
+        const fileCount = 130;
+        final bucket = Directory(
+          p.join(shared.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        for (var index = 0; index < fileCount; index++) {
+          File(
+            p.join(bucket.path, 'board-$index.json'),
+          ).writeAsStringSync('{}');
+        }
+
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => shared.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(p.join(privateRoot.path, 'private-batched'));
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        final realOwnershipProcess = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+        const uid = '12345';
+        final statBatchSizes = <int>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') return ProcessResult(0, 0, uid, '');
+          final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+          final pathCount = arguments.length - firstPathArgument;
+          statBatchSizes.add(pathCount);
+          return ProcessResult(
+            0,
+            0,
+            List.filled(pathCount, uid).join('\n'),
+            '',
+          );
+        };
+
+        await prepareCacheSupportDirectory();
+
+        expect(statBatchSizes, [1, 1, 64, 64, 2, 1, 1, 1, 64, 64, 2]);
+        expect(
+          Directory(
+            p.join(fallback.path, 'envelope_cache', 'account-a'),
+          ).listSync().whereType<File>(),
+          hasLength(fileCount),
+        );
+        expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'shared board migration leaves a foreign-owned root untouched',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final supportSource = Directory(
+          p.join(shared.path, 'foreign-board-source'),
+        )..createSync();
+        final boardRoot = Directory(
+          p.join(supportSource.path, 'envelope_cache'),
+        )..createSync();
+        final board = File(p.join(boardRoot.path, 'account-a', 'board.json'))
+          ..createSync(recursive: true);
+        board.writeAsStringSync('offline');
+        final resolvedBoardRoot = await resolveCacheLocationPath(
+          boardRoot.path,
+        );
+
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-foreign-board'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? supportSource.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final realOwnership = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnership);
+        final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+        final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+        final checkedPaths = <String>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') {
+            return ProcessResult(0, 0, '$uid\n', '');
+          }
+          if (executable == 'stat') {
+            final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+            final paths = arguments.skip(firstPathArgument).toList();
+            checkedPaths.addAll(paths);
+            return ProcessResult(
+              0,
+              0,
+              paths
+                  .map(
+                    (path) =>
+                        p.equals(path, resolvedBoardRoot) ? foreignUid : uid,
+                  )
+                  .join('\n'),
+              '',
+            );
+          }
+          return realOwnership(executable, arguments);
+        };
+
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = realDebugPrint);
+
+        await expectLater(
+          prepareCacheSupportDirectory(),
+          throwsA(isA<CachePermissionException>()),
+        );
+
+        expect(checkedPaths, [resolvedBoardRoot]);
+        expect(board.readAsStringSync(), 'offline');
+        expect(
+          File(
+            p.join(fallback.path, 'envelope_cache', 'account-a', 'board.json'),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(
+          messages.any(
+            (message) =>
+                message.contains('directory is not owned by the current user'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'fallback retries board migration after support becomes private',
+      () async {
+        if (!Platform.isLinux) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final dataHome = Directory(linuxXdgDataHomePath()!)
+          ..createSync(recursive: true);
+        await Process.run('chmod', ['755', dataHome.path]);
+        final support = Directory(
+          p.join(dataHome.path, 'app.planka.planka_app'),
+        )..createSync();
+        const account = 'https://planka.example#retry-after-restart';
+        const key = '$account-projects';
+        final seed = EnvelopeCache(directory: support);
+        await seed.put(
+          key,
+          Envelope.parse({
+            'item': {'id': 'board-1', 'name': 'offline recovered'},
+          }),
+        );
+        final boardRoot = Directory(p.join(support.path, 'envelope_cache'));
+        final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
+        final bucket = Directory(p.join(boardRoot.path, bucketName));
+        final board = File(
+          p.join(bucket.path, '${sha256.convert(utf8.encode(key))}.json'),
+        );
+        await Process.run('chmod', ['755', support.path]);
+        await Process.run('chmod', ['755', boardRoot.path]);
+        await Process.run('chmod', ['755', bucket.path]);
+        await Process.run('chmod', ['644', board.path]);
+
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? support.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final fallback = Directory(
+          p.join(privateRoot.path, 'retry-after-restart-fallback'),
+        );
+        final realFallback = cacheFallbackDirectory;
+        cacheFallbackDirectory = (appName) async => fallback;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+
+        final realOwnership = cacheOwnershipProcess;
+        final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+        final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+        var rejectBoardOwnership = true;
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') {
+            return ProcessResult(0, 0, '$uid\n', '');
+          }
+          if (executable == 'stat' && rejectBoardOwnership) {
+            final paths = arguments.skip(3).toList();
+            return ProcessResult(
+              0,
+              0,
+              paths
+                  .map(
+                    (path) => p.equals(path, boardRoot.path) ? foreignUid : uid,
+                  )
+                  .join('\n'),
+              '',
+            );
+          }
+          return realOwnership(executable, arguments);
+        };
+        addTearDown(() => cacheOwnershipProcess = realOwnership);
+
+        await Process.run('chmod', ['775', dataHome.path]);
+        await expectLater(
+          prepareCacheSupportDirectory(),
+          throwsA(isA<CachePermissionException>()),
+        );
+        expect(fallback.existsSync(), isTrue);
+        expect(
+          File(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              bucketName,
+              board.uri.pathSegments.last,
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+
+        await Process.run('chmod', ['755', dataHome.path]);
+        rejectBoardOwnership = false;
+        resetCachePermissionProcessStateForTesting();
+
+        final recovered = await EnvelopeCache().get(key);
+
+        expect(recovered?.item['name'], 'offline recovered');
+        expect(boardRoot.existsSync(), isFalse);
+        expect(
+          File(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              bucketName,
+              board.uri.pathSegments.last,
+          ),
+          ).existsSync(),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'a mismatched destination marker keeps the board unreadable',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const account = 'https://planka.example#destination-marker-mismatch';
+        final key = '$account-projects';
+        final source = Directory(
+          p.join(shared.path, 'destination-marker-mismatch'),
+        )..createSync();
+        final accountBucket = 'account-${sha256.convert(utf8.encode(account))}';
+        final keyHash = sha256.convert(utf8.encode(key));
+        final board = File(
+          p.join(source.path, 'envelope_cache', accountBucket, '$keyHash.json'),
+        )..createSync(recursive: true);
+        board.writeAsStringSync(
+          '{"item":{"id":"board-1","name":"stale board"}}',
+        );
+        final markerRoot = Directory(
+          p.join(source.path, 'envelope_cache_delete_intents'),
+        );
+        final sharedMarker = File(
+          p.join(markerRoot.path, accountBucket, '$keyHash.pending'),
+        )..createSync(recursive: true);
+        sharedMarker.writeAsStringSync('pending');
+
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-marker-mismatch'),
+        );
+        final destinationMarker = File(
+          p.join(
+            fallback.path,
+            'envelope_cache_delete_intents',
+            accountBucket,
+            '$keyHash.pending',
+          ),
+        )..createSync(recursive: true);
+        destinationMarker.writeAsStringSync('different destination data');
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? source.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final previousDebugPrint = debugPrint;
+        final messages = <String>[];
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = previousDebugPrint);
+
+        final reader = EnvelopeCache();
+        expect(await reader.get(key), isNull);
+
+        expect(sharedMarker.existsSync(), isTrue);
+        expect(board.existsSync(), isTrue);
+        expect(
+          File(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              accountBucket,
+              '$keyHash.json',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(
+          messages.any(
+            (message) =>
+                message.contains(source.path) &&
+                message.contains(sharedMarker.path) &&
+                message.contains('destination contents differ'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'a leaf symlink into shared storage migrates legacy board data',
+      () async {
+        if (!posix) return;
+        final linkedSupport = Directory(p.join(shared.path, 'linked-support'))
+          ..createSync();
+        final bucket = Directory(
+          p.join(linkedSupport.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        File(
+          p.join(bucket.path, 'board.json'),
+        ).writeAsStringSync('{"board":"kept"}');
+        final supportLink = Link(p.join(privateRoot.path, 'support-link'))
+          ..createSync(linkedSupport.path);
+
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => supportLink.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(p.join(privateRoot.path, 'private'));
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        final support = await prepareCacheSupportDirectory();
+
+        final moved = File(
+          p.join(support.path, 'envelope_cache', 'account-a', 'board.json'),
+        );
+        expect(support.path, fallback.path);
+        expect(moved.readAsStringSync(), '{"board":"kept"}');
+        expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'an executable-named legacy directory keeps one fallback after relaunch',
+      () async {
+        if (!Platform.isLinux) return;
+        final realPlatform = cachePlatformName;
+        final realDataHome = linuxXdgDataHomePath;
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() {
+          cachePlatformName = realPlatform;
+          linuxXdgDataHomePath = realDataHome;
+          cacheFallbackDirectory = realFallback;
+        });
+        cachePlatformName = () => 'linux';
+        linuxXdgDataHomePath = () => shared.path;
+        final executableName = p.basenameWithoutExtension(
+          Platform.resolvedExecutable,
+        );
+        final legacy = Directory(p.join(shared.path, executableName))
+          ..createSync();
+        final oldBoard = Directory(
+          p.join(legacy.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        File(p.join(oldBoard.path, 'board.json')).writeAsStringSync('offline');
+        final fallbackNames = <String>[];
+        cacheFallbackDirectory = (appName) async {
+          fallbackNames.add(appName);
+          return Directory(p.join(privateRoot.path, 'fallback', appName));
+        };
+
+        final first = await prepareCacheSupportDirectory();
+        final expected = p.join(
+          privateRoot.path,
+          'fallback',
+          'app.planka.planka_app',
+        );
+        expect(first.path, expected);
+        expect(
+          File(
+            p.join(first.path, 'envelope_cache', 'account-a', 'board.json'),
+          ).readAsStringSync(),
+          'offline',
+        );
+
+        legacy.deleteSync(recursive: true);
+        final second = await prepareCacheSupportDirectory();
+
+        expect(second.path, expected);
+        expect(fallbackNames, [
+          'app.planka.planka_app',
+          'app.planka.planka_app',
+        ]);
+      },
+    );
+
+    test(
+      'support migration leaves a foreign-owned image namespace untouched',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final supportSource = Directory(
+          p.join(shared.path, 'foreign-image-source'),
+        )..createSync();
+        final imageHash = List.filled(64, 'c').join();
+        final images = Directory(
+          p.join(supportSource.path, 'planka-images-$imageHash'),
+        )..createSync();
+        final image = File(p.join(images.path, 'image.bin'))
+          ..writeAsStringSync('keep');
+        final resolvedImagesPath = await resolveCacheLocationPath(images.path);
+
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-foreign-image'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? supportSource.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final realOwnership = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnership);
+        final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+        final foreignUid = int.parse(uid) == 0 ? '1' : '0';
+        final checkedPaths = <String>[];
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') {
+            return ProcessResult(0, 0, '$uid\n', '');
+          }
+          if (executable == 'stat') {
+            final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+            final paths = arguments.skip(firstPathArgument).toList();
+            checkedPaths.addAll(paths);
+            return ProcessResult(
+              0,
+              0,
+              paths
+                  .map(
+                    (path) =>
+                        p.equals(path, resolvedImagesPath) ? foreignUid : uid,
+                  )
+                  .join('\n'),
+              '',
+            );
+          }
+          return realOwnership(executable, arguments);
+        };
+
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        addTearDown(() => debugPrint = realDebugPrint);
+
+        final resolved = await prepareCacheSupportDirectory();
+
+        expect(resolved.path, fallback.path);
+        expect(images.existsSync(), isTrue);
+        expect(image.readAsStringSync(), 'keep');
+        expect(checkedPaths, [resolvedImagesPath]);
+        expect(
+          messages.any(
+            (message) =>
+                message.contains('directory is not owned by the current user'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'an image index that cannot be removed does not block offline board reads or account removal',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const account = 'https://planka.example#image-index-migration';
+        const key = '$account-projects';
+        final supportSource = Directory(
+          p.join(shared.path, 'image-index-failure-source'),
+        )..createSync();
+        final seed = EnvelopeCache(directory: supportSource);
+        await seed.put(
+          key,
+          Envelope.parse({
+            'item': {'id': 'board-1', 'name': 'offline board'},
+          }),
+        );
+        expect((await seed.get(key))?.item['name'], 'offline board');
+        final imageHash = List.filled(64, 'b').join();
+        final imageIndex = File(
+          p.join(supportSource.path, 'planka-images-$imageHash.json'),
+        )..writeAsStringSync('[]');
+        final realDelete = legacySharedCacheEntryDelete;
+        addTearDown(() => legacySharedCacheEntryDelete = realDelete);
+        legacySharedCacheEntryDelete = (path) async {
+          if (p.equals(
+            await File(path).resolveSymbolicLinks(),
+            await imageIndex.resolveSymbolicLinks(),
+          )) {
+            throw FileSystemException('delete denied', path);
+          }
+          await realDelete(path);
+        };
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(
+          p.join(privateRoot.path, 'private-image-index'),
+        );
+        cacheFallbackDirectory = (appName) async => fallback;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return switch (call.method) {
+            'getApplicationSupportDirectory' => supportSource.path,
+            _ => null,
+          };
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final messages = <String>[];
+        final realDebugPrint = debugPrint;
+        addTearDown(() => debugPrint = realDebugPrint);
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) messages.add(message);
+        };
+        final cache = EnvelopeCache();
+
+        final offline = await cache.get(key);
+
+        expect(offline?.item['name'], 'offline board');
+        expect(imageIndex.existsSync(), isTrue);
+        final migratedImageIndex = File(
+          p.join(fallback.path, p.basename(imageIndex.path)),
+        );
+        expect(migratedImageIndex.readAsStringSync(), '[]');
+        expect(_mode(migratedImageIndex.path), 0x180);
+        expect(
+          messages,
+          contains(startsWith('legacy image cache entry not removed')),
+        );
+
+        await cache.purgeAccount(account);
+
+        expect(
+          Directory(
+            p.join(
+              fallback.path,
+              'envelope_cache',
+              'account-${sha256.convert(utf8.encode(account))}',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+        expect(imageIndex.existsSync(), isTrue);
+        expect(migratedImageIndex.existsSync(), isTrue);
+      },
+    );
+
+    for (final failedCommand in ['id', 'stat']) {
+      test(
+        'a failed $failedCommand ownership check stays failed for the process',
+        () async {
+          if (!posix) return;
+          final source = Directory(
+            p.join(shared.path, 'support-$failedCommand'),
+          )..createSync();
+          final bucket = Directory(
+            p.join(source.path, 'envelope_cache', 'account-a'),
+          )..createSync(recursive: true);
+          File(p.join(bucket.path, 'board.json')).writeAsStringSync('board');
+          TestWidgetsFlutterBinding.ensureInitialized();
+          const channel = MethodChannel('plugins.flutter.io/path_provider');
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            return switch (call.method) {
+              'getApplicationSupportDirectory' => source.path,
+              _ => null,
+            };
+          });
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+          final realFallback = cacheFallbackDirectory;
+          addTearDown(() => cacheFallbackDirectory = realFallback);
+          final fallback = Directory(
+            p.join(privateRoot.path, 'private-$failedCommand'),
+          );
+          cacheFallbackDirectory = (appName) async => fallback;
+          final realOwnershipProcess = cacheOwnershipProcess;
+          addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+          final uid = (await Process.run('id', ['-u'])).stdout as String;
+          var ownershipCalls = 0;
+          cacheOwnershipProcess = (executable, arguments) async {
+            ownershipCalls++;
+            if (executable == 'id' && failedCommand == 'id') {
+              return ProcessResult(0, 1, '', 'id denied');
+            }
+            if (executable == 'id') return ProcessResult(0, 0, uid, '');
+            return ProcessResult(0, 1, '', 'stat denied');
+          };
+          final messages = <String>[];
+          final realDebugPrint = debugPrint;
+          addTearDown(() => debugPrint = realDebugPrint);
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) messages.add(message);
+          };
+
+          await expectLater(
+            prepareCacheSupportDirectory(),
+            throwsA(isA<CachePermissionException>()),
+          );
+
+          expect(bucket.existsSync(), isTrue);
+          expect(
+            File(
+              p.join(
+                fallback.path,
+                'envelope_cache',
+                'account-a',
+                'board.json',
+              ),
+            ).existsSync(),
+            isFalse,
+          );
+          expect(
+            messages,
+            contains(startsWith('legacy cache ownership check failed')),
+          );
+
+          final callsAfterFailure = ownershipCalls;
+          await expectLater(
+            prepareCacheSupportDirectory(),
+            throwsA(isA<CachePermissionException>()),
+          );
+
+          expect(ownershipCalls, callsAfterFailure);
+          expect(bucket.existsSync(), isTrue);
+          expect(
+            File(
+              p.join(
+                fallback.path,
+                'envelope_cache',
+                'account-a',
+                'board.json',
+              ),
+            ).existsSync(),
+            isFalse,
+          );
+
+          cacheOwnershipProcess = realOwnershipProcess;
+          resetCachePermissionProcessStateForTesting();
+          await expectLater(prepareCacheSupportDirectory(), completes);
+
+          expect(bucket.existsSync(), isFalse);
+          expect(
+            File(
+              p.join(
+                fallback.path,
+                'envelope_cache',
+                'account-a',
+                'board.json',
+              ),
+            ).readAsStringSync(),
+            'board',
+          );
+        },
+      );
+    }
+  });
+}

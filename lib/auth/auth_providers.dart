@@ -274,7 +274,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
         await store.markRemovalFailed(accountId);
       } catch (e, s) {
         if (!alreadyPending) _pendingRemovals.remove(accountId);
-        throw CachePurgeException('account', e, s);
+        throw CachePurgeException.withCause(CacheName.account, e, s);
       }
       // The barrier covers every cache family and every caller that retained a
       // handle before removal began.
@@ -317,8 +317,8 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
             '${_expiryStorageFailureKind(e)}',
           );
         }
-        throw CachePurgeException(
-          'account',
+        throw CachePurgeException.withCause(
+          CacheName.account,
           firstFailure,
           firstFailureStack ?? StackTrace.current,
         );
@@ -369,7 +369,7 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
             }
           }
         }
-        throw CachePurgeException('account', e, s);
+        throw CachePurgeException.withCause(CacheName.account, e, s);
       }
       state = AsyncData(list);
       lifecycle.completeRemoval(accountId);
