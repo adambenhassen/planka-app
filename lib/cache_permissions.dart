@@ -297,11 +297,17 @@ Future<void> _prepareCacheTreeSweep(Directory root) async {
     await writeCacheFile(marker, _cacheTreeSweepMarkerContents);
   }
   if (p.basename(root.path) == _envelopeBoardRoot) {
-    await _markExistingBoardBuckets(root);
+    await _markExistingBoardBuckets(
+      root,
+      treeAlreadyRestricted: !state.completed,
+    );
   }
 }
 
-Future<void> _markExistingBoardBuckets(Directory root) async {
+Future<void> _markExistingBoardBuckets(
+  Directory root, {
+  bool treeAlreadyRestricted = false,
+}) async {
   await for (final entry in root.list(followLinks: false)) {
     if (entry is! Directory || !p.basename(entry.path).startsWith('account-')) {
       continue;
@@ -311,7 +317,7 @@ Future<void> _markExistingBoardBuckets(Directory root) async {
         FileSystemEntityType.file) {
       await restrictCacheFile(marker.path);
     } else {
-      await restrictCacheTree(entry.path);
+      if (!treeAlreadyRestricted) await restrictCacheTree(entry.path);
       await writeCacheFile(marker, '');
     }
   }
