@@ -1012,18 +1012,22 @@ void main() {
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
       final realGroupProcess = cachePrimaryGroupProcess;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
       addTearDown(() {
         cachePlatformName = realPlatform;
         linuxXdgDataHomePath = realDataHome;
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
         cachePrimaryGroupProcess = realGroupProcess;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
         resetCachePermissionProcessStateForTesting();
       });
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files\ngroup: files\n';
       cachePrimaryGroupProcess = (executable, arguments) async {
         if (executable == 'id') {
           return ProcessResult(
@@ -1102,18 +1106,22 @@ void main() {
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
       final realGroupProcess = cachePrimaryGroupProcess;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
       addTearDown(() {
         cachePlatformName = realPlatform;
         linuxXdgDataHomePath = realDataHome;
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
         cachePrimaryGroupProcess = realGroupProcess;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
         resetCachePermissionProcessStateForTesting();
       });
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files\ngroup: files\n';
       cachePrimaryGroupProcess = (executable, arguments) async {
         if (executable == 'id') {
           return ProcessResult(
@@ -1156,6 +1164,91 @@ void main() {
 
       expect(resolved.path, fallback.path);
       expect(support.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'a non-enumerable NSS source makes a group-writable home unsafe',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(
+        p.join(pathFixtures.path, 'non-enumerable-group-home'),
+      )..createSync();
+      await Process.run('chmod', ['775', home.path]);
+      final dataHome = Directory(p.join(home.path, '.local', 'share'))
+        ..createSync(recursive: true);
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+      final fallback = Directory(
+        p.join(pathFixtures.path, 'non-enumerable-group-fallback'),
+      );
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files sss\ngroup: files sss\n';
+      var getentCalls = 0;
+      cachePrimaryGroupProcess = (executable, arguments) async {
+        if (executable == 'id') {
+          return ProcessResult(
+            0,
+            0,
+            arguments.single == '-gn' ? 'primary-group\n' : '1000\n',
+            '',
+          );
+        }
+        if (executable == 'stat') {
+          final group = arguments.last == home.path
+              ? 'primary-group'
+              : 'other-group';
+          return ProcessResult(0, 0, '$group\n', '');
+        }
+        getentCalls++;
+        if (arguments.single == 'group') {
+          return ProcessResult(0, 0, 'primary-group:x:1000:\n', '');
+        }
+        expect(arguments, ['passwd']);
+        return ProcessResult(
+          0,
+          0,
+          'cache-user:x:1000:1000::/home/cache-user:/bin/sh\n',
+          '',
+        );
+      };
+      resetCachePermissionProcessStateForTesting();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final resolved = await prepareCacheSupportDirectory();
+
+      expect(resolved.path, fallback.path);
+      expect(support.existsSync(), isFalse);
+      expect(getentCalls, 0);
     },
   );
 

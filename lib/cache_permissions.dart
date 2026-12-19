@@ -565,6 +565,8 @@ Future<bool> _isPrivatePrimaryGroup(String groupName) =>
     );
 
 Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
+  if (!await _groupMembershipSourcesAreComplete()) return false;
+
   final userIdResult = await _runPrimaryGroupQuery('id', ['-u']);
   if (userIdResult == null) return false;
   final userId = int.tryParse((userIdResult.stdout as String).trim());
@@ -625,6 +627,55 @@ Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
     }
   }
   return true;
+}
+
+/// NSS enumeration is complete only when account and group membership come
+/// exclusively from the local files database. Other providers may omit users
+/// from enumeration while still resolving them by name or ID.
+Future<bool> _groupMembershipSourcesAreComplete() async {
+  late final String configuration;
+  try {
+    configuration = await cacheNsswitchConfiguration();
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache group membership source could not be verified',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
+
+  return _nssDatabaseUsesOnlyFiles(configuration, 'passwd') &&
+      _nssDatabaseUsesOnlyFiles(configuration, 'group') &&
+      _nssDatabaseUsesOnlyFiles(
+        configuration,
+        'initgroups',
+        mustExist: false,
+      );
+}
+
+bool _nssDatabaseUsesOnlyFiles(
+  String configuration,
+  String database, {
+  bool mustExist = true,
+}) {
+  var found = false;
+  for (final rawLine in const LineSplitter().convert(configuration)) {
+    final line = rawLine.split('#').first.trim();
+    if (line.isEmpty) continue;
+    final separator = line.indexOf(':');
+    if (separator < 0 || line.substring(0, separator).trim() != database) {
+      continue;
+    }
+    if (found) return false;
+    found = true;
+    final sources = line
+        .substring(separator + 1)
+        .trim()
+        .split(RegExp(r'\s+'));
+    if (sources.length != 1 || sources.single != 'files') return false;
+  }
+  return found || !mustExist;
 }
 
 Future<ProcessResult?> _runPrimaryGroupQuery(
@@ -2069,6 +2120,11 @@ cacheOwnershipProcess = Process.run;
 @visibleForTesting
 Future<ProcessResult> Function(String executable, List<String> arguments)
 cachePrimaryGroupProcess = _runCachePermissionProcess;
+
+/// Reads NSS source configuration while validating group-writable cache paths.
+@visibleForTesting
+Future<String> Function() cacheNsswitchConfiguration =
+    () => File('/etc/nsswitch.conf').readAsString();
 
 /// chmod fails the whole call when one path disappears after it was checked,
 /// although it still changes the others. A path that is gone, or already has
