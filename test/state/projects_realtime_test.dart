@@ -495,12 +495,12 @@ void main() {
         container.listen(projectsProvider, (_, _) {}, fireImmediately: true);
     final usersSubscription =
         container.listen(allUsersProvider, (_, _) {}, fireImmediately: true);
-    addTearDown(projectsSubscription.close);
-    addTearDown(usersSubscription.close);
-    addTearDown(container.dispose);
     addTearDown(() => cacheDir.delete(recursive: true));
-    addTearDown(events.close);
     addTearDown(connected.close);
+    addTearDown(events.close);
+    addTearDown(container.dispose);
+    addTearDown(usersSubscription.close);
+    addTearDown(projectsSubscription.close);
     await container.read(projectsProvider.future);
     await container.read(allUsersProvider.future);
 
