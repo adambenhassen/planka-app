@@ -343,6 +343,91 @@ void main() {
   );
 
   test(
+    'a signed-out Linux upgrade secures owned caches in support and fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      final home = Directory(p.join(pathFixtures.path, 'unsafe-upgrade-home'))
+        ..createSync(recursive: true);
+      final realPlatform = cachePlatformName;
+      final realXdgDataHomePath = linuxXdgDataHomePath;
+      final realHomeDirectory = homeDirectory;
+      final realFallbackDirectory = cacheFallbackDirectory;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
+      final realPrimaryGroupProcess = cachePrimaryGroupProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realXdgDataHomePath;
+        homeDirectory = realHomeDirectory;
+        cacheFallbackDirectory = realFallbackDirectory;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
+        cachePrimaryGroupProcess = realPrimaryGroupProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => p.join(home.path, '.local', 'share');
+      cacheFallbackDirectory = defaultFallbackDirectory;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files sss\ngroup: files sss\n';
+      resetCachePermissionProcessStateForTesting();
+
+      const appName = 'app.planka.planka_app';
+      final support = Directory(
+        p.join(home.path, '.local', 'share', appName),
+      )..createSync(recursive: true);
+      final fallback = await cacheFallbackDirectory(appName);
+      await fallback.create(recursive: true);
+
+      Future<List<String>> seedCache(Directory location, String name) async {
+        final boardDirectory = Directory(
+          p.join(location.path, 'envelope_cache', 'account-$name'),
+        )..createSync(recursive: true);
+        final board = File(p.join(boardDirectory.path, 'board.json'))
+          ..writeAsStringSync('{"board":"$name"}');
+        final imageHash = List.filled(64, name == 'support' ? 'a' : 'b').join();
+        final images = Directory(
+          p.join(location.path, 'planka-images-$imageHash'),
+        )..createSync();
+        final image = File(p.join(images.path, 'image.bin'))
+          ..writeAsStringSync('image-$name');
+        final index = File(
+          p.join(location.path, 'planka-images-$imageHash.json'),
+        )..writeAsStringSync('[]');
+        await Process.run('chmod', ['755', boardDirectory.parent.path]);
+        await Process.run('chmod', ['755', boardDirectory.path]);
+        await Process.run('chmod', ['644', board.path]);
+        await Process.run('chmod', ['755', images.path]);
+        await Process.run('chmod', ['644', image.path]);
+        await Process.run('chmod', ['644', index.path]);
+        return [
+          boardDirectory.parent.path,
+          boardDirectory.path,
+          board.path,
+          images.path,
+          image.path,
+          index.path,
+        ];
+      }
+
+      final supportEntries = await seedCache(support, 'support');
+      final fallbackEntries = await seedCache(fallback, 'fallback');
+      await Process.run('chmod', ['0775', home.path]);
+
+      // No account or cache manager is opened during this signed-out upgrade.
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      for (final path in [...supportEntries, ...fallbackEntries]) {
+        final expectedMode =
+            FileSystemEntity.typeSync(path, followLinks: false) ==
+                FileSystemEntityType.directory
+            ? 0x1C0
+            : 0x180;
+        expect(_mode(path), expectedMode, reason: path);
+      }
+    },
+  );
+
+  test(
     'startup and first cache access share tree sweeps and board buckets',
     () async {
       if (!posix) return;

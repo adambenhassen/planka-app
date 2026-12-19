@@ -176,6 +176,75 @@ Future<Directory> prepareCacheSupportDirectory() async {
 /// still awaits the same preparation before accessing its data.
 Future<void> prepareDesktopCachePermissionsAtLaunch() async {
   if (!cachePermissionsApply) return;
+  if (cachePlatformName() == 'linux') {
+    Directory? preparedSupport;
+    try {
+      preparedSupport = await prepareCacheSupportDirectory();
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'desktop cache permission preparation failed at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    if (preparedSupport != null) {
+      try {
+        await _restrictExistingCacheEntries(preparedSupport);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'desktop cache permission sweep failed at startup',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+
+    final locations = <String>{};
+    if (preparedSupport != null) locations.add(preparedSupport.path);
+    try {
+      locations.add(
+        (await _applicationSupportDirectoryWithoutSharedCreation()).path,
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'application support cache location could not be resolved at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    try {
+      locations.add(
+        (await cacheFallbackDirectory(_linuxApplicationId)).path,
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'fallback cache location could not be resolved at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    for (final path in locations) {
+      if (preparedSupport != null &&
+          p.equals(
+            p.normalize(path),
+            p.normalize(preparedSupport.path),
+          )) {
+        continue;
+      }
+      try {
+        await _restrictExistingOwnedCacheEntries(Directory(path));
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing cache permission sweep failed at startup '
+          'root=${redactDiagnostic(path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+    return;
+  }
+
   try {
     final support = await prepareCacheSupportDirectory();
     await _restrictExistingCacheEntries(support);
@@ -198,6 +267,131 @@ Future<void> prepareDesktopCachePermissionsAtLaunch() async {
         error: error,
         stackTrace: stackTrace,
       );
+    }
+  }
+}
+
+Future<void> _restrictExistingOwnedCacheEntries(Directory support) async {
+  if (!cachePermissionsApply ||
+      await FileSystemEntity.type(support.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+    return;
+  }
+  final supportOwnership = await _entriesOwnedByCurrentUser([support.path]);
+  if (supportOwnership == null || !supportOwnership.contains(support.path)) {
+    logCacheFailure(
+      'existing cache permission sweep skipped; ownership was not verified '
+      'root=${redactDiagnostic(support.path)}',
+    );
+    return;
+  }
+
+  for (final name in _boardCacheRoots) {
+    try {
+      await _restrictExistingOwnedCacheTree(
+        Directory(p.join(support.path, name)),
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'existing cache tree permission sweep failed '
+        'root=${redactDiagnostic(p.join(support.path, name))}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  await for (final entry in support.list(followLinks: false)) {
+    final name = p.basename(entry.path);
+    if (entry is Directory && _legacyImageNamespace.hasMatch(name)) {
+      try {
+        await _restrictExistingOwnedCacheTree(entry);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing image cache permission sweep failed '
+          'root=${redactDiagnostic(entry.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    } else if (entry is File &&
+        _legacyImageIndex.hasMatch(name) &&
+        !name.endsWith('-journal') &&
+        !name.endsWith('-wal') &&
+        !name.endsWith('-shm')) {
+      for (final suffix in const ['', '-journal', '-wal', '-shm']) {
+        final index = '${entry.path}$suffix';
+        final type = await FileSystemEntity.type(index, followLinks: false);
+        if (type != FileSystemEntityType.file) continue;
+        final ownership = await _entriesOwnedByCurrentUser([index]);
+        if (ownership == null || !ownership.contains(index)) {
+          logCacheFailure(
+            'existing cache index permission sweep skipped; ownership was '
+            'not verified path=${redactDiagnostic(index)}',
+          );
+          continue;
+        }
+        try {
+          await restrictCacheFile(index);
+        } catch (error, stackTrace) {
+          logCacheFailure(
+            'existing cache index permission sweep failed '
+            'path=${redactDiagnostic(index)}',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
+      }
+    }
+  }
+}
+
+Future<void> _restrictExistingOwnedCacheTree(Directory root) async {
+  if (!cachePermissionsApply ||
+      await FileSystemEntity.type(root.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+    return;
+  }
+  final rootOwnership = await _entriesOwnedByCurrentUser([root.path]);
+  if (rootOwnership == null || !rootOwnership.contains(root.path)) {
+    logCacheFailure(
+      'existing cache tree permission sweep skipped; ownership was not '
+      'verified root=${redactDiagnostic(root.path)}',
+    );
+    return;
+  }
+
+  await restrictCacheDirectory(root.path);
+  final pending = <Directory>[root];
+  while (pending.isNotEmpty) {
+    final current = pending.removeLast();
+    final children = await current.list(followLinks: false).toList();
+    final eligible = children
+        .where((entry) => entry is Directory || entry is File)
+        .toList();
+    final ownership = await _entriesOwnedByCurrentUser(
+      eligible.map((entry) => entry.path).toList(),
+    );
+    if (ownership == null) {
+      throw FileSystemException(
+        'Cache entry ownership could not be verified',
+        current.path,
+      );
+    }
+    for (final child in eligible) {
+      if (!ownership.contains(child.path)) {
+        logCacheFailure(
+          'existing cache permission sweep skipped; entry is not owned by '
+          'the current user path=${redactDiagnostic(child.path)}',
+        );
+        continue;
+      }
+      if (child is Directory) {
+        await restrictCacheDirectory(child.path);
+        pending.add(child);
+      } else if (child is File) {
+        await restrictCacheFile(child.path);
+      }
     }
   }
 }
@@ -409,9 +603,16 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
         FileSystemEntityType.notFound) {
       continue;
     }
-    directories.add(
-      await _validatePrivateCacheSupportDirectory(Directory(fallback)),
-    );
+    final resolvedFallback = Directory(await _resolveLinks(fallback));
+    if (await _isSharedOrWritableCacheDirectory(resolvedFallback.path)) {
+      // Purge is read-only with respect to location preparation. Inspect an
+      // existing unsafe fallback as shared storage and let the ownership checks
+      // decide which account entries may be removed.
+      _legacySharedSupportDirectories.add(resolvedFallback.path);
+    } else {
+      _privateCacheSupportDirectories.add(resolvedFallback.path);
+    }
+    directories.add(resolvedFallback);
   }
 
   final seen = <String>{};
@@ -1370,7 +1571,11 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           p.join(root.path, '.prepared-$bucket'),
         ]) {
           try {
-            await _removeLegacyAccountTarget(target, sharedSource);
+            await _removeLegacyAccountTarget(
+              target,
+              sharedSource,
+              allowDirectory: p.basename(target) == bucket,
+            );
           } catch (error, stackTrace) {
             _logLegacyBoardCachePurgeFailure(target, error, stackTrace);
             firstFailure ??= error;
@@ -1426,9 +1631,19 @@ void _logLegacyBoardCachePurgeFailure(
   );
 }
 
-Future<void> _removeLegacyAccountTarget(String path, bool sharedSource) async {
+Future<void> _removeLegacyAccountTarget(
+  String path,
+  bool sharedSource, {
+  bool allowDirectory = false,
+}) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
   if (type == FileSystemEntityType.notFound) return;
+  if (type == FileSystemEntityType.directory && !allowDirectory) {
+    throw FileSystemException(
+      'Unexpected directory at a legacy cache file target',
+      path,
+    );
+  }
   if (sharedSource) {
     await legacySharedCacheEntryDelete(path);
   } else {

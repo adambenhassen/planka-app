@@ -820,6 +820,61 @@ void main() {
     expect((await cache.get(otherKey))!.item['name'], 'other');
   });
 
+  test(
+    'default account purge reports a directory at a legacy envelope filename',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#legacy-filename-directory';
+      final support = Directory(
+        p.join(pathFixtures.path, 'legacy-filename-directory-support-$pid'),
+      )..createSync(recursive: true);
+      final envelopeRoot = Directory(
+        p.join(support.path, 'envelope_cache'),
+      )..createSync();
+      final key = '$account-projects';
+      final encoded = base64Url.encode(utf8.encode(key));
+      final blockedDirectory = Directory(
+        p.join(envelopeRoot.path, '$encoded.json'),
+      )..createSync();
+      final unrelated = File(p.join(blockedDirectory.path, 'unrelated.txt'))
+        ..writeAsStringSync('keep');
+
+      final realFallbackDirectory = cacheFallbackDirectory;
+      final realOwnershipProcess = cacheOwnershipProcess;
+      addTearDown(() {
+        cacheFallbackDirectory = realFallbackDirectory;
+        cacheOwnershipProcess = realOwnershipProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cacheFallbackDirectory = (appName) async =>
+          Directory(p.join(pathFixtures.path, 'absent-purge-fallback-$pid'));
+      resetCachePermissionProcessStateForTesting();
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final defaultCache = EnvelopeCache(
+        lifecycle: AccountCacheLifecycle(),
+      );
+
+      await expectLater(
+        defaultCache.purgeAccount(account),
+        throwsA(isA<CachePurgeException>()),
+      );
+
+      expect(await blockedDirectory.exists(), isTrue);
+      expect(await unrelated.readAsString(), 'keep');
+    },
+  );
+
   for (final format in ['current', 'legacy']) {
     test(
       'failed $format envelope deletion is surfaced and blocks stale fallback',
@@ -1119,6 +1174,76 @@ void main() {
 
       expect(support.existsSync(), isFalse);
       expect(fallback.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'account removal inspects a fallback after its home becomes shared',
+    () async {
+      if (!Platform.isLinux) return;
+      const accountA = 'https://planka.example#shared-fallback-a';
+      const accountB = 'https://planka.example#shared-fallback-b';
+      final home = Directory(
+        p.join(pathFixtures.path, 'shared-fallback-purge-home-$pid'),
+      )..createSync(recursive: true);
+      final realHomeDirectory = homeDirectory;
+      final realPlatform = cachePlatformName;
+      final realXdgDataHomePath = linuxXdgDataHomePath;
+      final realFallbackDirectory = cacheFallbackDirectory;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
+      final realOwnershipProcess = cacheOwnershipProcess;
+      addTearDown(() {
+        homeDirectory = realHomeDirectory;
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realXdgDataHomePath;
+        cacheFallbackDirectory = realFallbackDirectory;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
+        cacheOwnershipProcess = realOwnershipProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => p.join(home.path, '.local', 'share');
+      cacheFallbackDirectory = originalFallbackDirectory;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files sss\ngroup: files sss\n';
+      resetCachePermissionProcessStateForTesting();
+
+      const appName = 'app.planka.planka_app';
+      final fallback = await cacheFallbackDirectory(appName);
+      final envelopeRoot = Directory(
+        p.join(fallback.path, 'envelope_cache'),
+      )..createSync(recursive: true);
+      final bucketA = Directory(
+        p.join(
+          envelopeRoot.path,
+          'account-${sha256.convert(utf8.encode(accountA))}',
+        ),
+      )..createSync();
+      final keyA = '$accountA-projects';
+      final fileA = File(
+        p.join(bucketA.path, '${sha256.convert(utf8.encode(keyA))}.json'),
+      )..writeAsStringSync('{"account":"A"}');
+      final bucketB = Directory(
+        p.join(
+          envelopeRoot.path,
+          'account-${sha256.convert(utf8.encode(accountB))}',
+        ),
+      )..createSync();
+      final keyB = '$accountB-projects';
+      final fileB = File(
+        p.join(bucketB.path, '${sha256.convert(utf8.encode(keyB))}.json'),
+      )..writeAsStringSync('{"account":"B"}');
+      await chmod('0775', home.path);
+
+      await EnvelopeCache(lifecycle: AccountCacheLifecycle()).purgeAccount(
+        accountA,
+      );
+
+      expect(await bucketA.exists(), isFalse);
+      expect(await bucketB.exists(), isTrue);
+      expect(await fileB.readAsString(), '{"account":"B"}');
+      expect(await fileA.exists(), isFalse);
     },
   );
 
