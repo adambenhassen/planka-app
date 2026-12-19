@@ -434,6 +434,42 @@ class _FaultyFiles extends SecureKeyValueStore implements TemporaryFileCleaner {
       (_inner as TemporaryFileCleaner).removeTemporaryFiles();
 }
 
+/// Fails the data read during reconciliation, after staging has verified the
+/// same keyring value for this key.
+class _FailReconcileReadAfterKeyringProbe
+    extends SecureKeyValueStore implements TemporaryFileCleaner {
+  _FailReconcileReadAfterKeyringProbe(
+    this._inner,
+    this._keyring,
+    this._key,
+  );
+
+  final SecureKeyValueStore _inner;
+  final _FakeKeyring _keyring;
+  final String _key;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == _key && _keyring.touched.contains('read $key')) {
+      throw FileSystemException('reconcile file read failed', key);
+    }
+    return _inner.read(key);
+  }
+
+  @override
+  Future<bool> containsKey(String key) => _inner.containsKey(key);
+
+  @override
+  Future<void> write(String key, String value) => _inner.write(key, value);
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+
+  @override
+  Future<void> removeTemporaryFiles() =>
+      (_inner as TemporaryFileCleaner).removeTemporaryFiles();
+}
+
 /// File store whose marker publication fails and whose second account write
 /// fails while trying to restore the previous value.
 class _FailMarkerAndRestoreFiles
@@ -2061,6 +2097,98 @@ void main() {
           'a-token',
           'c-token',
         ]);
+      },
+    );
+
+    test(
+      'a failed keyring-held flag write keeps pending removals closed',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..data['currentAccountId'] = accountA.id
+          ..data['accountRemovalFailures'] = jsonEncode([accountA.id]);
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write('accountRemovalFailures', '[]');
+        final files = _FaultyFiles(innerFiles, failWrite: {_flagFile});
+        final lifecycle = AccountCacheLifecycle();
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        expect(lifecycle.isUsable(accountA.id), isFalse);
+        expect(await innerFiles.read(_flagFile), isNull);
+      },
+    );
+
+    test(
+      'a flag write failure is reported when cached removal data is corrupt',
+      () async {
+        final keyring = _FakeKeyring()
+          ..data['accountRemovalFailures'] = '{malformed';
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write('accountRemovalFailures', '[]');
+        final files = _FaultyFiles(innerFiles, failWrite: {_flagFile});
+        final notices = <KeyringFallbackNotice>[];
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: files,
+            onFallback: notices.add,
+          ),
+        );
+
+        await store.load();
+
+        expect(
+          notices,
+          contains(KeyringFallbackNotice.profileStorageUnavailable),
+        );
+        expect(notices, contains(KeyringFallbackNotice.corruptProfileData));
+      },
+    );
+
+    test(
+      'a reconcile read failure is reported when cached removal data is corrupt',
+      () async {
+        final keyring = _FakeKeyring()
+          ..data['accountRemovalFailures'] = '{malformed';
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write('accountRemovalFailures', '[]');
+        final files = _FailReconcileReadAfterKeyringProbe(
+          innerFiles,
+          keyring,
+          'accountRemovalFailures',
+        );
+        final notices = <KeyringFallbackNotice>[];
+        final store = AccountStore(
+          LinuxKeyringStore(
+            keyring: keyring,
+            files: files,
+            onFallback: notices.add,
+          ),
+        );
+
+        await store.load();
+
+        expect(
+          notices,
+          contains(KeyringFallbackNotice.profileStorageUnavailable),
+        );
+        expect(notices, contains(KeyringFallbackNotice.corruptProfileData));
       },
     );
 

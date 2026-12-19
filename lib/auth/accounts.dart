@@ -1053,11 +1053,13 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       final String? fileValue;
       try {
         fileValue = await _files.read(key);
-      } on FileSystemException {
+      } on FileSystemException catch (e) {
         // The keyring remains authoritative when an unmarked file cannot be
         // checked. Keep any verified value available for this launch.
         if (marker == null && _hasSuccessfulKeyringRead(key)) {
+          _reportFileStorageFailure('reconcile', key, e);
           _rememberVerifiedKeyringValue(key, _keyringRead(key));
+          return false;
         }
         rethrow;
       }
@@ -1315,9 +1317,10 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     }
     try {
       await _ensureFlag();
-    } on FileSystemException {
+    } on FileSystemException catch (e) {
+      _reportFileStorageFailure('flag write', _flagKey, e);
       _rememberVerifiedKeyringValue(key, keyringValue);
-      rethrow;
+      return false;
     }
     await _deleteQuietly(_files, key);
     return true;
