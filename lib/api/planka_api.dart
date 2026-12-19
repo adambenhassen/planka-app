@@ -381,7 +381,7 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
-Future<List<File>> _linuxIndexTemporarySiblings(
+Future<List<File>> _linuxIndexPurgeSiblings(
   Directory directory,
   String namespace,
 ) async {
@@ -390,7 +390,8 @@ Future<List<File>> _linuxIndexTemporarySiblings(
     return const [];
   }
   final pattern = RegExp(
-    '^${RegExp.escape(namespace)}\\.json\\.[0-9]+\\.[0-9]+\\.tmp\$',
+    '^${RegExp.escape(namespace)}\\.json\\.'
+    '(?:[0-9]+\\.[0-9]+\\.tmp|corrupt-[0-9]+(?:-[0-9]+)?)\$',
   );
   final siblings = <File>[];
   await for (final entry in directory.list(followLinks: false)) {
@@ -902,15 +903,15 @@ class AccountImageCacheManager {
               firstFailureStack ??= stackTrace;
             }
           }
-          final List<File> temporarySiblings;
+          final List<File> siblings;
           try {
-            temporarySiblings = await _linuxIndexTemporarySiblings(
+            siblings = await _linuxIndexPurgeSiblings(
               directory,
               namespace,
             );
           } catch (error, stackTrace) {
             logCacheFailure(
-              'legacy image cache temporary files could not be listed '
+              'legacy image cache sibling files could not be listed '
               'at ${redactDiagnostic(directory.path)}',
               error: error,
               stackTrace: stackTrace,
@@ -919,7 +920,7 @@ class AccountImageCacheManager {
             firstFailureStack ??= stackTrace;
             continue;
           }
-          for (final sibling in temporarySiblings) {
+          for (final sibling in siblings) {
             try {
               await deleteOwnedLegacyCacheEntry(sibling.path);
               if (await FileSystemEntity.type(
@@ -928,13 +929,13 @@ class AccountImageCacheManager {
                   ) !=
                   FileSystemEntityType.notFound) {
                 throw FileSystemException(
-                  'Media cache temporary file remains',
+                  'Media cache sibling file remains',
                   sibling.path,
                 );
               }
             } catch (error, stackTrace) {
               logCacheFailure(
-                'legacy image cache entry not removed at '
+                'legacy image cache sibling not removed at '
                 '${redactDiagnostic(sibling.path)}',
                 error: error,
                 stackTrace: stackTrace,

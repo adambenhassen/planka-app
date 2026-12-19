@@ -1080,6 +1080,49 @@ void main() {
   );
 
   test(
+    'account removal skips preparing an absent Linux cache under an unsafe home',
+    () async {
+      if (!Platform.isLinux) return;
+      final home = Directory(
+        p.join(pathFixtures.path, 'unsafe-home-$pid'),
+      )..createSync(recursive: true);
+      addTearDown(() => home.delete(recursive: true));
+      await chmod('0775', home.path);
+
+      final realHomeDirectory = homeDirectory;
+      final realXdgDataHomePath = linuxXdgDataHomePath;
+      final realFallbackDirectory = cacheFallbackDirectory;
+      final realNsswitchConfiguration = cacheNsswitchConfiguration;
+      addTearDown(() {
+        homeDirectory = realHomeDirectory;
+        linuxXdgDataHomePath = realXdgDataHomePath;
+        cacheFallbackDirectory = realFallbackDirectory;
+        cacheNsswitchConfiguration = realNsswitchConfiguration;
+      });
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => p.join(home.path, '.local', 'share');
+      cacheFallbackDirectory = originalFallbackDirectory;
+      cacheNsswitchConfiguration = () async =>
+          'passwd: files sss\ngroup: files sss\n';
+
+      const appName = 'app.planka.planka_app';
+      final support = Directory(
+        p.join(home.path, '.local', 'share', appName),
+      );
+      final fallback = await cacheFallbackDirectory(appName);
+      expect(fallback.path, p.join(home.path, '.cache', appName));
+      expect(support.existsSync(), isFalse);
+      expect(fallback.existsSync(), isFalse);
+
+      final removing = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+      await removing.purgeAccount('https://planka.example#unsafe-home');
+
+      expect(support.existsSync(), isFalse);
+      expect(fallback.existsSync(), isFalse);
+    },
+  );
+
+  test(
     'account removal clears a legacy bucket after a failed migration',
     () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
@@ -1330,12 +1373,6 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-    final messages = <String>[];
-    final previousDebugPrint = debugPrint;
-    debugPrint = (String? message, {int? wrapWidth}) {
-      if (message != null) messages.add(message);
-    };
-    addTearDown(() => debugPrint = previousDebugPrint);
     final lifecycle = AccountCacheLifecycle();
     final firstRead = EnvelopeCache(lifecycle: lifecycle);
     expect(await firstRead.get(key), isNull);
@@ -1376,14 +1413,6 @@ void main() {
       isFalse,
     );
     expect(sharedRoot.existsSync(), isTrue);
-    expect(
-      messages,
-      contains(
-          contains(
-            'account board cache migration failed; legacy purge succeeded',
-          ),
-      ),
-    );
 
     lifecycle.completeRemoval(account);
     lifecycle.reopen(account);

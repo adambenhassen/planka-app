@@ -594,6 +594,8 @@ class EnvelopeCache {
     StackTrace? firstFailureStack;
     Directory? directory;
     var legacyPurgeSucceeded = false;
+    final purgeWithoutPreparingDirectory =
+        _override == null && cachePlatformName() == 'linux';
 
     void recordFailure(String message, Object error, StackTrace stackTrace) {
       logCacheFailure(message, error: error, stackTrace: stackTrace);
@@ -603,17 +605,8 @@ class EnvelopeCache {
 
     if (_override == null) {
       try {
-        // Resolve without preparing so shared legacy data can be purged before
-        // a failed migration blocks access to the private fallback.
-        await resolveCacheSupportLocation();
-      } catch (e, s) {
-        recordFailure(
-          'cache support resolution failed during account removal',
-          e,
-          s,
-        );
-      }
-      try {
+        // This uses the purge-only lookup, which can confirm absent locations
+        // without requiring a writable support directory or fallback.
         await purgeLegacyBoardCache(accountId);
         legacyPurgeSucceeded = true;
       } catch (e, s) {
@@ -625,23 +618,25 @@ class EnvelopeCache {
       }
     }
 
-    try {
-      directory = await _directory();
-    } catch (e, s) {
-      final failedMigrationWasAlreadyPurged =
-          legacyPurgeSucceeded && e is CacheSupportMigrationException;
-      if (failedMigrationWasAlreadyPurged) {
-        logCacheFailure(
-          'account board cache migration failed; legacy purge succeeded',
-          error: e,
-          stackTrace: s,
-        );
-      } else {
-        recordFailure(
-          'board cache directory resolution failed during account removal',
-          e,
-          s,
-        );
+    if (!purgeWithoutPreparingDirectory) {
+      try {
+        directory = await _directory();
+      } catch (e, s) {
+        final failedMigrationWasAlreadyPurged =
+            legacyPurgeSucceeded && e is CacheSupportMigrationException;
+        if (failedMigrationWasAlreadyPurged) {
+          logCacheFailure(
+            'account board cache migration failed; legacy purge succeeded',
+            error: e,
+            stackTrace: s,
+          );
+        } else {
+          recordFailure(
+            'board cache directory resolution failed during account removal',
+            e,
+            s,
+          );
+        }
       }
     }
 

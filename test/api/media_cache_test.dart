@@ -2151,7 +2151,7 @@ void main() {
   );
 
   test(
-    'Linux account purge removes only its abandoned index temp siblings',
+    'Linux account purge removes only its abandoned index siblings',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2180,8 +2180,21 @@ void main() {
         final otherTemp = File(
           p.join(location.path, '$otherIndex.json.123456.8.tmp'),
         )..writeAsStringSync('other account metadata');
-        abandoned.add(abandonedTemp);
-        other.add(otherTemp);
+        final abandonedArchive = File(
+          p.join(location.path, '$abandonedIndex.json.corrupt-123455'),
+        )..writeAsStringSync('archived account metadata');
+        final abandonedArchiveAttempt = File(
+          p.join(location.path, '$abandonedIndex.json.corrupt-123456-2'),
+        )..writeAsStringSync('archived account metadata');
+        final otherArchive = File(
+          p.join(location.path, '$otherIndex.json.corrupt-123456'),
+        )..writeAsStringSync('other archived account metadata');
+        abandoned.addAll([
+          abandonedTemp,
+          abandonedArchive,
+          abandonedArchiveAttempt,
+        ]);
+        other.addAll([otherTemp, otherArchive]);
       }
 
       final cache = AccountImageCacheManager(
