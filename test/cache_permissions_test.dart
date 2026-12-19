@@ -302,6 +302,11 @@ void main() {
         ..writeAsStringSync('offline image');
       final index = File(p.join(support.path, 'planka-images-$imageHash.json'))
         ..writeAsStringSync('[]');
+      final sidecars = [
+        for (final suffix in const ['-wal', '-shm', '-journal'])
+          File(p.join(support.path, 'planka-images-$imageHash.db$suffix'))
+            ..writeAsStringSync('sidecar'),
+      ];
       final temporaryImages = Directory(
         p.join(temporary.path, 'planka-images-${List.filled(64, 'f').join()}'),
       )..createSync();
@@ -313,6 +318,9 @@ void main() {
       await Process.run('chmod', ['755', images.path]);
       await Process.run('chmod', ['644', image.path]);
       await Process.run('chmod', ['644', index.path]);
+      for (final sidecar in sidecars) {
+        await Process.run('chmod', ['644', sidecar.path]);
+      }
       await Process.run('chmod', ['755', temporaryImages.path]);
       await Process.run('chmod', ['644', temporaryImage.path]);
 
@@ -337,6 +345,9 @@ void main() {
       expect(_mode(images.path), 0x1C0);
       expect(_mode(image.path), 0x180);
       expect(_mode(index.path), 0x180);
+      for (final sidecar in sidecars) {
+        expect(_mode(sidecar.path), 0x180, reason: sidecar.path);
+      }
       expect(_mode(temporaryImages.path), 0x1C0);
       expect(_mode(temporaryImage.path), 0x180);
     },
@@ -1351,6 +1362,78 @@ void main() {
       expect(resolved.path, fallback.path);
       expect(support.existsSync(), isFalse);
       expect(getentCalls, 0);
+    },
+  );
+
+  test(
+    'legacy board purge removes only matching interrupted write copies',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(
+        p.join(pathFixtures.path, 'purge-temp-support'),
+      )..createSync(recursive: true);
+      final fallback = Directory(
+        p.join(pathFixtures.path, 'purge-temp-fallback'),
+      )..createSync(recursive: true);
+      final dataHome = Directory(
+        p.join(pathFixtures.path, 'purge-temp-xdg'),
+      )..createSync(recursive: true);
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => pathFixtures.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      const accountA = 'A';
+      const accountB = 'B';
+      final temporaryFiles = <String, List<File>>{accountA: [], accountB: []};
+      for (final cacheRoot in [support, fallback]) {
+        final boardRoot = Directory(p.join(cacheRoot.path, 'envelope_cache'))
+          ..createSync();
+        for (final account in [accountA, accountB]) {
+          final encodedKey = base64Url.encode(
+            utf8.encode('$account-projects'),
+          );
+          final copy = File(
+            p.join(boardRoot.path, '$encodedKey.json.123456789.42.tmp'),
+          )..writeAsStringSync('board for $account');
+          temporaryFiles[account]!.add(copy);
+        }
+      }
+
+      await purgeLegacyBoardCache(accountA);
+
+      expect(
+        temporaryFiles[accountA]!.every((file) => !file.existsSync()),
+        isTrue,
+      );
+      expect(
+        temporaryFiles[accountB]!.every((file) => file.existsSync()),
+        isTrue,
+      );
     },
   );
 

@@ -101,15 +101,17 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
             fallback,
           );
         } on CachePermissionFailure {
-          // An empty fallback contains no data worth switching to. Keep the
-          // private XDG support location active if the fallback's parent has
-          // become unsafe since a previous launch.
-          if (await _isEmptyDirectoryWithoutFollowingLinks(fallback)) {
+          // Keep the private XDG support location active when the fallback has
+          // no board or image cache entries, even if it holds other app data.
+          if (!await _fallbackHasBoardOrImageCacheEntries(fallback)) {
             return CacheSupportLocation._withoutPreparation(resolvedSupport);
           }
           rethrow;
         }
-        if (await _hasSuccessfulSharedSupportMigration(validatedFallback)) {
+        if (await _hasSuccessfulSharedSupportMigration(
+          validatedFallback,
+          resolvedSupport,
+        )) {
           return CacheSupportLocation._withoutPreparation(validatedFallback);
         }
         return CacheSupportLocation._withPreparation(
@@ -131,21 +133,45 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   });
 }
 
-Future<bool> _isEmptyDirectoryWithoutFollowingLinks(Directory directory) async {
+Future<bool> _fallbackHasBoardOrImageCacheEntries(Directory directory) async {
   try {
-    if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+    final path = await _resolveLinks(directory.path);
+    if (await FileSystemEntity.type(path, followLinks: false) !=
         FileSystemEntityType.directory) {
-      return false;
+      return true;
     }
-    return await directory.list(followLinks: false).isEmpty;
-  } catch (_) {
+
+    for (final name in _boardCacheRoots) {
+      final root = Directory(p.join(path, name));
+      final type = await FileSystemEntity.type(root.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type != FileSystemEntityType.directory) return true;
+      await for (final entry in root.list(followLinks: false)) {
+        if (p.basename(entry.path) != _cacheTreeSweepMarkerName) return true;
+      }
+    }
+
+    await for (final entry in Directory(path).list(followLinks: false)) {
+      final name = p.basename(entry.path);
+      if (_legacyImageNamespace.hasMatch(name) ||
+          _legacyImageIndex.hasMatch(name)) {
+        return true;
+      }
+    }
     return false;
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache fallback entries could not be inspected '
+      'root=${redactDiagnostic(directory.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return true;
   }
 }
 
 const _linuxApplicationId = 'app.planka.planka_app';
 const _sharedSupportMigrationMarker = '.shared-support-migration-complete';
-const _sharedSupportMigrationMarkerContents = 'complete';
 
 /// The data home path used by path_provider_linux. Tests replace this to model
 /// XDG_DATA_HOME without changing the process environment.
@@ -342,11 +368,28 @@ Future<void> _restrictExistingOwnedCacheEntries(Directory support) async {
           stackTrace: stackTrace,
         );
       }
+    } else if (entry is File && _legacyImageSidecar.hasMatch(name)) {
+      final ownership = await _entriesOwnedByCurrentUser([entry.path]);
+      if (ownership == null || !ownership.contains(entry.path)) {
+        logCacheFailure(
+          'existing cache index permission sweep skipped; ownership was '
+          'not verified path=${redactDiagnostic(entry.path)}',
+        );
+        continue;
+      }
+      try {
+        await restrictCacheFile(entry.path);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing cache index permission sweep failed '
+          'path=${redactDiagnostic(entry.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
     } else if (entry is File &&
         _legacyImageIndex.hasMatch(name) &&
-        !name.endsWith('-journal') &&
-        !name.endsWith('-wal') &&
-        !name.endsWith('-shm')) {
+        !_legacyImageSidecar.hasMatch(name)) {
       for (final suffix in const ['', '-journal', '-wal', '-shm']) {
         final index = '${entry.path}$suffix';
         final type = await FileSystemEntity.type(index, followLinks: false);
@@ -442,11 +485,20 @@ Future<void> _restrictExistingCacheEntries(
     final name = p.basename(entry.path);
     if (entry is Directory && _legacyImageNamespace.hasMatch(name)) {
       await _restrictExistingCacheTree(entry);
+    } else if (entry is File && _legacyImageSidecar.hasMatch(name)) {
+      try {
+        await restrictCacheFile(entry.path);
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'existing cache index permission sweep failed '
+          'path=${redactDiagnostic(entry.path)}',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
     } else if (entry is File &&
         _legacyImageIndex.hasMatch(name) &&
-        !name.endsWith('-journal') &&
-        !name.endsWith('-wal') &&
-        !name.endsWith('-shm')) {
+        !_legacyImageSidecar.hasMatch(name)) {
       try {
         await restrictCacheIndex(entry.path);
       } catch (error, stackTrace) {
@@ -1072,13 +1124,16 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
       _sharedSupportMigrations.remove(key);
       return;
     }
-    await _writeSharedSupportMigrationMarker(to);
+    await _writeSharedSupportMigrationMarker(to, from);
   }();
   _sharedSupportMigrations[key] = migration;
   return migration;
 }
 
-Future<bool> _hasSuccessfulSharedSupportMigration(Directory support) async {
+Future<bool> _hasSuccessfulSharedSupportMigration(
+  Directory support,
+  Directory source,
+) async {
   final marker = File(p.join(support.path, _sharedSupportMigrationMarker));
   if (await FileSystemEntity.type(marker.path, followLinks: false) !=
       FileSystemEntityType.file) {
@@ -1086,7 +1141,8 @@ Future<bool> _hasSuccessfulSharedSupportMigration(Directory support) async {
   }
   await restrictCacheFile(marker.path);
   try {
-    return await marker.readAsString() == _sharedSupportMigrationMarkerContents;
+    return await marker.readAsString() ==
+        _sharedSupportMigrationMarkerContentsFor(source);
   } on FileSystemException catch (error, stackTrace) {
     logCacheFailure(
       'shared cache migration marker could not be read',
@@ -1114,13 +1170,19 @@ Future<void> _removeSharedSupportMigrationMarker(Directory support) async {
   }
 }
 
-Future<void> _writeSharedSupportMigrationMarker(Directory support) async {
+Future<void> _writeSharedSupportMigrationMarker(
+  Directory support,
+  Directory source,
+) async {
   await _createRestrictedDirectory(support.path);
   await writeCacheFile(
     File(p.join(support.path, _sharedSupportMigrationMarker)),
-    _sharedSupportMigrationMarkerContents,
+    _sharedSupportMigrationMarkerContentsFor(source),
   );
 }
+
+String _sharedSupportMigrationMarkerContentsFor(Directory source) =>
+    'source:${sha256.convert(utf8.encode(p.normalize(source.path)))}';
 
 /// Moves legacy cache entries from the support directory [from] into [to]. A
 /// symlink at [from] is resolved before migration. Invalidation roots move
@@ -1304,8 +1366,14 @@ const _cacheTreeSweepMarkerContents = 'complete';
 const _legacyOwnerOnlyTreeMarkerName = '.owner-only';
 const _bucketPreparationMarkerPrefix = '.prepared-';
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
+final _legacyImageSidecar = RegExp(
+  r'^planka-images-[0-9a-f]{64}\.db-(?:journal|wal|shm)$',
+);
 final _legacyImageIndex = RegExp(
   r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',
+);
+final _legacyBoardWriteTemporary = RegExp(
+  r'^([A-Za-z0-9_-]+={0,2})\.json\.[0-9]+\.[0-9]+\.tmp$',
 );
 
 bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
@@ -1614,11 +1682,13 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
         if (rootName != _envelopeBoardRoot) continue;
         await for (final entry in root.list(followLinks: false)) {
           final name = p.basename(entry.path);
-          if (!name.endsWith('.json')) continue;
+          final temporaryMatch = _legacyBoardWriteTemporary.firstMatch(name);
+          final encodedKey = name.endsWith('.json')
+              ? name.substring(0, name.length - 5)
+              : temporaryMatch?.group(1);
+          if (encodedKey == null) continue;
           try {
-            final key = utf8.decode(
-              base64Url.decode(name.substring(0, name.length - 5)),
-            );
+            final key = utf8.decode(base64Url.decode(encodedKey));
             if (!key.startsWith('$accountId-')) continue;
             await _removeLegacyAccountTarget(entry.path, sharedSource);
           } on FormatException {

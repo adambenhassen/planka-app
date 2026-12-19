@@ -2316,7 +2316,7 @@ void main() {
   );
 
   test(
-    'private XDG support serves both offline caches beside an empty unsafe fallback',
+    'private XDG support serves offline caches beside fallback attachments',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2373,9 +2373,17 @@ void main() {
 
       final fallback = await cacheFallbackDirectory(appName);
       await fallback.create(recursive: true);
+      final openedAttachments = Directory(
+        p.join(fallback.path, 'opened_attachments'),
+      )..createSync();
+      File(p.join(openedAttachments.path, 'orphaned-attachment.bin'))
+          .writeAsStringSync('attachment');
       final chmod = await Process.run('chmod', ['0775', fallback.parent.path]);
       expect(chmod.exitCode, 0, reason: chmod.stderr.toString());
-      expect(fallback.listSync(), isEmpty);
+      expect(
+        fallback.listSync().map((entry) => p.basename(entry.path)),
+        ['opened_attachments'],
+      );
       resetCachePermissionProcessStateForTesting();
 
       final restartedEnvelope = await EnvelopeCache(
@@ -2393,6 +2401,101 @@ void main() {
       expect(offlineImage, isNotNull);
       expect(await offlineImage!.file.readAsString(), 'media');
       expect(cachedImage.existsSync(), isTrue);
+      await restartedImages.dispose();
+    },
+  );
+
+  test(
+    'Linux migration completion is scoped to the source support directory',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_scoped_migration_marker');
+      addTearDown(() => root.delete(recursive: true));
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final dataHome = Directory(p.join(root.path, 'private-xdg'))
+        ..createSync();
+      final sharedDataHome = Directory(p.join(root.path, 'shared-xdg'))
+        ..createSync();
+      final support = Directory(p.join(dataHome.path, 'app.planka.planka_app'));
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+      final fallback = Directory(p.join(root.path, 'fallback'));
+
+      final realPlatform = cachePlatformName;
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realSharedRoots = cacheSharedTemporaryRoots;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheSharedTemporaryRoots = realSharedRoots;
+        cacheFallbackDirectory = realFallback;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => dataHome.path;
+      cacheSharedTemporaryRoots = () => [
+        '/tmp',
+        '/var/tmp',
+        sharedDataHome.path,
+        p.join(pathFixtures.path, 'shared-root'),
+      ];
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      _mockPathProvider(support, temporary);
+
+      const account = 'https://planka.example#scoped-migration-marker';
+      const boardKey = '$account-projects';
+      const imageUrl = 'https://planka.example/media/scoped-marker.png';
+      final imageKey = plankaImageCacheKey(account, imageUrl);
+      final lifecycle = AccountCacheLifecycle();
+      await EnvelopeCache(lifecycle: lifecycle).put(
+        boardKey,
+        Envelope.parse({
+          'item': {'id': 'offline-board', 'name': 'original xdg'},
+        }),
+      );
+      final initialImages = AccountImageCacheManager(
+        lifecycle: lifecycle,
+        fileService: _RecordingFileService(),
+      );
+      await initialImages
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: imageKey);
+      await initialImages.dispose();
+
+      linuxXdgDataHomePath = () => sharedDataHome.path;
+      resetCachePermissionProcessStateForTesting();
+      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+      expect(
+        File(p.join(fallback.path, '.shared-support-migration-complete'))
+            .existsSync(),
+        isTrue,
+      );
+      expect(
+        Directory(p.join(fallback.path, 'envelope_cache')).existsSync(),
+        isFalse,
+      );
+
+      linuxXdgDataHomePath = () => dataHome.path;
+      resetCachePermissionProcessStateForTesting();
+      final restartedEnvelope = await EnvelopeCache(
+        lifecycle: AccountCacheLifecycle(),
+      ).get(boardKey);
+      final restartedImages = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      final offlineImage = await restartedImages
+          .forAccount(account)
+          .getFileFromCache(imageKey, ignoreMemCache: true);
+
+      expect(restartedEnvelope?.item['name'], 'original xdg');
+      expect(offlineImage, isNotNull);
+      expect(await offlineImage!.file.readAsString(), 'media');
       await restartedImages.dispose();
     },
   );
