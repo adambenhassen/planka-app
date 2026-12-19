@@ -70,7 +70,7 @@ class TotpApi extends PlankaApi {
   }
 }
 
-class MemStorage implements SecureKeyValueStore {
+class MemStorage extends SecureKeyValueStore {
   final Map<String, String> data = {};
   @override
   Future<String?> read(String key) async => data[key];

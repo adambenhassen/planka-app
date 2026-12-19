@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/l10n/gen/app_localizations.dart';
 import 'package:planka_app/security_redaction.dart';
 import 'package:planka_app/ui/error_handling.dart';
@@ -47,6 +48,22 @@ void main() {
     await tester.pump();
 
     expect(find.byType(SnackBar), findsNothing);
+  });
+
+  testWidgets('blocked sign-in failures show a localized recovery message', (
+    tester,
+  ) async {
+    final ctx = await _pumpHost(tester);
+    final message = AppLocalizations.of(ctx).noticeSignInBlocked;
+
+    guardMutation(
+      ctx,
+      Future<void>.error(const CorruptProfileStateException()),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text(message), findsOneWidget);
   });
 
   testWidgets('rendered diagnostics redact a registered token', (tester) async {

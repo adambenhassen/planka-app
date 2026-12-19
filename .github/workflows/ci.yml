@@ -144,6 +144,14 @@ jobs:
             libgtk-3-0 libsecret-1-0 xdg-utils xvfb xdotool \
             imagemagick tesseract-ocr tesseract-ocr-eng fonts-dejavu-core
       - run: flutter pub get
+      - name: Test Linux keyring work keeps GTK responsive
+        run: |
+          clang++ -std=c++17 -Wall -Wextra -Werror \
+            -Ithird_party/flutter_secure_storage_linux/linux \
+            third_party/flutter_secure_storage_linux/linux/test/keyring_worker_test.cc \
+            $(pkg-config --cflags --libs glib-2.0 libsecret-1) \
+            -o "$RUNNER_TEMP/keyring_worker_test"
+          "$RUNNER_TEMP/keyring_worker_test"
       - run: flutter build linux --release
       - name: Package Linux bundle
         run: bash dev/package_linux.sh

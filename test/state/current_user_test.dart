@@ -16,10 +16,28 @@ class _FakeApi extends PlankaApi {
       });
 }
 
+class _MemoryStore extends SecureKeyValueStore {
+  final values = <String, String>{};
+
+  @override
+  Future<String?> read(String key) async => values[key];
+
+  @override
+  Future<void> write(String key, String value) async {
+    values[key] = value;
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    values.remove(key);
+  }
+}
+
 void main() {
   test('currentUserProvider is null with no account, parses me() once selected',
       () async {
     final container = ProviderContainer(overrides: [
+      accountStoreProvider.overrideWithValue(AccountStore(_MemoryStore())),
       apiProvider.overrideWith((ref) {
         final acc = ref.watch(currentAccountProvider)!;
         return _FakeApi(acc.serverUrl, acc.token);

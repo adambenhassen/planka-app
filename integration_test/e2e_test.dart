@@ -8,7 +8,7 @@ import 'package:planka_app/main.dart';
 
 /// Keychain needs signing entitlements not present in dev builds; the E2E
 /// exercises app flows, not secure storage (unit-tested separately).
-class MemStorage implements SecureKeyValueStore {
+class MemStorage extends SecureKeyValueStore {
   final Map<String, String> data = {};
   @override
   Future<String?> read(String key) async => data[key];
