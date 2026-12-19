@@ -224,15 +224,20 @@ Future<void> prepareDesktopCachePermissionsAtLaunch() async {
       );
     }
     for (final path in locations) {
-      if (preparedSupport != null &&
-          p.equals(
-            p.normalize(path),
-            p.normalize(preparedSupport.path),
-          )) {
-        continue;
-      }
       try {
-        await _restrictExistingOwnedCacheEntries(Directory(path));
+        if (await FileSystemEntity.type(path, followLinks: false) ==
+            FileSystemEntityType.notFound) {
+          continue;
+        }
+        final resolvedPath = await _resolveLinks(path);
+        if (preparedSupport != null &&
+            p.equals(
+              p.normalize(resolvedPath),
+              p.normalize(preparedSupport.path),
+            )) {
+          continue;
+        }
+        await _restrictExistingOwnedCacheEntries(Directory(resolvedPath));
       } catch (error, stackTrace) {
         logCacheFailure(
           'existing cache permission sweep failed at startup '

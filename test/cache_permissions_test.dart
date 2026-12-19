@@ -374,9 +374,18 @@ void main() {
       const appName = 'app.planka.planka_app';
       final support = Directory(
         p.join(home.path, '.local', 'share', appName),
+      );
+      await support.parent.create(recursive: true);
+      final supportTarget = Directory(
+        p.join(pathFixtures.path, 'unsafe-upgrade-support-target'),
       )..createSync(recursive: true);
+      Link(support.path).createSync(supportTarget.path);
       final fallback = await cacheFallbackDirectory(appName);
-      await fallback.create(recursive: true);
+      await fallback.parent.create(recursive: true);
+      final fallbackTarget = Directory(
+        p.join(fallback.parent.path, 'unsafe-upgrade-fallback-target'),
+      )..createSync(recursive: true);
+      Link(fallback.path).createSync(fallbackTarget.path);
 
       Future<List<String>> seedCache(Directory location, String name) async {
         final boardDirectory = Directory(
@@ -409,8 +418,8 @@ void main() {
         ];
       }
 
-      final supportEntries = await seedCache(support, 'support');
-      final fallbackEntries = await seedCache(fallback, 'fallback');
+      final supportEntries = await seedCache(supportTarget, 'support');
+      final fallbackEntries = await seedCache(fallbackTarget, 'fallback');
       await Process.run('chmod', ['0775', home.path]);
 
       // No account or cache manager is opened during this signed-out upgrade.
@@ -424,6 +433,14 @@ void main() {
             : 0x180;
         expect(_mode(path), expectedMode, reason: path);
       }
+      expect(
+        FileSystemEntity.typeSync(support.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
+      expect(
+        FileSystemEntity.typeSync(fallback.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
     },
   );
 
