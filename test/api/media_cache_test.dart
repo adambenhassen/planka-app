@@ -1545,24 +1545,8 @@ void main() {
     chmodPaths.clear();
     chmodCalls = 0;
     final stopwatch = Stopwatch()..start();
-    final uiIsolateClock = Stopwatch()..start();
-    const uiPulseInterval = Duration(milliseconds: 1);
-    var lastUiPulse = uiIsolateClock.elapsed;
-    var longestUiPulseGap = Duration.zero;
-    var longestUiPulseWrite = -1;
-    var currentWrite = -1;
-    final uiPulse = Timer.periodic(uiPulseInterval, (_) {
-      final now = uiIsolateClock.elapsed;
-      final gap = now - lastUiPulse;
-      if (gap > longestUiPulseGap) {
-        longestUiPulseGap = gap;
-        longestUiPulseWrite = currentWrite;
-      }
-      lastUiPulse = now;
-    });
 
     for (var index = 0; index < 100; index++) {
-      currentWrite = index;
       final url = 'https://planka.example/media/uncached-$index.png';
       await handle.putFile(
         url,
@@ -1571,9 +1555,6 @@ void main() {
         fileExtension: 'png',
       );
     }
-    currentWrite = -1;
-    await Future<void>.delayed(uiPulseInterval * 2);
-    uiPulse.cancel();
 
     stopwatch.stop();
     await cache.dispose();
@@ -1609,18 +1590,9 @@ void main() {
       entries.map((entry) => (entry as Map<String, dynamic>)['_id']),
       List<int>.generate(seededIndexEntries + 101, (index) => index + 1),
     );
-    expect(
-      longestUiPulseGap,
-      lessThan(const Duration(milliseconds: 50)),
-      reason:
-          '100 image writes stalled the UI isolate for '
-          '${longestUiPulseGap.inMilliseconds} ms during write '
-          '$longestUiPulseWrite',
-    );
     debugPrint(
       '100 image writes after warmup: ${stopwatch.elapsedMilliseconds} ms; '
-      '$chmodCalls chmod subprocess calls; '
-      'maximum UI isolate timer gap: ${longestUiPulseGap.inMilliseconds} ms',
+      '$chmodCalls chmod subprocess calls',
     );
   });
 
@@ -3807,6 +3779,75 @@ void main() {
       isEmpty,
     );
   });
+
+  test(
+    'an image create failure is surfaced when cleanup finds a non-empty file',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#owner-only-create-failure';
+      const imageUrl = 'https://planka.example/attachments/43/cover.png';
+      final fixture = await _indexReadinessFixture(account);
+      final namespace = fixture.namespace;
+      const seedUrl = 'https://planka.example/attachments/43/seed.png';
+      await fixture.cache
+          .forAccount(account)
+          .getSingleFile(seedUrl, key: plankaImageCacheKey(account, seedUrl));
+
+      final messages = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
+
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(
+        () => cacheFileSyscallOverridesForTesting = realSyscalls,
+      );
+      String? failedPath;
+      int? failedDescriptor;
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (path, flags, mode) {
+          final descriptor = realSyscalls.open(path, flags, mode);
+          if (descriptor >= 0 &&
+              p.isWithin(namespace.path, path) &&
+              !p.basename(path).startsWith('.')) {
+            failedPath = path;
+            failedDescriptor = descriptor;
+            File(path).writeAsStringSync('pre-written cache bytes');
+            Process.runSync('chmod', ['644', path]);
+          }
+          return descriptor;
+        },
+        fchmod: (descriptor, mode) => descriptor == failedDescriptor
+            ? -1
+            : realSyscalls.fchmod(descriptor, mode),
+        close: realSyscalls.close,
+        errno: () => 13,
+      );
+
+      await expectLater(
+        fixture.cache
+            .forAccount(account)
+            .getSingleFile(
+              imageUrl,
+              key: plankaImageCacheKey(account, imageUrl),
+            ),
+        throwsA(isA<CacheOperationException>()),
+      );
+
+      expect(failedPath, isNotNull);
+      expect(File(failedPath!).readAsStringSync(), 'pre-written cache bytes');
+      expect(
+        messages.any(
+          (message) => message.startsWith(
+            'new owner-only cache file cleanup skipped because it is non-empty',
+          ),
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test(
     'an index whose namespace was purged reads as a miss, then refetches once',

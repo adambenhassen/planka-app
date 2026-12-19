@@ -2589,15 +2589,9 @@ Future<void> _prepareOwnerOnlyFile(String path) async {
   var created = false;
   final initialType = await FileSystemEntity.type(path, followLinks: false);
   if (initialType == FileSystemEntityType.notFound) {
-    try {
-      created = await createCacheFileOwnerOnly(path);
-    } on FileSystemException {
-      // Another writer may have created the file after the initial type check.
-      if (await FileSystemEntity.type(path, followLinks: false) ==
-          FileSystemEntityType.notFound) {
-        rethrow;
-      }
-    }
+    // The syscall helper returns false only for EEXIST. Every other failure,
+    // including fchmod and close failures, must reach the cache write caller.
+    created = await createCacheFileOwnerOnly(path);
   }
   // Validate an existing path before opening it, since append mode would
   // otherwise follow a symlink before the type check. A new file was created

@@ -61,6 +61,18 @@ void main() {
 
   test('writeCacheFile creates the file owner-only before writing', () async {
     if (!posix) return;
+    final realSyscalls = cacheFileSyscallOverridesForTesting;
+    addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+    final openModes = <int>[];
+    cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+      open: (path, flags, mode) {
+        if (p.basename(path).endsWith('.tmp')) openModes.add(mode);
+        return realSyscalls.open(path, flags, mode);
+      },
+      fchmod: realSyscalls.fchmod,
+      close: realSyscalls.close,
+      errno: realSyscalls.errno,
+    );
     final realObserver = permissionCheckObserver;
     addTearDown(() => permissionCheckObserver = realObserver);
     final sizesBeforeRestriction = <int>[];
@@ -74,11 +86,107 @@ void main() {
     final file = File(p.join(root.path, 'entry.json'));
     await writeCacheFile(file, '{"ok":true}');
 
+    expect(openModes, [0x180]); // 0600 passed to open.
     expect(sizesBeforeRestriction, [0]);
     expect(modesBeforeRestriction, [0x180]); // 0600 at creation time.
     expect(file.readAsStringSync(), '{"ok":true}');
     expect(_mode(file.path), 0x180); // 0600
   });
+
+  test(
+    'createCacheFileOwnerOnly only treats EEXIST as an existing path',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'existing.json'))
+        ..writeAsStringSync('keep');
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      var fchmodCalls = 0;
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (_, _, _) => -1,
+        fchmod: (_, _) {
+          fchmodCalls++;
+          return 0;
+        },
+        close: realSyscalls.close,
+        errno: () => 17, // EEXIST on Linux and macOS.
+      );
+
+      expect(await createCacheFileOwnerOnly(file.path), isFalse);
+      expect(fchmodCalls, 0);
+
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (_, _, _) => -1,
+        fchmod: realSyscalls.fchmod,
+        close: realSyscalls.close,
+        errno: () => 13, // EACCES must not be mistaken for EEXIST.
+      );
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'open')
+              .having((error) => error.errorCode, 'errno', 13),
+        ),
+      );
+      expect(file.readAsStringSync(), 'keep');
+    },
+  );
+
+  test(
+    'a failed fchmod removes the newly created file and reports errno',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'fchmod-failure.json'));
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: realSyscalls.open,
+        fchmod: (_, _) => -1,
+        close: realSyscalls.close,
+        errno: () => 13,
+      );
+
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'fchmod')
+              .having((error) => error.errorCode, 'errno', 13),
+        ),
+      );
+      expect(file.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'a failed close removes the newly created file and reports errno',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'close-failure.json'));
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: realSyscalls.open,
+        fchmod: realSyscalls.fchmod,
+        close: (descriptor) {
+          realSyscalls.close(descriptor);
+          return -1;
+        },
+        errno: () => 5,
+      );
+
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'close')
+              .having((error) => error.errorCode, 'errno', 5),
+        ),
+      );
+      expect(file.existsSync(), isFalse);
+    },
+  );
 
   test('writeCacheFile restricts an existing world-readable file', () async {
     if (!posix) return;

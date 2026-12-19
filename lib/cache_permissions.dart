@@ -1501,6 +1501,25 @@ class CachePermissionException implements Exception {
       : 'CachePermissionException: $message ($cause)';
 }
 
+/// A POSIX syscall failed while creating an owner-only cache file.
+class CacheFileCreationException extends CachePermissionException {
+  CacheFileCreationException({
+    required String path,
+    required this.operation,
+    required this.errorCode,
+  }) : super(
+         'Owner-only cache file setup failed during $operation at '
+         '${redactDiagnostic(path)} (errno $errorCode)',
+         cause: RedactedCacheCause(
+           _CacheFileSyscallFailure(operation, errorCode),
+           StackTrace.current,
+         ),
+       );
+
+  final String operation;
+  final int errorCode;
+}
+
 class CacheSupportMigrationException extends CachePermissionException {
   CacheSupportMigrationException({RedactedCacheCause? cause})
     : super(
@@ -1513,26 +1532,96 @@ const _ownerDirectoryMode = 0x1C0; // 0700
 const _ownerFileMode = 0x180; // 0600
 const _permissionBits = 0x1FF;
 
-typedef _OpenCacheFileNative =
-    ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32, ffi.Uint32);
+typedef _OpenCacheFileNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8>,
+  ffi.Int32,
+  ffi.VarArgs<(ffi.Uint32,)>,
+);
 typedef _OpenCacheFileDart = int Function(ffi.Pointer<Utf8>, int, int);
 typedef _FchmodCacheFileNative = ffi.Int32 Function(ffi.Int32, ffi.Uint32);
 typedef _FchmodCacheFileDart = int Function(int, int);
 typedef _CloseCacheFileNative = ffi.Int32 Function(ffi.Int32);
 typedef _CloseCacheFileDart = int Function(int);
+typedef _ErrnoLocationNative = ffi.Pointer<ffi.Int32> Function();
+typedef _ErrnoLocationDart = ffi.Pointer<ffi.Int32> Function();
+
+typedef CacheFileOpenCall = int Function(String path, int flags, int mode);
+typedef CacheFileFchmodCall = int Function(int descriptor, int mode);
+typedef CacheFileCloseCall = int Function(int descriptor);
+typedef CacheFileErrnoCall = int Function();
+
+/// POSIX syscalls used by owner-only file creation, replaceable by tests.
+@visibleForTesting
+class CacheFileSyscallOverrides {
+  const CacheFileSyscallOverrides({
+    required this.open,
+    required this.fchmod,
+    required this.close,
+    required this.errno,
+  });
+
+  final CacheFileOpenCall open;
+  final CacheFileFchmodCall fchmod;
+  final CacheFileCloseCall close;
+  final CacheFileErrnoCall errno;
+}
 
 final ffi.DynamicLibrary _cachePosixLibrary = ffi.DynamicLibrary.open(
   Platform.isMacOS ? '/usr/lib/libSystem.dylib' : 'libc.so.6',
 );
-final _OpenCacheFileDart _openCacheFile = _cachePosixLibrary
+final _OpenCacheFileDart _openCacheFileNative = _cachePosixLibrary
     .lookupFunction<_OpenCacheFileNative, _OpenCacheFileDart>('open');
-final _FchmodCacheFileDart _fchmodCacheFile = _cachePosixLibrary
+final _FchmodCacheFileDart _fchmodCacheFileNative = _cachePosixLibrary
     .lookupFunction<_FchmodCacheFileNative, _FchmodCacheFileDart>('fchmod');
-final _CloseCacheFileDart _closeCacheFile = _cachePosixLibrary
+final _CloseCacheFileDart _closeCacheFileNative = _cachePosixLibrary
     .lookupFunction<_CloseCacheFileNative, _CloseCacheFileDart>('close');
+final _ErrnoLocationDart _cacheErrnoLocation = _cachePosixLibrary
+    .lookupFunction<_ErrnoLocationNative, _ErrnoLocationDart>(
+      Platform.isMacOS ? '__error' : '__errno_location',
+    );
+
+int _openCacheFileWithFfi(String path, int flags, int mode) {
+  final nativePath = path.toNativeUtf8();
+  try {
+    final descriptor = _openCacheFileNative(nativePath, flags, mode);
+    // Capture errno before freeing nativePath can make another libc call.
+    _lastOpenCacheFileError =
+        descriptor < 0 ? _cacheErrnoFromPosix() : null;
+    return descriptor;
+  } finally {
+    malloc.free(nativePath);
+  }
+}
+
+int _cacheErrnoFromPosix() => _cacheErrnoLocation().value;
+
+int? _lastOpenCacheFileError;
+CacheFileOpenCall _openCacheFile = _openCacheFileWithFfi;
+CacheFileFchmodCall _fchmodCacheFile = _fchmodCacheFileNative;
+CacheFileCloseCall _closeCacheFile = _closeCacheFileNative;
+CacheFileErrnoCall _readCacheErrno = _cacheErrnoFromPosix;
+
+@visibleForTesting
+CacheFileSyscallOverrides get cacheFileSyscallOverridesForTesting =>
+    CacheFileSyscallOverrides(
+      open: _openCacheFile,
+      fchmod: _fchmodCacheFile,
+      close: _closeCacheFile,
+      errno: _readCacheErrno,
+    );
+
+@visibleForTesting
+set cacheFileSyscallOverridesForTesting(CacheFileSyscallOverrides overrides) {
+  _lastOpenCacheFileError = null;
+  _openCacheFile = overrides.open;
+  _fchmodCacheFile = overrides.fchmod;
+  _closeCacheFile = overrides.close;
+  _readCacheErrno = overrides.errno;
+}
 
 const _linuxExclusiveCreateFlags = 0xC1; // O_WRONLY | O_CREAT | O_EXCL
 const _macosExclusiveCreateFlags = 0xA01; // O_WRONLY | O_CREAT | O_EXCL
+const _posixEexist = 17;
 
 /// Creates [path] exclusively with mode 0600 on Linux and macOS.
 ///
@@ -1541,43 +1630,80 @@ Future<bool> createCacheFileOwnerOnly(String path) async {
   if (!cachePermissionsApply) {
     throw UnsupportedError('Owner-only file creation requires Linux or macOS');
   }
-  final nativePath = path.toNativeUtf8();
-  late final int descriptor;
-  try {
-    descriptor = _openCacheFile(
-      nativePath,
-      Platform.isMacOS
-          ? _macosExclusiveCreateFlags
-          : _linuxExclusiveCreateFlags,
-      _ownerFileMode,
-    );
-  } finally {
-    malloc.free(nativePath);
-  }
+  _lastOpenCacheFileError = null;
+  final descriptor = _openCacheFile(
+    path,
+    Platform.isMacOS ? _macosExclusiveCreateFlags : _linuxExclusiveCreateFlags,
+    _ownerFileMode,
+  );
   if (descriptor < 0) {
-    if (await FileSystemEntity.type(path, followLinks: false) !=
-        FileSystemEntityType.notFound) {
-      return false;
-    }
-    throw FileSystemException('Cache file could not be created', path);
+    final errorCode = _lastOpenCacheFileError ?? _readCacheErrno();
+    if (errorCode == _posixEexist) return false;
+    throw CacheFileCreationException(
+      path: path,
+      operation: 'open',
+      errorCode: errorCode,
+    );
   }
 
-  final modeSet = _fchmodCacheFile(descriptor, _ownerFileMode) == 0;
-  final closed = _closeCacheFile(descriptor) == 0;
-  if (!modeSet || !closed) {
+  final fchmodResult = _fchmodCacheFile(descriptor, _ownerFileMode);
+  final fchmodError = fchmodResult == 0 ? null : _readCacheErrno();
+  final closeResult = _closeCacheFile(descriptor);
+  final closeError = closeResult == 0 ? null : _readCacheErrno();
+  if (fchmodError != null || closeError != null) {
     await _deleteNewOwnerOnlyFile(File(path));
-    throw FileSystemException('Cache file could not be restricted', path);
+    if (fchmodError != null) {
+      if (closeError != null) {
+        logCacheFailure(
+          'owner-only cache file close failed during fchmod cleanup at '
+          '${redactDiagnostic(path)} (errno $closeError)',
+          error: _CacheFileSyscallFailure('close', closeError),
+          stackTrace: StackTrace.current,
+        );
+      }
+      throw CacheFileCreationException(
+        path: path,
+        operation: 'fchmod',
+        errorCode: fchmodError,
+      );
+    }
+    throw CacheFileCreationException(
+      path: path,
+      operation: 'close',
+      errorCode: closeError!,
+    );
   }
   return true;
 }
 
+class _CacheFileSyscallFailure implements Exception {
+  const _CacheFileSyscallFailure(this.operation, this.errorCode);
+
+  final String operation;
+  final int errorCode;
+
+  @override
+  String toString() => 'POSIX $operation failed (errno $errorCode)';
+}
+
 Future<void> _deleteNewOwnerOnlyFile(File file) async {
   try {
-    if (await FileSystemEntity.type(file.path, followLinks: false) !=
-        FileSystemEntityType.file) {
+    final type = await FileSystemEntity.type(file.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) return;
+    if (type != FileSystemEntityType.file) {
+      logCacheFailure(
+        'new owner-only cache file cleanup skipped because the entry changed '
+        'type at ${redactDiagnostic(file.path)}',
+      );
       return;
     }
-    if (await file.length() != 0) return;
+    if (await file.length() != 0) {
+      logCacheFailure(
+        'new owner-only cache file cleanup skipped because it is non-empty at '
+        '${redactDiagnostic(file.path)}',
+      );
+      return;
+    }
     await file.delete();
   } catch (error, stackTrace) {
     logCacheFailure(
