@@ -34,15 +34,19 @@ owner chose which server to connect to.
 On desktop, `FileKeyValueStore` keeps each value in a file under
 `$HOME/.planka_app/`. The directory is set to `700` and each file to `600`,
 after the write, by shelling out to `chmod`. The keychain is not used on
-desktop because unsigned local builds cannot use it. Linux does link
-`flutter_secure_storage_linux` (libsecret), but the app does not call it there.
+desktop because unsigned local builds cannot use it. On Linux the account
+store uses the Secret Service keyring through `flutter_secure_storage_linux`
+(libsecret) when one is reachable. It moves existing file values into the
+keyring on first use and falls back to the file store when no keyring is
+reachable or a keyring call fails, including when a call fails because the
+keyring is locked (MAIN-5211).
 
 ## Threats and handling
 
 | # | Threat | Handling | Residual risk |
 | - | ------ | -------- | ------------- |
 | 1 | Another local user reads the token. | `700` directory and `600` file. | `chmod` is best-effort: a failure is ignored, so the file keeps its default mode. On first creation the file exists with the umask default until `chmod` runs. Windows has no `chmod`; it relies on the profile's ACLs. |
-| 2 | Another process running as the same user reads the token. | None. The token is plaintext on disk. | Accepted for all desktop builds. The owner's user account is the trust boundary. A libsecret-backed store on Linux would reduce this; it is an app code change and is not in MAIN-435. |
+| 2 | Another process running as the same user reads the token. | On Linux while Secret Service calls succeed, the token is in the keyring, not in a file (MAIN-5211). If a keyring call fails (for example, because the service is unavailable or locked), the app falls back to plaintext file storage. Elsewhere, none: the token is plaintext on disk. | Accepted for all desktop builds. The owner's user account is the trust boundary. On Linux, a process running as the same user can still ask an unlocked keyring for the token. |
 | 3 | The token leaks through home backups, dotfile sync or a copied home directory. | None in the app. | Accepted. The owner controls those tools. |
 | 4 | `HOME` is unset, so the store falls back to `Directory.systemTemp` (`/tmp` on Linux). A local attacker who pre-creates `/tmp/.planka_app`, or a symlink at that path, can read the token or redirect the write. | When `HOME` and `USERPROFILE` are both unset or empty, the store reads and writes nothing, so the temp directory is never used. Sign-in reports that the account cannot be saved and keeps no session. | Low likelihood on a normal desktop session, where `HOME` is set. High impact if the fallback were used: token disclosure to another local user. |
 | 5 | The token appears in logs, errors or the UI. | `registerSecret(token)` adds the token to the redaction set, and `redactDiagnostic` applies it at diagnostic and UI boundaries. | Redaction covers the boundaries it is applied to. It does not cover data the app writes without passing through them. |

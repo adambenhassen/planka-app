@@ -88,8 +88,10 @@ downloaded attachments). The plugins use these Linux implementations:
 | `url_launcher` | `url_launcher_linux` (GTK) | `libgtk-3-0` |
 | `open_filex` | none; runs `xdg-open` through `Process` | `xdg-utils` |
 
-On desktop the app keeps its account store in owner-only files rather than
-the keyring, so `flutter_secure_storage` is linked but not called there.
+On Linux the account store uses the Secret Service keyring (through
+`flutter_secure_storage`) whenever one is reachable, and falls back to
+owner-only files under `$HOME/.planka_app/` when none is. macOS and Windows
+keep their account store in owner-only files.
 
 Sign in with your server URL (e.g. `https://planka.example.com`), email or username, and password.
 

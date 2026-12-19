@@ -94,6 +94,42 @@ class AppLocalizationsEn extends AppLocalizations {
       'No home directory is set, so this account cannot be saved.';
 
   @override
+  String get errorAppAlreadyOpen =>
+      'Planka is already open for this profile. Close the other Planka window, then start Planka again.';
+
+  @override
+  String get errorStartupRestore =>
+      'Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.';
+
+  @override
+  String get noticeKeyringFileFallback =>
+      'Planka could not verify access to the system keyring. Saved sign-in tokens are stored unencrypted in your profile folder. Start or unlock the system keyring, then restart Planka.';
+
+  @override
+  String get noticeProfileStorageUnavailable =>
+      'Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.';
+
+  @override
+  String get noticeSavedAccountsUnavailable =>
+      'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.';
+
+  @override
+  String get noticeCorruptProfileData =>
+      'Some saved profile data could not be verified. Sign in again to restore access. If the saved account list is unreadable, signing in replaces it after a recovery copy is saved.';
+
+  @override
+  String get noticeSignInBlocked =>
+      'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile folder permissions, then restart Planka.';
+
+  @override
+  String get noticeExpiredAccountPruningFailed =>
+      'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.';
+
+  @override
+  String get noticeExpiredAccountSelectionFailed =>
+      'Planka signed you out after the session expired but could not clear the saved current account. Check profile storage before restarting Planka.';
+
+  @override
   String get loginSubtitle => 'Sign in to your server';
 
   @override

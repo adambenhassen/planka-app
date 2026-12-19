@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 
 import '../api/models.dart';
 import '../api/planka_api.dart';
@@ -15,12 +17,80 @@ import 'accounts.dart';
 final accountStoreProvider = Provider<AccountStore>((ref) {
   // Mobile has a hardware-backed keystore/keychain — use it. Desktop builds are
   // unsigned locally, so the keychain is unavailable there (errSecMissingEntitlement);
-  // fall back to an owner-only file under the app's home dir instead.
-  final SecureKeyValueStore store = (Platform.isAndroid || Platform.isIOS)
-      ? const FlutterSecureKeyValueStore()
-      : desktopKeyValueStoreFor(Platform.environment);
+  // fall back to an owner-only file under the app's home dir instead. Linux
+  // uses the Secret Service keyring whenever one is reachable.
+  final SecureKeyValueStore store = accountKeyValueStoreForPlatform(
+    isMobile: Platform.isAndroid || Platform.isIOS,
+    isLinux: Platform.isLinux,
+    environment: Platform.environment,
+    onFallback: (notice) =>
+        ref.read(keyringFallbackNoticeProvider.notifier).report(notice),
+  );
   return AccountStore(store);
 });
+
+String _expiryStorageFailureKind(Object error) => switch (error) {
+  PlatformException(:final code) => 'PlatformException($code)',
+  FileSystemException(:final osError) when osError != null =>
+    'FileSystemException(${osError.errorCode})',
+  ProcessException(:final errorCode) => 'ProcessException($errorCode)',
+  _ => '${error.runtimeType}',
+};
+
+/// Selects the account store for the current platform. Platform flags are
+/// parameters so the Linux wiring can be verified without changing the host.
+SecureKeyValueStore accountKeyValueStoreForPlatform({
+  required bool isMobile,
+  required bool isLinux,
+  required Map<String, String> environment,
+  SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
+  KeyringFallbackCallback? onFallback,
+}) {
+  if (isMobile) return keyring;
+  if (isLinux) {
+    return linuxKeyValueStoreFor(
+      environment,
+      keyring: keyring,
+      onFallback: onFallback,
+    );
+  }
+  return desktopKeyValueStoreFor(environment);
+}
+
+final keyringFallbackNoticeProvider =
+    NotifierProvider<
+      KeyringFallbackNoticeNotifier,
+      Set<KeyringFallbackNotice>
+    >(
+      KeyringFallbackNoticeNotifier.new,
+    );
+
+class KeyringFallbackNoticeNotifier
+    extends Notifier<Set<KeyringFallbackNotice>> {
+  @override
+  Set<KeyringFallbackNotice> build() => const {};
+
+  void report(KeyringFallbackNotice notice) {
+    if (state.contains(notice)) return;
+    state = Set.unmodifiable({...state, notice});
+  }
+
+  void dismiss(KeyringFallbackNotice notice) {
+    if (!state.contains(notice)) return;
+    state = Set.unmodifiable({...state}..remove(notice));
+  }
+}
+
+void _handleProfileStateException(
+  Ref ref,
+  CorruptProfileStateException error,
+) {
+  final notice = error.blocksSignIn
+      ? KeyringFallbackNotice.signInBlocked
+      : KeyringFallbackNotice.corruptProfileData;
+  if (error.blocksSignIn) ref.read(signInBlockedProvider.notifier).block();
+  ref.read(keyringFallbackNoticeProvider.notifier).report(notice);
+}
 
 /// Desktop store for [environment]. With no home directory it persists nothing,
 /// rather than falling back to the system temp directory, where another local
@@ -30,6 +100,19 @@ SecureKeyValueStore desktopKeyValueStoreFor(Map<String, String> environment) {
   if (home == null) return const NoHomeKeyValueStore();
   return FileKeyValueStore(Directory('$home/.planka_app'));
 }
+
+/// Linux store for [environment]: the Secret Service keyring when reachable,
+/// otherwise the file store from [desktopKeyValueStoreFor]. [keyring] is the
+/// keyring the store uses, so tests can inject one.
+SecureKeyValueStore linuxKeyValueStoreFor(
+  Map<String, String> environment, {
+  SecureKeyValueStore keyring = const FlutterSecureKeyValueStore(),
+  KeyringFallbackCallback? onFallback,
+}) => linuxKeyValueStore(
+  home: _desktopHome(environment),
+  keyring: keyring,
+  onFallback: onFallback,
+);
 
 /// HOME, then USERPROFILE. Null when neither is set to a non-empty value.
 String? _desktopHome(Map<String, String> environment) {
@@ -43,6 +126,17 @@ String? _desktopHome(Map<String, String> environment) {
 final accountsProvider = AsyncNotifierProvider<AccountsNotifier, List<Account>>(
   AccountsNotifier.new,
 );
+
+final signInBlockedProvider = NotifierProvider<SignInBlockedNotifier, bool>(
+  SignInBlockedNotifier.new,
+);
+
+class SignInBlockedNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void block() => state = true;
+}
 
 /// Changes whenever a completed account removal invalidates account-backed
 /// state. State providers watch this epoch so their in-memory values cannot
@@ -83,6 +177,7 @@ final cacheLifecycleProvider = Provider<AccountCacheLifecycle>(
 
 class AccountsNotifier extends AsyncNotifier<List<Account>> {
   Future<void> _mutationTail = Future<void>.value();
+  final _pendingRemovals = <String>{};
 
   Future<T> _serializeMutation<T>(Future<T> Function() mutation) {
     final previous = _mutationTail;
@@ -100,8 +195,21 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
   @override
   Future<List<Account>> build() async {
     final store = ref.read(accountStoreProvider);
-    final accounts = await store.load();
-    final removalIntents = await store.loadRemovalFailures();
+    List<Account> accounts;
+    try {
+      accounts = await store.load();
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
+      accounts = [];
+    }
+    final Set<String> removalIntents;
+    try {
+      removalIntents = await store.loadRemovalFailures();
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
+      return [];
+    }
+    _pendingRemovals.addAll(removalIntents);
     final lifecycle = ref.read(cacheLifecycleProvider);
     for (final accountId in removalIntents) {
       lifecycle.restoreRemovalFailure(accountId);
@@ -114,117 +222,169 @@ class AccountsNotifier extends AsyncNotifier<List<Account>> {
 
   Future<void> upsert(Account account) => _serializeMutation(() async {
     // Await the loaded list so a call during loading can't drop stored accounts.
-    final list = <Account>[...await future]
+    final current = await future;
+    if (ref.read(signInBlockedProvider)) {
+      throw const CorruptProfileStateException();
+    }
+    final list = <Account>[...current]
       ..removeWhere((a) => a.id == account.id)
       ..add(account);
-    await ref.read(accountStoreProvider).save(list);
+    try {
+      await ref.read(accountStoreProvider).save(list);
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
+      rethrow;
+    }
     // A successful removal leaves its old handles permanently closed. Only a
     // newly persisted authenticated account may explicitly reopen that id.
     ref.read(cacheLifecycleProvider).reopen(account.id);
     state = AsyncData(list);
   });
 
-  Future<void> remove(String accountId) => _serializeMutation(() async {
-    final lifecycle = ref.read(cacheLifecycleProvider);
+  Future<void> removeExpired(Account expected) => _serializeMutation(() async {
+    if (_pendingRemovals.contains(expected.id)) return;
     final store = ref.read(accountStoreProvider);
-    Object? firstFailure;
-    StackTrace? firstFailureStack;
-    // Persist the removal intent before closing the shared cache barrier. This
-    // makes a crash between barrier establishment and purge fail closed on
-    // restart.
-    try {
-      // The durable intent must precede the in-memory barrier. A process crash
-      // after the barrier and before this write must not reopen the account.
-      await store.markRemovalFailed(accountId);
-    } catch (e, s) {
-      throw CachePurgeException('account', e, s);
-    }
-    // The barrier covers every cache family and every caller that retained a
-    // handle before removal began.
-    final removalBarrier = lifecycle.beginRemoval(accountId);
-    // Keep the target selected until local cleanup commits so the user can
-    // switch to another saved account while remote revocation is in flight.
-    // The epoch and lifecycle barrier make the target's state and transports
-    // unavailable during that window without routing the user through login.
-    ref.read(accountStateEpochProvider.notifier).invalidate();
-    try {
-      await removalBarrier;
-    } catch (e, s) {
-      firstFailure ??= e;
-      firstFailureStack ??= s;
-    }
-    final list = <Account>[...await future]
-      ..removeWhere((a) => a.id == accountId);
+    if (!store.shouldPruneExpiredAccounts) return;
+    final current = await future;
+    final list = current
+        .where(
+          (account) =>
+              account.id != expected.id || account.token != expected.token,
+        )
+        .toList();
+    if (list.length == current.length) return;
+    await store.save(list);
+    state = AsyncData(list);
+  });
 
-    // Both cache families are account-owned. Attempt both even when the first
-    // purge fails, and keep the account record until every target is gone so a
-    // caller cannot mistake a partial purge for successful removal.
-    try {
-      await ref.read(envelopeCacheProvider).purgeAccount(accountId);
-    } catch (e, s) {
-      firstFailure = e;
-      firstFailureStack = s;
-    }
-    try {
-      await ref.read(imageCacheProvider).purgeAccount(accountId);
-    } catch (e, s) {
-      firstFailure ??= e;
-      firstFailureStack ??= s;
-    }
-    if (firstFailure != null) {
-      Object? markerFailure;
-      StackTrace? markerFailureStack;
+  Future<void> remove(String accountId) async {
+    final accountToDeselect = await _serializeMutation<Account?>(() async {
+      final lifecycle = ref.read(cacheLifecycleProvider);
+      final store = ref.read(accountStoreProvider);
+      Object? firstFailure;
+      StackTrace? firstFailureStack;
+      final alreadyPending = _pendingRemovals.contains(accountId);
+      _pendingRemovals.add(accountId);
+      // Persist the removal intent before closing the shared cache barrier. This
+      // makes a crash between barrier establishment and purge fail closed on
+      // restart.
       try {
+        // The durable intent must precede the in-memory barrier. A process crash
+        // after the barrier and before this write must not reopen the account.
         await store.markRemovalFailed(accountId);
       } catch (e, s) {
-        markerFailure = e;
-        markerFailureStack = s;
+        if (!alreadyPending) _pendingRemovals.remove(accountId);
+        throw CachePurgeException('account', e, s);
       }
-      throw CachePurgeException(
-        'account',
-        markerFailure ?? firstFailure,
-        markerFailureStack ?? firstFailureStack ?? StackTrace.current,
-      );
-    }
-
-    final accountsBeforeRemoval = <Account>[...await future];
-    var accountListSaved = false;
-    try {
-      await store.save(list);
-      accountListSaved = true;
-      await store.clearRemovalFailed(accountId);
-    } catch (e, s) {
-      Object? persistenceFailure = e;
-      StackTrace persistenceFailureStack = s;
+      // The barrier covers every cache family and every caller that retained a
+      // handle before removal began.
+      final removalBarrier = lifecycle.beginRemoval(accountId);
+      // Keep the target selected until local cleanup commits so the user can
+      // switch to another saved account while remote revocation is in flight.
+      // The epoch and lifecycle barrier make the target's state and transports
+      // unavailable during that window without routing the user through login.
+      ref.read(accountStateEpochProvider.notifier).invalidate();
       try {
-        await store.markRemovalFailed(accountId);
-      } catch (markerError, markerStack) {
-        persistenceFailure = markerError;
-        persistenceFailureStack = markerStack;
+        await removalBarrier;
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
       }
-      if (accountListSaved) {
+      final list = <Account>[...await future]
+        ..removeWhere((a) => a.id == accountId);
+
+      // Both cache families are account-owned. Attempt both even when the first
+      // purge fails, and keep the account record until every target is gone so a
+      // caller cannot mistake a partial purge for successful removal.
+      try {
+        await ref.read(envelopeCacheProvider).purgeAccount(accountId);
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
+      }
+      try {
+        await ref.read(imageCacheProvider).purgeAccount(accountId);
+      } catch (e, s) {
+        firstFailure ??= e;
+        firstFailureStack ??= s;
+      }
+      if (firstFailure != null) {
         try {
-          await store.save(accountsBeforeRemoval);
-        } catch (restoreError, restoreStack) {
-          persistenceFailure = restoreError;
-          persistenceFailureStack = restoreStack;
+          await store.markRemovalFailed(accountId);
+        } catch (e) {
+          debugPrint(
+            'CurrentAccountNotifier account removal marker retry failed: '
+            '${_expiryStorageFailureKind(e)}',
+          );
         }
+        throw CachePurgeException(
+          'account',
+          firstFailure,
+          firstFailureStack ?? StackTrace.current,
+        );
       }
-      throw CachePurgeException(
-        'account',
-        persistenceFailure,
-        persistenceFailureStack,
-      );
-    }
-    state = AsyncData(list);
-    lifecycle.completeRemoval(accountId);
-    final current = ref.read(currentAccountProvider);
-    if (current != null && current.id == accountId) {
+
+      final accountsBeforeRemoval = <Account>[...await future];
+      var accountListSaved = false;
+      try {
+        await store.save(list);
+        accountListSaved = true;
+        await store.clearRemovalFailed(accountId);
+      } catch (e, s) {
+        try {
+          await store.markRemovalFailed(accountId);
+        } catch (markerError) {
+          debugPrint(
+            'CurrentAccountNotifier account removal marker restore failed: '
+            '${_expiryStorageFailureKind(markerError)}',
+          );
+          ref
+              .read(keyringFallbackNoticeProvider.notifier)
+              .report(KeyringFallbackNotice.profileStorageUnavailable);
+        }
+        if (accountListSaved) {
+          try {
+            await store.save(accountsBeforeRemoval);
+          } catch (restoreError) {
+            debugPrint(
+              'CurrentAccountNotifier account removal account list restore failed: '
+              '${_expiryStorageFailureKind(restoreError)}',
+            );
+            ref
+                .read(keyringFallbackNoticeProvider.notifier)
+                .report(KeyringFallbackNotice.profileStorageUnavailable);
+            try {
+              state = AsyncData(await store.load());
+            } on CorruptProfileStateException catch (stateError, stackTrace) {
+              _handleProfileStateException(ref, stateError);
+              state = stateError.blocksSignIn
+                  ? AsyncError<List<Account>>(stateError, stackTrace)
+                  : const AsyncData<List<Account>>([]);
+            } catch (stateError, stackTrace) {
+              debugPrint(
+                'CurrentAccountNotifier account removal account list reload '
+                'failed: ${_expiryStorageFailureKind(stateError)}',
+              );
+              state = AsyncError<List<Account>>(stateError, stackTrace);
+            }
+          }
+        }
+        throw CachePurgeException('account', e, s);
+      }
+      state = AsyncData(list);
+      lifecycle.completeRemoval(accountId);
+      _pendingRemovals.remove(accountId);
+      final current = ref.read(currentAccountProvider);
+      return current != null && current.id == accountId ? current : null;
+    });
+    // Expiry takes the selection queue before the mutation queue. Release the
+    // mutation queue before entering selection so the queues cannot deadlock.
+    if (accountToDeselect != null) {
       await ref
           .read(currentAccountProvider.notifier)
-          .selectIfCurrent(current, null, invalidateState: false);
+          .selectIfCurrent(accountToDeselect, null, invalidateState: false);
     }
-  });
+  }
 }
 
 final currentAccountProvider =
@@ -260,11 +420,26 @@ class CurrentAccountNotifier extends Notifier<Account?> {
 
   Future<void> restore() async {
     final store = ref.read(accountStoreProvider);
-    final id = await store.readCurrentId();
+    final String? id;
+    try {
+      id = await store.readCurrentId();
+    } on CorruptProfileStateException catch (error) {
+      _handleProfileStateException(ref, error);
+      return;
+    }
+    if (ref.read(signInBlockedProvider)) return;
     if (id == null) return;
     final accounts = await ref.read(accountsProvider.future);
     final restored = accounts.where((a) => a.id == id).firstOrNull;
-    if (restored != null) await select(restored);
+    if (restored != null) {
+      await _enqueueSelection(
+        () => _selectNow(
+          restored,
+          invalidateState: true,
+          persistCurrentId: false,
+        ),
+      );
+    }
   }
 
   Future<void> select(Account? account, {bool invalidateState = true}) {
@@ -294,13 +469,69 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   Future<void> expireIfCurrent(Account expected) {
     return _enqueueSelection(() async {
       if (!_sameAccount(state, expected)) return;
-      await _selectNow(
-        null,
-        invalidateState: true,
-        beforePublish: () =>
-            ref.read(authExpiredProvider.notifier).expire(expected),
-      );
+      try {
+        try {
+          await ref.read(accountsProvider.notifier).removeExpired(expected);
+        } on PlatformException catch (error) {
+          _reportPruningFailure(error);
+        } on MissingPluginException catch (error) {
+          _reportPruningFailure(error);
+        } on FileSystemException catch (error) {
+          _reportPruningFailure(error);
+        } on ProcessException catch (error) {
+          _reportPruningFailure(error);
+        } on AppAlreadyOpenException catch (error) {
+          _reportPruningFailure(error);
+        } on AccountStorageUnavailableException catch (error) {
+          _reportPruningFailure(error);
+        } on CorruptProfileStateException catch (error) {
+          _reportPruningFailure(error);
+        }
+      } finally {
+        try {
+          await _selectNow(
+            null,
+            invalidateState: true,
+            beforePublish: () =>
+                ref.read(authExpiredProvider.notifier).expire(expected),
+          );
+        } on PlatformException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on MissingPluginException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on FileSystemException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on ProcessException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on AppAlreadyOpenException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on AccountStorageUnavailableException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        } on CorruptProfileStateException catch (error) {
+          _reportExpiredAccountSelectionFailure(error);
+        }
+      }
     });
+  }
+
+  void _reportExpiredAccountSelectionFailure(Object error) {
+    debugPrint(
+      'CurrentAccountNotifier expired-account selection failed: '
+      '${_expiryStorageFailureKind(error)}',
+    );
+    ref
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.expiredAccountSelectionFailed);
+  }
+
+  void _reportPruningFailure(Object error) {
+    debugPrint(
+      'CurrentAccountNotifier expired-account pruning failed: '
+      '${_expiryStorageFailureKind(error)}',
+    );
+    ref
+        .read(keyringFallbackNoticeProvider.notifier)
+        .report(KeyringFallbackNotice.expiredAccountPruningFailed);
   }
 
   Future<void> _enqueueSelection(Future<void> Function() task) {
@@ -323,8 +554,12 @@ class CurrentAccountNotifier extends Notifier<Account?> {
   Future<void> _selectNow(
     Account? account, {
     required bool invalidateState,
+    bool persistCurrentId = true,
     void Function()? beforePublish,
   }) async {
+    if (account != null && ref.read(signInBlockedProvider)) {
+      throw const CorruptProfileStateException();
+    }
     final previous = state;
     final credentialsChanged = previous == null
         ? account != null
@@ -346,13 +581,16 @@ class CurrentAccountNotifier extends Notifier<Account?> {
     beforePublish?.call();
     state = account;
     final store = ref.read(accountStoreProvider);
-    await store.writeCurrentId(account?.id);
+    if (persistCurrentId) await store.writeCurrentId(account?.id);
   }
 
   /// Completes login for an already-authenticated [api]: fetches the profile,
   /// assembles and stores the account, then selects it. Keeps the repository
   /// and model layers out of the login UI.
   Future<void> signIn(PlankaApi api, String serverUrl) async {
+    if (ref.read(signInBlockedProvider)) {
+      throw const CorruptProfileStateException();
+    }
     final me = PlankaUser.fromJson((await PlankaRepo(api).me()).item);
     final account = Account(
       serverUrl: serverUrl,

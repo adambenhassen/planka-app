@@ -5,18 +5,29 @@ import '../auth/accounts.dart';
 import '../l10n/gen/app_localizations.dart';
 import '../security_redaction.dart';
 
+/// Safe startup state used in place of exposing an internal restore error.
+class StartupRestoreFailure implements Exception {
+  const StartupRestoreFailure();
+}
+
+/// The user-facing text for [error].
+String apiErrorMessage(BuildContext context, Object error) => switch (error) {
+  ApiException(statusCode: 401) =>
+    AppLocalizations.of(context).errorInvalidCredentials,
+  ApiException(:final message) => message,
+  AccountStorageUnavailableException() =>
+    AppLocalizations.of(context).errorNoHomeDirectory,
+  CorruptProfileStateException() =>
+      AppLocalizations.of(context).noticeSignInBlocked,
+  AppAlreadyOpenException() => AppLocalizations.of(context).errorAppAlreadyOpen,
+  StartupRestoreFailure() => AppLocalizations.of(context).errorStartupRestore,
+  _ => redactDiagnostic(error),
+};
+
 /// Single place all API errors surface to the user.
 void showApiError(BuildContext context, Object error) {
-  final message = switch (error) {
-    ApiException(statusCode: 401) =>
-      AppLocalizations.of(context).errorInvalidCredentials,
-    ApiException(:final message) => message,
-    AccountStorageUnavailableException() =>
-      AppLocalizations.of(context).errorNoHomeDirectory,
-    _ => redactDiagnostic(error),
-  };
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-    content: Text(message),
+    content: Text(apiErrorMessage(context, error)),
     backgroundColor: Theme.of(context).colorScheme.error,
   ));
 }

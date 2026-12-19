@@ -262,6 +262,60 @@ abstract class AppLocalizations {
   /// **'No home directory is set, so this account cannot be saved.'**
   String get errorNoHomeDirectory;
 
+  /// Snackbar shown when a second instance starts while another holds this Linux profile
+  ///
+  /// In en, this message translates to:
+  /// **'Planka is already open for this profile.'**
+  String get errorAppAlreadyOpen;
+
+  /// Shown on startup when a saved session cannot be restored for an unexpected reason
+  ///
+  /// In en, this message translates to:
+  /// **'Unable to restore your saved session. Check that profile storage is accessible, then restart Planka.'**
+  String get errorStartupRestore;
+
+  /// Persistent banner explaining that account data is using the local file store because the keyring could not be verified
+  ///
+  /// In en, this message translates to:
+  /// **'Planka could not verify access to the system keyring. It is using local file storage for this launch.'**
+  String get noticeKeyringFileFallback;
+
+  /// Persistent banner explaining that profile file operations failed during account storage reconciliation
+  ///
+  /// In en, this message translates to:
+  /// **'Planka could not check a profile file, so account storage could not be verified. Check profile permissions and restart Planka.'**
+  String get noticeProfileStorageUnavailable;
+
+  /// Persistent banner shown when a flagged Linux profile cannot read saved accounts
+  ///
+  /// In en, this message translates to:
+  /// **'Saved accounts are unavailable because their stored account data could not be read. Check the system keyring and profile file permissions, then restart Planka.'**
+  String get noticeSavedAccountsUnavailable;
+
+  /// Persistent banner explaining that saved account data could not be restored and sign-in can recover access
+  ///
+  /// In en, this message translates to:
+  /// **'Some saved profile data could not be verified. Sign in again to restore access.'**
+  String get noticeCorruptProfileData;
+
+  /// Banner and error message explaining that unverified profile data blocks sign-in for this launch and how to recover
+  ///
+  /// In en, this message translates to:
+  /// **'Sign-in is blocked for this launch because saved profile data could not be verified. Check the system keyring and profile folder permissions, then restart Planka.'**
+  String get noticeSignInBlocked;
+
+  /// Persistent banner explaining that an expired account could not be removed from partial Linux profile storage
+  ///
+  /// In en, this message translates to:
+  /// **'Planka could not save the removal of an expired account. It may reappear after restart; check profile storage.'**
+  String get noticeExpiredAccountPruningFailed;
+
+  /// Persistent banner explaining that Planka signed out after an expired session but could not clear the saved current account
+  ///
+  /// In en, this message translates to:
+  /// **'Planka signed you out after the session expired but could not clear the saved current account. Check profile storage before restarting Planka.'**
+  String get noticeExpiredAccountSelectionFailed;
+
   /// Subtitle under the app name on the login screen
   ///
   /// In en, this message translates to:
