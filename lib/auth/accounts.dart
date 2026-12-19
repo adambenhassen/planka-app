@@ -1252,11 +1252,15 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     if (!await _deleteStagedFile(key)) {
       // The merged value is verified, so it remains authoritative this launch
       // even though the leftover stage prevents reconciliation from finishing.
-      _setLaunchValue(
-        key,
-        combined,
-        keyringBacked: storageKey == _AccountStorageKey.accounts,
-      );
+      if (storageKey == _removalKey) {
+        _rememberVerifiedRemovalState(combined);
+      } else {
+        _setLaunchValue(
+          key,
+          combined,
+          keyringBacked: storageKey == _AccountStorageKey.accounts,
+        );
+      }
       return false;
     }
     return true;

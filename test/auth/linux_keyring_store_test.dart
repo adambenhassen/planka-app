@@ -4996,6 +4996,7 @@ void main() {
         await innerFiles.write('accounts', jsonEncode([accountC.toJson()]));
         await innerFiles.write(_markerKey('accounts'), 'merge');
         await innerFiles.write('accountRemovalFailures', jsonEncode([]));
+        // The first read is `_stageLegacyValues`; fail the reconcile read.
         final files = _FailNthFileRead(
           innerFiles,
           'accountRemovalFailures',
@@ -5043,6 +5044,59 @@ void main() {
           {accountA.id},
         );
         expect(recoveredLifecycle.isUsable(accountA.id), isFalse);
+      },
+    );
+
+    test(
+      'a failed staged removal cleanup keeps a replacement account signed in',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountB.toJson()])
+          ..data['accountRemovalFailures'] = jsonEncode([])
+          ..data['accountRemovalFailures.premerge'] = jsonEncode([])
+          ..unwritableKeys.add('accounts');
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('accounts', jsonEncode([accountA.toJson()]));
+        await innerFiles.write(_markerKey('accounts'), 'replace');
+        await innerFiles.write('currentAccountId', accountA.id);
+        await innerFiles.write(_markerKey('currentAccountId'), 'replace');
+        await innerFiles.write('accountRemovalFailures', jsonEncode([]));
+        await innerFiles.write(_markerKey('accountRemovalFailures'), 'merge');
+        await innerFiles.write(
+          'staged.accountRemovalFailures',
+          'accountRemovalFailures',
+        );
+        final files = _FaultyFiles(
+          innerFiles,
+          failDelete: {'staged.accountRemovalFailures'},
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(
+          await innerFiles.read(_markerKey('accountRemovalFailures')),
+          isNull,
+        );
+        expect(
+          await innerFiles.read('staged.accountRemovalFailures'),
+          'accountRemovalFailures',
+        );
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
       },
     );
 
@@ -5115,6 +5169,7 @@ void main() {
           'currentAccountId',
           'https://stale.example#stale',
         );
+        // The first read is `_stageLegacyValues`; fail the reconcile read.
         final files = _FailNthFileRead(innerFiles, 'currentAccountId', 2);
         final container = ProviderContainer(
           overrides: [
