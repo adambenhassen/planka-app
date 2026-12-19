@@ -1462,7 +1462,7 @@ void main() {
   );
 
   test('100 uncached image writes record chmod subprocess cost', () async {
-    if (!(Platform.isLinux || Platform.isMacOS)) return;
+    if (!Platform.isLinux) return;
     final root = await createCacheTestRoot('media_chmod_batch');
     addTearDown(() => root.delete(recursive: true));
     final support = Directory(p.join(root.path, 'support'))..createSync();

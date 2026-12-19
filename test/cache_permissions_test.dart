@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -255,6 +256,13 @@ void main() {
         '$account-board',
         Envelope(item: const {}, items: const [], included: Included(null)),
       );
+      if (Platform.isMacOS) {
+        final previousIndexStoreFactory = indexStoreFactory;
+        indexStoreFactory = (index) => JsonCacheInfoRepository.withFile(
+          File(index),
+        );
+        addTearDown(() => indexStoreFactory = previousIndexStoreFactory);
+      }
       final mediaCache = AccountImageCacheManager(lifecycle: lifecycle);
       addTearDown(mediaCache.dispose);
       const imageUrl = 'https://planka.example/media/shared-sweep.png';
