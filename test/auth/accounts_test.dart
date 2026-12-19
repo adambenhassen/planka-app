@@ -537,16 +537,25 @@ void main() {
       final realDataHome = linuxXdgDataHomePath;
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
       addTearDown(() {
         cachePlatformName = realPlatform;
         linuxXdgDataHomePath = realDataHome;
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
       });
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async =>
+          ProcessResult(
+            0,
+            0,
+            executable == 'id' ? 'primary-group\n' : 'other-group\n',
+            '',
+          );
       resetCachePermissionProcessStateForTesting();
 
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -687,17 +696,26 @@ void main() {
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
       final realOwnership = cacheOwnershipProcess;
+      final realGroupProcess = cachePrimaryGroupProcess;
       addTearDown(() {
         cachePlatformName = realPlatform;
         linuxXdgDataHomePath = realDataHome;
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
         cacheOwnershipProcess = realOwnership;
+        cachePrimaryGroupProcess = realGroupProcess;
       });
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async =>
+          ProcessResult(
+            0,
+            0,
+            executable == 'id' ? 'primary-group\n' : 'other-group\n',
+            '',
+          );
       resetCachePermissionProcessStateForTesting();
       final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
       final foreignUid = int.parse(uid) == 0 ? '1' : '0';

@@ -35,6 +35,7 @@ String Function() cachePlatformName = () => Platform.operatingSystem;
 /// A resolved cache directory and any one-time preparation it requires.
 /// Callers can access its path only after [prepare] completes.
 class CacheSupportLocation {
+  @visibleForTesting
   factory CacheSupportLocation.forTestOverride(Directory directory) =>
       CacheSupportLocation._withoutPreparation(directory);
 
@@ -442,7 +443,7 @@ String? Function() homeDirectory = () => Platform.environment['HOME'];
 Future<Directory> _userCacheDirectory(String appName) async {
   final home = homeDirectory();
   if (home == null || home.isEmpty) {
-    throw CachePermissionException('No home directory for the cache fallback');
+    throw CachePermissionFailure('No home directory for the cache fallback');
   }
   final directory = Directory(
     cachePlatformName() == 'linux'
@@ -457,14 +458,14 @@ Future<Directory> _validatePrivateCacheSupportDirectory(
 ) async {
   final resolved = Directory(await _resolveLinks(directory.path));
   if (await isSharedTemporaryLocation(resolved.path)) {
-    throw CachePermissionException(
+    throw CachePermissionFailure(
       'Cache fallback ${redactDiagnostic(resolved.path)} is in a shared '
       'temporary directory',
     );
   }
   if (cachePlatformName() == 'linux' &&
       await _directoryIsWritableByOthers(p.dirname(resolved.path))) {
-    throw CachePermissionException(
+    throw CachePermissionFailure(
       'Cache fallback parent ${redactDiagnostic(p.dirname(resolved.path))} '
       'is writable by other users',
     );
@@ -533,17 +534,77 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
     existing = parent;
   }
   existing = await _resolveLinks(existing);
+  String? primaryGroup;
   while (true) {
     final stat = await FileStat.stat(existing);
     if (stat.type != FileSystemEntityType.directory ||
-        (stat.mode & 0x12) != 0) {
-      // Group membership is not verified, so group-write can let another
-      // local user replace a cache directory before it is restricted.
+        (stat.mode & 0x2) != 0) {
       return true;
+    }
+    if ((stat.mode & 0x10) != 0) {
+      primaryGroup ??= await _primaryGroupName();
+      if (primaryGroup == null) return true;
+      final directoryGroup = await _directoryGroupName(existing);
+      if (directoryGroup == null || directoryGroup != primaryGroup) return true;
     }
     final parent = p.dirname(existing);
     if (parent == existing) return false;
     existing = parent;
+  }
+}
+
+Future<String?> _primaryGroupName() async {
+  try {
+    final result = await cachePrimaryGroupProcess('id', ['-gn']);
+    if (result.exitCode != 0) {
+      logCacheFailure(
+        'cache primary group could not be determined',
+        error: ProcessException(
+          'id',
+          ['-gn'],
+          result.stderr.toString(),
+        ),
+        stackTrace: StackTrace.current,
+      );
+      return null;
+    }
+    final group = (result.stdout as String).trim();
+    return group.isEmpty ? null : group;
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache primary group could not be determined',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return null;
+  }
+}
+
+Future<String?> _directoryGroupName(String path) async {
+  try {
+    final arguments = ['-c', '%G', '--', path];
+    final result = await cachePrimaryGroupProcess('stat', arguments);
+    if (result.exitCode != 0) {
+      logCacheFailure(
+        'cache directory group could not be determined',
+        error: ProcessException(
+          'stat',
+          arguments,
+          result.stderr.toString(),
+        ),
+        stackTrace: StackTrace.current,
+      );
+      return null;
+    }
+    final group = (result.stdout as String).trim();
+    return group.isEmpty ? null : group;
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache directory group could not be determined',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return null;
   }
 }
 
@@ -572,7 +633,7 @@ Future<String> _resolveLinks(String path) async {
         error: cause,
         stackTrace: cause.stackTrace,
       );
-      throw CachePermissionException(
+      throw CachePermissionFailure(
         'Cache location ${redactDiagnostic(path)} cannot be resolved',
         cause: cause,
       );
@@ -1488,8 +1549,8 @@ Future<void> _removeWithoutFollowing(String path) async {
 /// It is not a [StateError]: that type marks programmer errors, and a
 /// `catch (StateError)` must not swallow a permission failure. The message is
 /// redacted here so no caller can leak a path or chmod output through it.
-class CachePermissionException implements Exception {
-  CachePermissionException(String message, {this.cause})
+sealed class CachePermissionException implements Exception {
+  CachePermissionException._(String message, {this.cause})
     : message = redactDiagnostic(message);
 
   final String message;
@@ -1501,13 +1562,19 @@ class CachePermissionException implements Exception {
       : 'CachePermissionException: $message ($cause)';
 }
 
+/// A general cache permission failure without a more specific subtype.
+final class CachePermissionFailure extends CachePermissionException {
+  CachePermissionFailure(String message, {RedactedCacheCause? cause})
+    : super._(message, cause: cause);
+}
+
 /// A POSIX syscall failed while creating an owner-only cache file.
-class CacheFileCreationException extends CachePermissionException {
+final class CacheFileCreationException extends CachePermissionException {
   CacheFileCreationException({
     required String path,
     required this.operation,
     required this.errorCode,
-  }) : super(
+  }) : super._(
          'Owner-only cache file setup failed during $operation at '
          '${redactDiagnostic(path)} (errno $errorCode)',
          cause: RedactedCacheCause(
@@ -1520,9 +1587,9 @@ class CacheFileCreationException extends CachePermissionException {
   final int errorCode;
 }
 
-class CacheSupportMigrationException extends CachePermissionException {
+final class CacheSupportMigrationException extends CachePermissionException {
   CacheSupportMigrationException({RedactedCacheCause? cause})
-    : super(
+    : super._(
         'Shared cache migration could not verify all cache entries',
         cause: cause,
       );
@@ -1756,7 +1823,7 @@ Future<void> writeCacheBytes(File file, List<int> contents) async {
       await restrictCacheFile(temporary.path);
       final mode = (await FileStat.stat(temporary.path)).mode & _permissionBits;
       if (mode != _ownerFileMode) {
-        throw CachePermissionException(
+        throw CachePermissionFailure(
           'Cache file ${redactDiagnostic(file.path)} was not restricted',
           cause: RedactedCacheCause(
             StateError('The cache file mode did not match the owner-only mode'),
@@ -1897,6 +1964,11 @@ Future<ProcessResult> _runCachePermissionProcess(
 Future<ProcessResult> Function(String executable, List<String> arguments)
 cacheOwnershipProcess = Process.run;
 
+/// Reads primary and directory group names while validating Linux cache paths.
+@visibleForTesting
+Future<ProcessResult> Function(String executable, List<String> arguments)
+cachePrimaryGroupProcess = Process.run;
+
 /// chmod fails the whole call when one path disappears after it was checked,
 /// although it still changes the others. A path that is gone, or already has
 /// [mode], counts as restricted. Anything else is a real failure.
@@ -1915,7 +1987,7 @@ Future<void> _chmod(
         result.stderr as String,
         result.exitCode,
       );
-      throw CachePermissionException(
+      throw CachePermissionFailure(
         'Cache permissions could not be restricted: '
         '${redactDiagnostic(path)} to ${mode.toRadixString(8)}: '
         '${redactDiagnostic(result.stderr)}',
@@ -1928,7 +2000,7 @@ Future<void> _chmod(
 CachePermissionException _unexpectedType(
   String path,
   FileSystemEntityType expected,
-) => CachePermissionException(
+) => CachePermissionFailure(
   'Cache entry ${redactDiagnostic(path)} is not a '
   '${expected == FileSystemEntityType.directory ? 'directory' : 'file'}',
   cause: RedactedCacheCause(

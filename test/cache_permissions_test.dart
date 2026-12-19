@@ -188,6 +188,50 @@ void main() {
     },
   );
 
+  test(
+    'failed fchmod logs when a concurrent write makes the file non-empty',
+    () async {
+      if (!posix) return;
+      final file = File(p.join(root.path, 'fchmod-non-empty.json'));
+      final realSyscalls = cacheFileSyscallOverridesForTesting;
+      addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = realDebugPrint);
+      cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+        open: (path, flags, mode) {
+          final descriptor = realSyscalls.open(path, flags, mode);
+          File(path).writeAsStringSync('concurrent bytes');
+          return descriptor;
+        },
+        fchmod: (_, _) => -1,
+        close: realSyscalls.close,
+        errno: () => 13,
+      );
+
+      await expectLater(
+        createCacheFileOwnerOnly(file.path),
+        throwsA(
+          isA<CacheFileCreationException>()
+              .having((error) => error.operation, 'operation', 'fchmod'),
+        ),
+      );
+
+      expect(file.readAsStringSync(), 'concurrent bytes');
+      expect(
+        messages,
+        contains(
+          startsWith(
+            'new owner-only cache file cleanup skipped because it is non-empty',
+          ),
+        ),
+      );
+    },
+  );
+
   test('writeCacheFile restricts an existing world-readable file', () async {
     if (!posix) return;
     final file = File(p.join(root.path, 'legacy.json'))
@@ -625,6 +669,31 @@ void main() {
     final fallback = Directory(p.join(pathFixtures.path, 'macos-fallback'))
       ..createSync(recursive: true);
     cacheFallbackDirectory = (appName) async => fallback;
+    const account = 'https://planka.example#macos-fallback-purge';
+    final boardEntry = File(
+      p.join(
+        fallback.path,
+        'envelope_cache',
+        'account-${sha256.convert(utf8.encode(account))}',
+        'board.json',
+      ),
+    )..createSync(recursive: true);
+    boardEntry.writeAsStringSync('{"board":"remove me"}');
+    final realOwnership = cacheOwnershipProcess;
+    addTearDown(() => cacheOwnershipProcess = realOwnership);
+    final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+    cacheOwnershipProcess = (executable, arguments) async {
+      if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
+      if (executable == 'stat') {
+        return ProcessResult(
+          0,
+          0,
+          arguments.skip(2).map((_) => uid).join('\n'),
+          '',
+        );
+      }
+      return realOwnership(executable, arguments);
+    };
 
     const channel = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
@@ -643,6 +712,10 @@ void main() {
       directories.map((directory) => p.normalize(directory.path)),
       contains(p.normalize(fallback.path)),
     );
+
+    await purgeLegacyBoardCache(account);
+
+    expect(boardEntry.existsSync(), isFalse);
   });
 
   test(
@@ -799,17 +872,26 @@ void main() {
       final realDataHome = linuxXdgDataHomePath;
       final realHome = homeDirectory;
       final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
       addTearDown(() {
         cachePlatformName = realPlatform;
         linuxXdgDataHomePath = realDataHome;
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
       });
       TestWidgetsFlutterBinding.ensureInitialized();
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
       homeDirectory = () => home.path;
       cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async =>
+          ProcessResult(
+            0,
+            0,
+            executable == 'id' ? 'primary-group\n' : 'other-group\n',
+            '',
+          );
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -907,6 +989,78 @@ void main() {
     );
   });
 
+  test(
+    'a group-writable home owned by the primary group keeps offline cache available',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(
+        p.join(pathFixtures.path, 'primary-group-home'),
+      )..createSync();
+      await Process.run('chmod', ['775', home.path]);
+      final dataHome = Directory(p.join(home.path, '.local', 'share'))
+        ..createSync(recursive: true);
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+      final fallback = Directory(
+        p.join(pathFixtures.path, 'primary-group-fallback'),
+      );
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async {
+        if (executable == 'id') {
+          expect(arguments, ['-gn']);
+          return ProcessResult(0, 0, 'primary-group\n', '');
+        }
+        expect(executable, 'stat');
+        expect(arguments.take(2), ['-c', '%G']);
+        final group = arguments.last == home.path
+            ? 'primary-group'
+            : 'other-group';
+        return ProcessResult(0, 0, '$group\n', '');
+      };
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      const key = 'offline-board';
+      final seed = EnvelopeCache(directory: support);
+      await seed.put(
+        key,
+        Envelope.parse({
+          'item': {'id': '1', 'name': 'offline'},
+        }),
+      );
+
+      final resolved = await prepareCacheSupportDirectory();
+      final reader = EnvelopeCache();
+
+      expect(resolved.path, support.path);
+      expect((await reader.get(key))?.item['name'], 'offline');
+    },
+  );
+
   test('legacy board purge logs every failed entry', () async {
     if (!Platform.isLinux) return;
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -996,16 +1150,25 @@ void main() {
     final realDataHome = linuxXdgDataHomePath;
     final realHome = homeDirectory;
     final realFallback = cacheFallbackDirectory;
+    final realGroupProcess = cachePrimaryGroupProcess;
     addTearDown(() {
       cachePlatformName = realPlatform;
       linuxXdgDataHomePath = realDataHome;
       homeDirectory = realHome;
       cacheFallbackDirectory = realFallback;
+      cachePrimaryGroupProcess = realGroupProcess;
     });
     cachePlatformName = () => 'linux';
     linuxXdgDataHomePath = () => dataHome.path;
     homeDirectory = () => home.path;
     cacheFallbackDirectory = defaultFallbackDirectory;
+    cachePrimaryGroupProcess = (executable, arguments) async =>
+        ProcessResult(
+          0,
+          0,
+          executable == 'id' ? 'primary-group\n' : 'other-group\n',
+          '',
+        );
     resetCachePermissionProcessStateForTesting();
 
     const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -1039,17 +1202,26 @@ void main() {
     final realDataHome = linuxXdgDataHomePath;
     final realHome = homeDirectory;
     final realFallback = cacheFallbackDirectory;
+    final realGroupProcess = cachePrimaryGroupProcess;
     addTearDown(() {
       cachePlatformName = realPlatform;
       linuxXdgDataHomePath = realDataHome;
       homeDirectory = realHome;
       cacheFallbackDirectory = realFallback;
+      cachePrimaryGroupProcess = realGroupProcess;
     });
     TestWidgetsFlutterBinding.ensureInitialized();
     cachePlatformName = () => 'linux';
     linuxXdgDataHomePath = () => dataHome.path;
     homeDirectory = () => home.path;
     cacheFallbackDirectory = defaultFallbackDirectory;
+    cachePrimaryGroupProcess = (executable, arguments) async =>
+        ProcessResult(
+          0,
+          0,
+          executable == 'id' ? 'primary-group\n' : 'other-group\n',
+          '',
+        );
     const channel = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -1788,6 +1960,15 @@ void main() {
         addTearDown(() => cacheFallbackDirectory = realFallback);
 
         final realOwnership = cacheOwnershipProcess;
+        final realGroupProcess = cachePrimaryGroupProcess;
+        cachePrimaryGroupProcess = (executable, arguments) async =>
+            ProcessResult(
+              0,
+              0,
+              executable == 'id' ? 'primary-group\n' : 'other-group\n',
+              '',
+            );
+        addTearDown(() => cachePrimaryGroupProcess = realGroupProcess);
         final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
         final foreignUid = int.parse(uid) == 0 ? '1' : '0';
         var rejectBoardOwnership = true;

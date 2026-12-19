@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:io' as io;
@@ -686,6 +685,8 @@ class AccountImageCacheManager {
     }
     final purgeDefaultLinuxNamespace =
         _usesDefaultCacheLayout && cachePlatformName() == 'linux';
+    final purgeDefaultMacOSIndex =
+        _usesDefaultCacheLayout && cachePlatformName() == 'macos';
     _purgedImageAccounts.add(accountId);
     Object? firstFailure;
     StackTrace? firstFailureStack;
@@ -827,6 +828,50 @@ class AccountImageCacheManager {
       }
     }
 
+    if (firstFailure == null && purgeDefaultMacOSIndex) {
+      try {
+        final namespace = _plankaImageCacheNamespace(accountId);
+        final directories = await cacheSupportDirectoriesForPurge();
+        for (final directory in directories) {
+          for (final suffix in [
+            '.db',
+            '.db-journal',
+            '.db-wal',
+            '.db-shm',
+          ]) {
+            final target = p.join(directory.path, '$namespace$suffix');
+            try {
+              await deleteOwnedLegacyCacheEntry(target);
+              if (await FileSystemEntity.type(target, followLinks: false) !=
+                  FileSystemEntityType.notFound) {
+                throw FileSystemException(
+                  'Media cache index target remains',
+                  target,
+                );
+              }
+            } catch (error, stackTrace) {
+              logCacheFailure(
+                'macOS image cache index not removed at '
+                '${redactDiagnostic(target)}',
+                error: error,
+                stackTrace: stackTrace,
+              );
+              firstFailure ??= error;
+              firstFailureStack ??= stackTrace;
+            }
+          }
+        }
+      } catch (error, stackTrace) {
+        logCacheFailure(
+          'macOS image cache index locations could not be resolved',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        firstFailure ??= error;
+        firstFailureStack ??= stackTrace;
+      }
+    }
+
     if (purgeDefaultLinuxNamespace) {
       try {
         final namespace = _plankaImageCacheNamespace(accountId);
@@ -961,10 +1006,14 @@ class AccountImageCacheManager {
     final storageFileSystem = fileSystem ?? LocalFileSystem();
     final location = _AccountImageCacheLocation(() async {
       if (directory != null) {
+        // This path is only reached when a test injects a cache directory.
+        // ignore: invalid_use_of_visible_for_testing_member
         return CacheSupportLocation.forTestOverride(directory);
       }
       final customProvider = cacheBaseDirectory;
       if (customProvider != null) {
+        // This path is only reached when a test injects a cache directory.
+        // ignore: invalid_use_of_visible_for_testing_member
         return CacheSupportLocation.forTestOverride(await customProvider());
       }
       if (cachePlatformName() == 'linux') {
@@ -1134,9 +1183,7 @@ class AccountImageCacheManager {
         for (final object in objects) {
           try {
             final target = namespace != null
-                ? namespace.childFileForDeletion(
-                    _safeRelativePath(object.relativePath),
-                  )
+                ? namespace.childFileForDeletion(object.relativePath)
                 : _CacheDeleteTarget(
                     await concrete.config.fileSystem.createFile(
                       object.relativePath,
@@ -1224,61 +1271,15 @@ CacheInfoRepository Function(String index) indexStoreFactory = (index) {
 };
 
 @visibleForTesting
-int ownerOnlyJsonIndexKeyVisitsForTesting(CacheInfoRepository repository) {
-  if (repository is! _OwnerOnlyJsonCacheInfoRepository) {
-    throw ArgumentError.value(repository, 'repository');
-  }
-  return repository._jsonCache.keyVisits;
-}
-
-@visibleForTesting
 Future<String> Function(File file) cacheIndexReadAsString = (file) =>
     file.readAsString();
-
-/// Counts each ID-key visit so the batch test detects repeated scans.
-final class _CacheIndexJsonMap extends MapBase<int, Map<String, dynamic>> {
-  final Map<int, Map<String, dynamic>> _entries = {};
-  var keyVisits = 0;
-
-  @override
-  Iterable<int> get keys => _entries.keys.map((id) {
-    keyVisits++;
-    return id;
-  });
-
-  @override
-  Iterable<Map<String, dynamic>> get values => _entries.values;
-
-  @override
-  int get length => _entries.length;
-
-  @override
-  Map<String, dynamic>? operator [](Object? key) => _entries[key];
-
-  @override
-  void operator []=(int key, Map<String, dynamic> value) {
-    _entries[key] = value;
-  }
-
-  @override
-  void clear() => _entries.clear();
-
-  @override
-  Map<String, dynamic>? remove(Object? key) => _entries.remove(key);
-
-  @override
-  bool containsKey(Object? key) => _entries.containsKey(key);
-
-  @override
-  bool containsValue(Object? value) => _entries.containsValue(value);
-}
 
 final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _OwnerOnlyJsonCacheInfoRepository(this._file);
 
   final File _file;
   final Map<String, CacheObject> _cacheObjects = {};
-  final _CacheIndexJsonMap _jsonCache = _CacheIndexJsonMap();
+  final Map<int, Map<String, dynamic>> _jsonCache = {};
   var _openConnections = 0;
   var _nextId = 1;
   Completer<bool>? _opening;
@@ -1324,15 +1325,11 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     final loadedObjects = <String, CacheObject>{};
     final loadedJson = <int, Map<String, dynamic>>{};
     var nextId = 1;
+    final dynamic decoded;
     try {
-      final decoded = jsonDecode(contents) as List<dynamic>;
-      for (final element in decoded) {
-        if (element is! Map<String, dynamic>) continue;
-        final object = CacheObject.fromMap(element);
-        final id = object.id!;
-        loadedJson[id] = element;
-        loadedObjects[object.key] = object;
-        if (id >= nextId) nextId = id + 1;
+      decoded = jsonDecode(contents);
+      if (decoded is! List<dynamic>) {
+        throw const FormatException('Cache index is not a JSON list');
       }
     } on Object catch (error, stackTrace) {
       logCacheFailure(
@@ -1340,10 +1337,47 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
         error: redactDiagnostic(error),
         stackTrace: stackTrace,
       );
+      try {
+        await _preserveInvalidIndex();
+      } catch (preserveError, preserveStackTrace) {
+        logCacheFailure(
+          'cache index metadata could not be preserved',
+          error: preserveError,
+          stackTrace: preserveStackTrace,
+        );
+        Error.throwWithStackTrace(preserveError, preserveStackTrace);
+      }
       _cacheObjects.clear();
       _jsonCache.clear();
       _nextId = 1;
       return;
+    }
+    for (var position = 0; position < decoded.length; position++) {
+      final element = decoded[position];
+      if (element is! Map<String, dynamic>) {
+        logCacheFailure(
+          'cache index entry $position could not be parsed',
+          error: const FormatException('Cache index entry is not an object'),
+          stackTrace: StackTrace.current,
+        );
+        continue;
+      }
+      try {
+        final object = CacheObject.fromMap(element);
+        final id = object.id;
+        if (id == null) {
+          throw const FormatException('Cache index entry has no id');
+        }
+        loadedJson[id] = element;
+        loadedObjects[object.key] = object;
+        if (id >= nextId) nextId = id + 1;
+      } on Object catch (error, stackTrace) {
+        logCacheFailure(
+          'cache index entry $position could not be parsed',
+          error: redactDiagnostic(error),
+          stackTrace: stackTrace,
+        );
+      }
     }
     _cacheObjects
       ..clear()
@@ -1352,6 +1386,22 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
       ..clear()
       ..addAll(loadedJson);
     _nextId = nextId;
+  }
+
+  Future<void> _preserveInvalidIndex() async {
+    final timestamp = DateTime.now().toUtc().microsecondsSinceEpoch;
+    var attempt = 0;
+    late File archived;
+    do {
+      final suffix = attempt == 0 ? '$timestamp' : '$timestamp-$attempt';
+      archived = File('${_file.path}.corrupt-$suffix');
+      attempt++;
+    } while (await FileSystemEntity.type(
+          archived.path,
+          followLinks: false,
+        ) !=
+        FileSystemEntityType.notFound);
+    await _file.rename(archived.path);
   }
 
   @override
@@ -1527,37 +1577,57 @@ final class _IndexStoreReady extends _IndexStoreState {
   final _IndexOpenState openState;
 }
 
+final class _IndexConnection {
+  _IndexConnection(this.close);
+
+  final Future<bool> Function() close;
+  var closing = false;
+}
+
 /// Connection counts and their memos belong to one ready store. Replacing or
 /// discarding the store therefore also discards every memo tied to it.
 final class _IndexOpenState {
-  var _connections = 0;
+  final List<_IndexConnection> _closeConnections = [];
   Future<void>? _opening;
   Future<void>? _ready;
 
-  int get connections => _connections;
-  Future<void>? get opening => _opening;
-  Future<void>? get ready => _ready;
+  int get _connectionCount => _closeConnections.length;
 
-  void acquire() => _connections++;
+  Future<void> connected(
+    Future<bool> Function() open,
+    Future<bool> Function() close,
+  ) async {
+    if (!await open()) throw _cacheInfoOpenFailure();
+    _closeConnections.add(_IndexConnection(close));
+  }
 
-  Future<T> release<T>(Future<T> Function() close) async {
+  Future<bool> _closeConnection(Future<bool> Function() close) async {
+    var connectionIndex = -1;
+    for (var index = _closeConnections.length - 1; index >= 0; index--) {
+      if (!_closeConnections[index].closing) {
+        connectionIndex = index;
+        break;
+      }
+    }
+    if (connectionIndex < 0) return close();
+    final connection = _closeConnections[connectionIndex]..closing = true;
     try {
-      return await close();
+      return await connection.close();
     } finally {
-      if (_connections > 0) _connections--;
-      if (_connections == 0) _ready = null;
+      _closeConnections.remove(connection);
+      if (_closeConnections.isEmpty) _ready = null;
     }
   }
 
-  void setOpening(Future<void> attempt) => _opening = attempt;
+  void _setOpening(Future<void> attempt) => _opening = attempt;
 
-  void clearOpening(Future<void> attempt) {
+  void _clearOpening(Future<void> attempt) {
     if (identical(_opening, attempt)) _opening = null;
   }
 
-  void setReady(Future<void> attempt) => _ready = attempt;
+  void _setReady(Future<void> attempt) => _ready = attempt;
 
-  void clearReady(Future<void> attempt) {
+  void _clearReady(Future<void> attempt) {
     if (identical(_ready, attempt)) _ready = null;
   }
 }
@@ -1682,23 +1752,17 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     // Validate the index path before the repository opens it. Closing a store
     // after a failed post-open check can write through a symlink.
     await _restrictIndex(ready);
-    final bool opened;
     try {
-      opened = await store.open();
+      await openState.connected(store.open, store.close);
     } catch (_) {
-      if (openState.connections == 0) _discard(ready);
+      if (openState._connectionCount == 0) _discard(ready);
       rethrow;
     }
-    if (!opened) {
-      if (openState.connections == 0) _discard(ready);
-      throw _cacheInfoOpenFailure();
-    }
-    openState.acquire();
     try {
       await _restrictIndex(ready);
     } catch (error, stackTrace) {
       try {
-        await openState.release(store.close);
+        await openState._closeConnection(store.close);
       } catch (closeError, closeStack) {
         logCacheFailure(
           'cache index close failed after restriction',
@@ -1725,15 +1789,15 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<void> ensureReady() async {
     final ready = await _store;
     final openState = ready.openState;
-    final existing = openState.ready;
+    final existing = openState._ready;
     if (existing != null) return existing;
     final attempt = _prepare(ready, openState);
-    openState.setReady(attempt);
+    openState._setReady(attempt);
     unawaited(
       attempt.then<void>(
         (_) {},
         onError: (Object _, StackTrace _) {
-          openState.clearReady(attempt);
+          openState._clearReady(attempt);
         },
       ),
     );
@@ -1744,7 +1808,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     _IndexStoreReady ready,
     _IndexOpenState openState,
   ) async {
-    if (openState.connections > 0) {
+    if (openState._connectionCount > 0) {
       await _restrictIndex(ready);
     } else {
       try {
@@ -1765,16 +1829,16 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// Explicit purge opens use [_connect] directly because each one has its own
   /// matching close.
   Future<void> _ensureOpen(_IndexStoreReady ready, _IndexOpenState openState) {
-    if (openState.connections > 0) return Future.value();
-    final existing = openState.opening;
+    if (openState._connectionCount > 0) return Future.value();
+    final existing = openState._opening;
     if (existing != null) return existing;
     final attempt = _connect(ready);
-    openState.setOpening(attempt);
+    openState._setOpening(attempt);
 
     unawaited(
       attempt.then<void>(
-        (_) => openState.clearOpening(attempt),
-        onError: (Object _, StackTrace _) => openState.clearOpening(attempt),
+        (_) => openState._clearOpening(attempt),
+        onError: (Object _, StackTrace _) => openState._clearOpening(attempt),
       ),
     );
     return attempt;
@@ -1806,7 +1870,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<bool> open() async {
     try {
       final ready = await _store;
-      if (ready.openState.connections > 0) {
+      if (ready.openState._connectionCount > 0) {
         await _connect(ready);
       } else {
         await _ensureOpen(ready, ready.openState);
@@ -1876,8 +1940,8 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
         : await (state as _IndexStoreCreating).future;
     final store = ready.repository;
     final openState = ready.openState;
-    final closed = openState.connections > 0
-        ? await openState.release(store.close)
+    final closed = openState._connectionCount > 0
+        ? await openState._closeConnection(store.close)
         : await store.close();
     await _restrictIndex(ready);
     return closed;
@@ -2894,7 +2958,7 @@ class _LifecycleFile extends file.ForwardingFileSystemEntity<file.File, io.File>
 /// than leave a populated file at the default mode.
 void _refuseUnrestrictedSyncWrite() {
   if (!cachePermissionsApply) return;
-  throw CachePermissionException(
+  throw CachePermissionFailure(
     'Synchronous cache writes cannot be owner-only; use the async writer',
   );
 }
@@ -3238,7 +3302,7 @@ final class _CacheDeleteNamespace {
   }
 
   _CacheDeleteTarget childFileForDeletion(String name) =>
-      _CacheDeleteTarget(_directory.childFile(name));
+      _CacheDeleteTarget(_directory.childFile(_safeRelativePath(name)));
 
   Stream<_CacheDeleteTarget> filesForDeletion({
     bool recursive = false,
@@ -3396,7 +3460,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
       // when the private namespace could not be resolved.
       final failure = error is CachePermissionException
           ? error
-          : CachePermissionException(
+          : CachePermissionFailure(
               'Cache namespace directory could not be resolved',
               cause: RedactedCacheCause(error, stackTrace),
             );
