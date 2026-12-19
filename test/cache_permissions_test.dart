@@ -879,6 +879,7 @@ void main() {
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
         cachePrimaryGroupProcess = realGroupProcess;
+        resetCachePermissionProcessStateForTesting();
       });
       TestWidgetsFlutterBinding.ensureInitialized();
       cachePlatformName = () => 'linux';
@@ -1017,6 +1018,7 @@ void main() {
         homeDirectory = realHome;
         cacheFallbackDirectory = realFallback;
         cachePrimaryGroupProcess = realGroupProcess;
+        resetCachePermissionProcessStateForTesting();
       });
       cachePlatformName = () => 'linux';
       linuxXdgDataHomePath = () => dataHome.path;
@@ -1024,16 +1026,33 @@ void main() {
       cacheFallbackDirectory = (_) async => fallback;
       cachePrimaryGroupProcess = (executable, arguments) async {
         if (executable == 'id') {
-          expect(arguments, ['-gn']);
-          return ProcessResult(0, 0, 'primary-group\n', '');
+          return ProcessResult(
+            0,
+            0,
+            arguments.single == '-gn' ? 'primary-group\n' : '1000\n',
+            '',
+          );
         }
-        expect(executable, 'stat');
-        expect(arguments.take(2), ['-c', '%G']);
-        final group = arguments.last == home.path
-            ? 'primary-group'
-            : 'other-group';
-        return ProcessResult(0, 0, '$group\n', '');
+        if (executable == 'stat') {
+          expect(arguments.take(2), ['-c', '%G']);
+          final group = arguments.last == home.path
+              ? 'primary-group'
+              : 'other-group';
+          return ProcessResult(0, 0, '$group\n', '');
+        }
+        expect(executable, 'getent');
+        if (arguments.single == 'group') {
+          return ProcessResult(0, 0, 'primary-group:x:1000:\n', '');
+        }
+        expect(arguments, ['passwd']);
+        return ProcessResult(
+          0,
+          0,
+          'cache-user:x:1000:1000::/home/cache-user:/bin/sh\n',
+          '',
+        );
       };
+      resetCachePermissionProcessStateForTesting();
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -1058,6 +1077,85 @@ void main() {
 
       expect(resolved.path, support.path);
       expect((await reader.get(key))?.item['name'], 'offline');
+    },
+  );
+
+  test(
+    'a group-writable home shared by another account uses a private fallback',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(
+        p.join(pathFixtures.path, 'shared-primary-group-home'),
+      )..createSync();
+      await Process.run('chmod', ['775', home.path]);
+      final dataHome = Directory(p.join(home.path, '.local', 'share'))
+        ..createSync(recursive: true);
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+      final fallback = Directory(
+        p.join(pathFixtures.path, 'shared-primary-group-fallback'),
+      );
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async {
+        if (executable == 'id') {
+          return ProcessResult(
+            0,
+            0,
+            arguments.single == '-gn' ? 'primary-group\n' : '1000\n',
+            '',
+          );
+        }
+        if (executable == 'stat') {
+          final group = arguments.last == home.path
+              ? 'primary-group'
+              : 'other-group';
+          return ProcessResult(0, 0, '$group\n', '');
+        }
+        if (arguments.single == 'group') {
+          return ProcessResult(0, 0, 'primary-group:x:1000:\n', '');
+        }
+        expect(arguments, ['passwd']);
+        return ProcessResult(
+          0,
+          0,
+          'cache-user:x:1000:1000::/home/cache-user:/bin/sh\n'
+              'other-user:x:1001:1000::/home/other-user:/bin/sh\n',
+          '',
+        );
+      };
+      resetCachePermissionProcessStateForTesting();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final resolved = await prepareCacheSupportDirectory();
+
+      expect(resolved.path, fallback.path);
+      expect(support.existsSync(), isFalse);
     },
   );
 

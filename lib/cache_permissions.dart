@@ -483,6 +483,7 @@ List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
 
 final _legacySharedSupportDirectories = <String>{};
 final _privateCacheSupportDirectories = <String>{};
+final _privatePrimaryGroupChecks = <String, Future<bool>>{};
 final _cacheTreeSweepOperations = <String, Future<void>>{};
 final _completedCacheTreeSweeps = <String>{};
 
@@ -490,6 +491,7 @@ final _completedCacheTreeSweeps = <String>{};
 void resetCachePermissionProcessStateForTesting() {
   _legacySharedSupportDirectories.clear();
   _privateCacheSupportDirectories.clear();
+  _privatePrimaryGroupChecks.clear();
   _sharedSupportMigrations.clear();
   _cacheTreeSweepOperations.clear();
   _completedCacheTreeSweeps.clear();
@@ -546,11 +548,110 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
       if (primaryGroup == null) return true;
       final directoryGroup = await _directoryGroupName(existing);
       if (directoryGroup == null || directoryGroup != primaryGroup) return true;
+      if (!await _isPrivatePrimaryGroup(primaryGroup)) return true;
     }
     final parent = p.dirname(existing);
     if (parent == existing) return false;
     existing = parent;
   }
+}
+
+/// A matching primary group is safe only when NSS reports no other accounts
+/// with it as their primary group or as a supplementary group.
+Future<bool> _isPrivatePrimaryGroup(String groupName) =>
+    _privatePrimaryGroupChecks.putIfAbsent(
+      groupName,
+      () => _verifyPrivatePrimaryGroup(groupName),
+    );
+
+Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
+  final userIdResult = await _runPrimaryGroupQuery('id', ['-u']);
+  if (userIdResult == null) return false;
+  final userId = int.tryParse((userIdResult.stdout as String).trim());
+  if (userId == null || userId < 0) return false;
+
+  final groupsResult = await _runPrimaryGroupQuery('getent', ['group']);
+  if (groupsResult == null) return false;
+  final groups = <List<String>>[];
+  final primaryGroupIds = <int>{};
+  final groupLines = const LineSplitter().convert(
+    groupsResult.stdout as String,
+  );
+  for (final line in groupLines) {
+    if (line.isEmpty) continue;
+    final fields = line.split(':');
+    if (fields.length < 4 || fields[0].isEmpty) return false;
+    final groupId = int.tryParse(fields[2]);
+    if (groupId == null || groupId < 0) return false;
+    groups.add(fields);
+    if (fields[0] == groupName) primaryGroupIds.add(groupId);
+  }
+  if (primaryGroupIds.length != 1) return false;
+  final primaryGroupId = primaryGroupIds.single;
+
+  final usersResult = await _runPrimaryGroupQuery('getent', ['passwd']);
+  if (usersResult == null) return false;
+  final currentUserNames = <String>{};
+  var currentUserHasPrimaryGroup = false;
+  final userLines = const LineSplitter().convert(usersResult.stdout as String);
+  for (final line in userLines) {
+    if (line.isEmpty) continue;
+    final fields = line.split(':');
+    if (fields.length < 4 || fields[0].isEmpty) return false;
+    final accountId = int.tryParse(fields[2]);
+    final accountGroupId = int.tryParse(fields[3]);
+    if (accountId == null ||
+        accountId < 0 ||
+        accountGroupId == null ||
+        accountGroupId < 0) {
+      return false;
+    }
+    if (accountId == userId) {
+      currentUserNames.add(fields[0]);
+      if (accountGroupId == primaryGroupId) {
+        currentUserHasPrimaryGroup = true;
+      }
+    } else if (accountGroupId == primaryGroupId) {
+      return false;
+    }
+  }
+  if (!currentUserHasPrimaryGroup || currentUserNames.isEmpty) return false;
+
+  for (final fields in groups) {
+    if (int.parse(fields[2]) != primaryGroupId) continue;
+    final members = fields[3].split(',').where((member) => member.isNotEmpty);
+    if (members.any((member) => !currentUserNames.contains(member))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Future<ProcessResult?> _runPrimaryGroupQuery(
+  String executable,
+  List<String> arguments,
+) async {
+  try {
+    final result = await cachePrimaryGroupProcess(executable, arguments);
+    if (result.exitCode == 0) return result;
+    logCacheFailure(
+      'cache group privacy could not be verified',
+      error: ProcessException(
+        executable,
+        arguments,
+        result.stderr.toString(),
+        result.exitCode,
+      ),
+      stackTrace: StackTrace.current,
+    );
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache group privacy could not be verified',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+  return null;
 }
 
 Future<String?> _primaryGroupName() async {
@@ -1964,10 +2065,10 @@ Future<ProcessResult> _runCachePermissionProcess(
 Future<ProcessResult> Function(String executable, List<String> arguments)
 cacheOwnershipProcess = Process.run;
 
-/// Reads primary and directory group names while validating Linux cache paths.
+/// Reads Linux account and directory group metadata while validating cache paths.
 @visibleForTesting
 Future<ProcessResult> Function(String executable, List<String> arguments)
-cachePrimaryGroupProcess = Process.run;
+cachePrimaryGroupProcess = _runCachePermissionProcess;
 
 /// chmod fails the whole call when one path disappears after it was checked,
 /// although it still changes the others. A path that is gone, or already has
