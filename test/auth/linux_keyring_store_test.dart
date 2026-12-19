@@ -4983,6 +4983,155 @@ void main() {
     );
 
     test(
+      'a failed account merge retains unmarked keyring removal state',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..data['accountRemovalFailures'] = jsonEncode([accountA.id])
+          ..unwritableKeys.add('accounts.premerge');
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('accounts', jsonEncode([accountC.toJson()]));
+        await innerFiles.write(_markerKey('accounts'), 'merge');
+        await innerFiles.write('accountRemovalFailures', jsonEncode([]));
+        final files = _FailNthFileRead(
+          innerFiles,
+          'accountRemovalFailures',
+          2,
+        );
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountC.id],
+        );
+        expect(await store.loadRemovalFailures(), {accountA.id});
+        expect(lifecycle.isUsable(accountA.id), isFalse);
+
+        await container.read(accountsProvider.notifier).remove(accountC.id);
+        keyring.unwritableKeys.remove('accounts.premerge');
+
+        final recoveredLifecycle = AccountCacheLifecycle();
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(recoveredLifecycle),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        expect(
+          await recovered.read(accountStoreProvider).loadRemovalFailures(),
+          {accountA.id},
+        );
+        expect(recoveredLifecycle.isUsable(accountA.id), isFalse);
+      },
+    );
+
+    test(
+      'a replace fallback reuses the verified staged removal union',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountB = _userAccount('b', 'b-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([
+            accountA.toJson(),
+            accountB.toJson(),
+          ])
+          ..data['accountRemovalFailures'] = jsonEncode([accountA.id])
+          ..data['accountRemovalFailures.premerge'] = jsonEncode([accountA.id])
+          ..data['currentAccountId'] = accountB.id;
+        keyring.afterRead = (key) {
+          if (key == 'accountRemovalFailures.premerge') {
+            keyring.reachable = false;
+          }
+        };
+        final files = FileKeyValueStore(dir);
+        await files.write(_flagFile, 'true');
+        await files.write(
+          'accounts',
+          jsonEncode([accountA.toJson(), accountB.toJson()]),
+        );
+        await files.write(_markerKey('accounts'), 'replace');
+        await files.write('currentAccountId', accountB.id);
+        await files.write(_markerKey('currentAccountId'), 'replace');
+        await files.write('accountRemovalFailures', jsonEncode([]));
+        await files.write(_markerKey('accountRemovalFailures'), 'merge');
+        await files.write(
+          'staged.accountRemovalFailures',
+          'accountRemovalFailures',
+        );
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountB.id);
+        expect(await store.loadRemovalFailures(), {accountA.id});
+        expect(lifecycle.isUsable(accountA.id), isFalse);
+        expect(lifecycle.isUsable(accountB.id), isTrue);
+      },
+    );
+
+    test(
+      'a failed unmarked current-ID read keeps its verified keyring value',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..data['currentAccountId'] = accountA.id;
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write(
+          'currentAccountId',
+          'https://stale.example#stale',
+        );
+        final files = _FailNthFileRead(innerFiles, 'currentAccountId', 2);
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
+      },
+    );
+
+    test(
       'restore retains verified removal state when its merge snapshot write fails',
       () async {
         final keyring = _FakeKeyring();

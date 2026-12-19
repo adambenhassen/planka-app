@@ -534,6 +534,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   var _accountProbeMarkerRetry = false;
   // Keep the removal keyring base available if staging its merge fails.
   var _removalMergeBaseVerified = false;
+  // A complete removal set read or merged during reconciliation remains valid
+  // if a later keyring or file operation fails in this launch.
+  var _removalStateVerified = false;
 
   var _accountListState = _AccountListState.initial;
 
@@ -632,6 +635,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   }) {
     final dataKey = _dataKey(key);
     if (dataKey == null) return;
+    if (dataKey == _removalKey) _removalStateVerified = false;
     _launchValues[dataKey] = value;
     if (keyringBacked) {
       _keyringBackedLaunchValues.add(dataKey);
@@ -643,8 +647,17 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   void _removeLaunchValue(String key) {
     final dataKey = _dataKey(key);
     if (dataKey == null) return;
+    if (dataKey == _removalKey) _removalStateVerified = false;
     _launchValues.remove(dataKey);
     _keyringBackedLaunchValues.remove(dataKey);
+  }
+
+  void _rememberVerifiedRemovalState(String? value) {
+    _setLaunchValue(_removalKey.storageKey, value);
+    _removalStateVerified = true;
+    _accountListState = _accountListState.copyWith(
+      removalStateUnavailable: false,
+    );
   }
 
   bool _hasKeyringRead(String key) {
@@ -1031,11 +1044,19 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         fileValue = await _files.read(key);
       } on FileSystemException {
         // The keyring remains authoritative when an unmarked file cannot be
-        // checked. Keep its verified list available for this launch.
-        if (storageKey == _AccountStorageKey.accounts &&
-            marker == null &&
-            _hasSuccessfulKeyringRead(key)) {
-          _setLaunchValue(key, _keyringRead(key), keyringBacked: true);
+        // checked. Keep any verified value available for this launch.
+        if (marker == null && _hasSuccessfulKeyringRead(key)) {
+          final keyringValue = _keyringRead(key);
+          if (storageKey == _removalKey) {
+            if (keyringValue != null) _decodeRemovalFailures(keyringValue);
+            _rememberVerifiedRemovalState(keyringValue);
+          } else {
+            _setLaunchValue(
+              key,
+              keyringValue,
+              keyringBacked: storageKey == _AccountStorageKey.accounts,
+            );
+          }
         }
         rethrow;
       }
@@ -1201,7 +1222,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       _rememberKeyringRead(key, keyringSide);
       // The staged snapshot and file together remain the verified removal
       // state even if committing their union to the main keyring entry fails.
-      _setLaunchValue(key, combined);
+      _rememberVerifiedRemovalState(combined);
     }
     if (combined != null) {
       await _ensureFlag();
@@ -1243,6 +1264,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
 
   /// Confirms the full removal state before startup serves accounts.
   Future<void> _verifyRemovalState() async {
+    if (_removalStateVerified) return;
     _accountListState = _accountListState.copyWith(
       removalStateUnavailable: true,
     );
@@ -1272,10 +1294,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     }
     // A later failure while staging or committing the removal merge must still
     // use the complete state verified before the account list was changed.
-    _setLaunchValue(key, removalValue);
-    _accountListState = _accountListState.copyWith(
-      removalStateUnavailable: false,
-    );
+    _rememberVerifiedRemovalState(removalValue);
   }
 
   /// An unmarked file value is stale when the keyring holds a value for the key.
