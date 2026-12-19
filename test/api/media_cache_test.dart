@@ -1113,8 +1113,6 @@ void main() {
   test('a macOS account purge removes only its SQLite index', () async {
     if (!Platform.isMacOS) return;
     TestWidgetsFlutterBinding.ensureInitialized();
-    final realDatabaseFactory = databaseFactory;
-    addTearDown(() => databaseFactory = realDatabaseFactory);
     databaseFactory = databaseFactoryFfi;
     final root = await createCacheTestRoot('media_macos_index_purge');
     addTearDown(() => root.delete(recursive: true));
