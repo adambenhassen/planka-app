@@ -1461,7 +1461,7 @@ void main() {
     },
   );
 
-  test('100 uncached image writes record chmod subprocess cost', () async {
+  test('100 uncached writes do not rescan a 1000-entry index', () async {
     if (!Platform.isLinux) return;
     final root = await createCacheTestRoot('media_chmod_batch');
     addTearDown(() => root.delete(recursive: true));
@@ -1471,6 +1471,40 @@ void main() {
     const account = 'https://planka.example#chmod-batch';
     final namespaceName =
         'planka-images-${sha256.convert(utf8.encode(account))}';
+    final indexFile = File(p.join(support.path, '$namespaceName.json'));
+    const seededIndexEntries = 1000;
+    final seedRepository = ownerOnlyCacheInfoRepositoryForTesting(
+      namespaceName,
+    );
+    expect(await seedRepository.open(), isTrue);
+    final touched = DateTime.now();
+    for (var index = 0; index < seededIndexEntries; index++) {
+      await seedRepository.insert(
+        CacheObject(
+          'https://planka.example/media/seed-$index.png',
+          key: 'seed-$index',
+          relativePath: 'seed-$index.file',
+          validTill: touched.add(const Duration(days: 1)),
+          touched: touched,
+          length: 1,
+        ),
+      );
+    }
+    await seedRepository.close();
+    expect(
+      jsonDecode(indexFile.readAsStringSync()),
+      hasLength(seededIndexEntries),
+    );
+
+    final realIndexStoreFactory = indexStoreFactory;
+    CacheInfoRepository? defaultIndexStore;
+    indexStoreFactory = (path) {
+      final repository = realIndexStoreFactory(path);
+      if (path == indexFile.path) defaultIndexStore = repository;
+      return repository;
+    };
+    addTearDown(() => indexStoreFactory = realIndexStoreFactory);
+
     final namespace = Directory(p.join(support.path, namespaceName));
     final cache = AccountImageCacheManager(
       lifecycle: AccountCacheLifecycle(),
@@ -1513,12 +1547,16 @@ void main() {
     disposed = true;
     expect(chmodPaths, hasLength(100));
     expect(chmodPaths.toSet(), hasLength(100));
-    final index = File(p.join(support.path, '$namespaceName.json'));
-    final entries = jsonDecode(index.readAsStringSync()) as List<dynamic>;
-    expect(entries, hasLength(100));
+    expect(defaultIndexStore, isNotNull);
+    expect(
+      ownerOnlyJsonIndexKeyVisitsForTesting(defaultIndexStore!),
+      lessThanOrEqualTo(100),
+    );
+    final entries = jsonDecode(indexFile.readAsStringSync()) as List<dynamic>;
+    expect(entries, hasLength(seededIndexEntries + 100));
     expect(
       entries.map((entry) => (entry as Map<String, dynamic>)['_id']),
-      List<int>.generate(100, (index) => index + 1),
+      List<int>.generate(seededIndexEntries + 100, (index) => index + 1),
     );
     debugPrint(
       '100 uncached image writes: ${stopwatch.elapsedMilliseconds} ms; '

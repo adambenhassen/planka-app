@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:io' as io;
@@ -1223,15 +1224,61 @@ CacheInfoRepository Function(String index) indexStoreFactory = (index) {
 };
 
 @visibleForTesting
+int ownerOnlyJsonIndexKeyVisitsForTesting(CacheInfoRepository repository) {
+  if (repository is! _OwnerOnlyJsonCacheInfoRepository) {
+    throw ArgumentError.value(repository, 'repository');
+  }
+  return repository._jsonCache.keyVisits;
+}
+
+@visibleForTesting
 Future<String> Function(File file) cacheIndexReadAsString = (file) =>
     file.readAsString();
+
+/// Counts each ID-key visit so the batch test detects repeated scans.
+final class _CacheIndexJsonMap extends MapBase<int, Map<String, dynamic>> {
+  final Map<int, Map<String, dynamic>> _entries = {};
+  var keyVisits = 0;
+
+  @override
+  Iterable<int> get keys => _entries.keys.map((id) {
+    keyVisits++;
+    return id;
+  });
+
+  @override
+  Iterable<Map<String, dynamic>> get values => _entries.values;
+
+  @override
+  int get length => _entries.length;
+
+  @override
+  Map<String, dynamic>? operator [](Object? key) => _entries[key];
+
+  @override
+  void operator []=(int key, Map<String, dynamic> value) {
+    _entries[key] = value;
+  }
+
+  @override
+  void clear() => _entries.clear();
+
+  @override
+  Map<String, dynamic>? remove(Object? key) => _entries.remove(key);
+
+  @override
+  bool containsKey(Object? key) => _entries.containsKey(key);
+
+  @override
+  bool containsValue(Object? value) => _entries.containsValue(value);
+}
 
 final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _OwnerOnlyJsonCacheInfoRepository(this._file);
 
   final File _file;
   final Map<String, CacheObject> _cacheObjects = {};
-  final Map<int, Map<String, dynamic>> _jsonCache = {};
+  final _CacheIndexJsonMap _jsonCache = _CacheIndexJsonMap();
   var _openConnections = 0;
   var _nextId = 1;
   Completer<bool>? _opening;
