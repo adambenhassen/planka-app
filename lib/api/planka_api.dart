@@ -842,7 +842,10 @@ class AccountImageCacheManager {
           ]) {
             final target = p.join(directory.path, '$namespace$suffix');
             try {
-              await deleteOwnedLegacyCacheEntry(target);
+              await deleteOwnedLegacyCacheEntry(
+                target,
+                allowDirectory: false,
+              );
               if (await FileSystemEntity.type(target, followLinks: false) !=
                   FileSystemEntityType.notFound) {
                 throw FileSystemException(

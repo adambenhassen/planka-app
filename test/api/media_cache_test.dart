@@ -1165,6 +1165,66 @@ void main() {
   });
 
   test(
+    'macOS account purge preserves unexpected SQLite sidecar directories',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
+      databaseFactory = databaseFactoryFfi;
+      final root = await createCacheTestRoot('media_macos_sidecar_directory');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      final realOwnershipProcess = cacheOwnershipProcess;
+      addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+      final uidResult = await Process.run('id', ['-u']);
+      expect(uidResult.exitCode, 0);
+      final uid = uidResult.stdout.toString().trim();
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'id') return ProcessResult(0, 0, '$uid\n', '');
+        if (executable == 'stat') {
+          return ProcessResult(
+            0,
+            0,
+            '${List.filled(arguments.length - 2, uid).join('\n')}\n',
+            '',
+          );
+        }
+        return ProcessResult(1, 0, '', 'unexpected ownership command');
+      };
+      const account = 'https://planka.example#macos-sidecar-directory';
+      const url = 'https://planka.example/media/macos-sidecar.png';
+      final namespace =
+          'planka-images-${sha256.convert(utf8.encode(account))}';
+      final seed = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      await seed
+          .forAccount(account)
+          .getSingleFile(url, key: plankaImageCacheKey(account, url));
+      await seed.dispose();
+
+      final sidecar = Directory(p.join(support.path, '$namespace.db-shm'))
+        ..createSync();
+      final unrelated = File(p.join(sidecar.path, 'unrelated.txt'))
+        ..writeAsStringSync('keep');
+      final purge = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+
+      await expectLater(
+        purge.purgeAccount(account),
+        throwsA(isA<CachePurgeException>()),
+      );
+
+      expect(await sidecar.exists(), isTrue);
+      expect(await unrelated.readAsString(), 'keep');
+      await purge.dispose();
+    },
+  );
+
+  test(
     'purge closes old media handles and leaves another account unchanged',
     () async {
       const accountA = 'https://planka.example#user';
