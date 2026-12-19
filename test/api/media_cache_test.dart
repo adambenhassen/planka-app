@@ -202,8 +202,8 @@ void _forceModeAtPermissionCheck(
 }
 
 /// An image cache whose metadata index and image namespace both live in a
-/// fresh support directory. [checks] records every permission check made on
-/// the index.
+/// fresh platform cache directory. [checks] records permission checks on the
+/// index.
 Future<
   ({
     AccountImageCacheManager cache,
@@ -217,9 +217,10 @@ _indexReadinessFixture(String account) async {
   final root = await createCacheTestRoot('media_readiness');
   addTearDown(() => root.delete(recursive: true));
   final support = Directory(p.join(root.path, 'support'))..createSync();
+  final cacheDirectory = Platform.isLinux ? support : root;
   final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
-  final index = p.join(support.path, '$namespace.json');
-  final imageNamespace = Directory(p.join(support.path, namespace));
+  final index = p.join(cacheDirectory.path, '$namespace.json');
+  final imageNamespace = Directory(p.join(cacheDirectory.path, namespace));
   const channel = MethodChannel('plugins.flutter.io/path_provider');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
