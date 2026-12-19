@@ -2034,6 +2034,37 @@ void main() {
     );
 
     test(
+      'a failed keyring-held flag write keeps probed accounts during sign-in',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final stale = _userAccount('stale', 'stale-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()]);
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('accounts', jsonEncode([stale.toJson()]));
+        final files = _FaultyFiles(
+          innerFiles,
+          failRead: {_flagFile},
+          failWrite: {_flagFile},
+        );
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+
+        final accounts = await store.load();
+        expect(_tokens(accounts), ['a-token']);
+        await store.save([...accounts, accountC]);
+
+        expect(_tokens(await _launch(keyring, dir).load()), [
+          'a-token',
+          'c-token',
+        ]);
+      },
+    );
+
+    test(
       'a cached keyring list still blocks accounts with unreadable removals',
       () async {
         final accountA = _userAccount('a', 'a-token');
@@ -2124,6 +2155,41 @@ void main() {
 
         final restarted = _launch(keyring, dir);
         expect(_tokens(await restarted.load()), ['a-token', 'c-token']);
+      },
+    );
+
+    test(
+      'a current-ID marker retry keeps the verified keyring ID',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..data['currentAccountId'] = accountA.id;
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write(
+          'currentAccountId',
+          'https://keyring.example#stale',
+        );
+        // The first two reads are leftover cleanup and legacy staging; fail
+        // the reconciliation read, then let startup confirm the marker absent.
+        final files = _FailNthFileRead(
+          innerFiles,
+          _markerKey('currentAccountId'),
+          3,
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(
+              AccountStore(LinuxKeyringStore(keyring: keyring, files: files)),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container.read(currentAccountProvider.notifier).restore();
+
+        expect(container.read(currentAccountProvider)?.id, accountA.id);
       },
     );
 
@@ -5348,6 +5414,69 @@ void main() {
         expect(lifecycle.isUsable(accountB.id), isTrue);
         expect(await store.loadRemovalFailures(), {accountA.id});
         expect(await files.read(_markerKey('accountRemovalFailures')), 'merge');
+      },
+    );
+
+    test(
+      'a removal marker retry preserves keyring intents when C is removed',
+      () async {
+        final accountA = _userAccount('a', 'a-token');
+        final accountC = _userAccount('c', 'c-token');
+        final keyring = _FakeKeyring()
+          ..data['accounts'] = jsonEncode([accountA.toJson()])
+          ..data['accountRemovalFailures'] = jsonEncode([accountA.id])
+          ..unwritableKeys.add('accounts.premerge');
+        final innerFiles = FileKeyValueStore(dir);
+        await innerFiles.write(_flagFile, 'true');
+        await innerFiles.write('accounts', jsonEncode([accountC.toJson()]));
+        await innerFiles.write(_markerKey('accounts'), 'merge');
+        await innerFiles.write('accountRemovalFailures', jsonEncode([]));
+        // The first two reads are leftover cleanup and legacy staging; fail
+        // the reconciliation read, then let a fallback read confirm absence.
+        final files = _FailNthFileRead(
+          innerFiles,
+          _markerKey('accountRemovalFailures'),
+          3,
+        );
+        final lifecycle = AccountCacheLifecycle();
+        final store = AccountStore(
+          LinuxKeyringStore(keyring: keyring, files: files),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(store),
+            cacheLifecycleProvider.overrideWithValue(lifecycle),
+            envelopeCacheProvider.overrideWithValue(_NoopEnvelopeCache()),
+            imageCacheProvider.overrideWithValue(_NoopImageCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(
+          (await container.read(accountsProvider.future)).map((a) => a.id),
+          [accountC.id],
+        );
+        await container.read(accountsProvider.notifier).remove(accountC.id);
+        keyring.unwritableKeys.remove('accounts.premerge');
+
+        final recoveredLifecycle = AccountCacheLifecycle();
+        final recovered = ProviderContainer(
+          overrides: [
+            accountStoreProvider.overrideWithValue(_launch(keyring, dir)),
+            cacheLifecycleProvider.overrideWithValue(recoveredLifecycle),
+          ],
+        );
+        addTearDown(recovered.dispose);
+
+        expect(
+          (await recovered.read(accountsProvider.future)).map((a) => a.id),
+          [accountA.id],
+        );
+        expect(
+          await recovered.read(accountStoreProvider).loadRemovalFailures(),
+          {accountA.id},
+        );
+        expect(recoveredLifecycle.isUsable(accountA.id), isFalse);
       },
     );
 

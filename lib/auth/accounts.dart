@@ -529,9 +529,9 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   /// a replace from a partial merge.
   final _keyringReads = <_AccountStorageKey, String?>{};
   final _successfulKeyringReads = <_AccountStorageKey>{};
-  // A marker read failed after the probe; retain that probe through reconcile
-  // so the file-read retry can decide whether it still applies.
-  var _accountProbeMarkerRetry = false;
+  // A marker read failed after a successful keyring read. Keep that value
+  // until a file read retries the marker and decides whether it still applies.
+  final _markerRetryKeys = <_AccountStorageKey>{};
   // Keep the removal keyring base available if staging its merge fails.
   var _removalMergeBaseVerified = false;
   // A complete removal set read or merged during reconciliation remains valid
@@ -657,6 +657,19 @@ class LinuxKeyringStore extends SecureKeyValueStore {
     _removalStateVerified = true;
     _accountListState = _accountListState.copyWith(
       removalStateUnavailable: false,
+    );
+  }
+
+  void _rememberVerifiedKeyringValue(String key, String? value) {
+    if (key == _removalKey.storageKey) {
+      if (value != null) _decodeRemovalFailures(value);
+      _rememberVerifiedRemovalState(value);
+      return;
+    }
+    _setLaunchValue(
+      key,
+      value,
+      keyringBacked: key == _AccountStorageKey.accounts.storageKey,
     );
   }
 
@@ -878,8 +891,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       final key = storageKey.storageKey;
       if (await _reconcileKey(storageKey)) continue;
       if (!_hasLaunchValue(key) &&
-          !(storageKey == _AccountStorageKey.accounts &&
-              _accountProbeMarkerRetry) &&
+          !_markerRetryKeys.contains(storageKey) &&
           !(storageKey == _removalKey && _removalMergeBaseVerified)) {
         _forgetCachedKeyringRead(key);
       }
@@ -1033,9 +1045,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       try {
         marker = await _markerKind(key);
       } on FileSystemException {
-        if (storageKey == _AccountStorageKey.accounts &&
-            _hasSuccessfulKeyringRead(key)) {
-          _accountProbeMarkerRetry = true;
+        if (_hasSuccessfulKeyringRead(key)) {
+          _markerRetryKeys.add(storageKey);
         }
         rethrow;
       }
@@ -1046,17 +1057,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
         // The keyring remains authoritative when an unmarked file cannot be
         // checked. Keep any verified value available for this launch.
         if (marker == null && _hasSuccessfulKeyringRead(key)) {
-          final keyringValue = _keyringRead(key);
-          if (storageKey == _removalKey) {
-            if (keyringValue != null) _decodeRemovalFailures(keyringValue);
-            _rememberVerifiedRemovalState(keyringValue);
-          } else {
-            _setLaunchValue(
-              key,
-              keyringValue,
-              keyringBacked: storageKey == _AccountStorageKey.accounts,
-            );
-          }
+          _rememberVerifiedKeyringValue(key, _keyringRead(key));
         }
         rethrow;
       }
@@ -1312,7 +1313,12 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       await _files.write(_markerKey(key), _replaceKind.name);
       return _restoreReplaced(key, fileValue);
     }
-    await _ensureFlag();
+    try {
+      await _ensureFlag();
+    } on FileSystemException {
+      _rememberVerifiedKeyringValue(key, keyringValue);
+      rethrow;
+    }
     await _deleteQuietly(_files, key);
     return true;
   }
@@ -1445,9 +1451,8 @@ class LinuxKeyringStore extends SecureKeyValueStore {
       _reportCorruptProfileData('read', key, e);
       throw const ProfileStateUnavailableException();
     }
-    if (key == _AccountStorageKey.accounts.storageKey) {
-      _accountProbeMarkerRetry = false;
-    }
+    final dataKey = _dataKey(key);
+    if (dataKey != null) _markerRetryKeys.remove(dataKey);
     final readThisLaunch = _hasKeyringRead(key);
     if (key == _AccountStorageKey.accounts.storageKey &&
         (_accountListState.removalStateUnavailable || _flagged) &&
