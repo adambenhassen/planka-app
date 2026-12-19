@@ -71,11 +71,65 @@ void main() {
     if (result.exitCode != 0) throw StateError('chmod failed');
   }
 
+  Future<Directory> sharedOutsideDirectory(String prefix) async {
+    final outside = await Directory.systemTemp.createTemp(prefix);
+    await chmod('755', outside.path);
+    addTearDown(() => outside.delete(recursive: true));
+    return outside;
+  }
+
   test('put/get round-trips an envelope', () async {
     await cache.put('k', env('hello'));
     final got = await cache.get('k');
     expect(got!.item['name'], 'hello');
   });
+
+  test(
+    'a symlinked cache base is rejected without writing to its target',
+    () async {
+      if (Platform.isWindows) return;
+      final outside = await sharedOutsideDirectory('envelope-outside-base');
+      final linkedBase = Link('${dir.path}/linked-base')
+        ..createSync(outside.path);
+      final linkedCache = EnvelopeCache(
+        directory: Directory(linkedBase.path),
+        lifecycle: lifecycle,
+      );
+
+      await linkedCache.put('k', env('must stay out'));
+
+      expect(outside.listSync(recursive: true, followLinks: false), isEmpty);
+    },
+  );
+
+  test(
+    'a symlinked cache root is rejected without writing to its target',
+    () async {
+      if (Platform.isWindows) return;
+      final outside = await sharedOutsideDirectory('envelope-outside-root');
+      Link('${dir.path}/envelope_cache').createSync(outside.path);
+
+      await cache.put('k', env('must stay out'));
+
+      expect(outside.listSync(recursive: true, followLinks: false), isEmpty);
+    },
+  );
+
+  test(
+    'a symlinked account bucket is rejected without writing to its target',
+    () async {
+      if (Platform.isWindows) return;
+      final root = Directory('${dir.path}/envelope_cache')..createSync();
+      final outside = await sharedOutsideDirectory(
+        'envelope-outside-bucket',
+      );
+      Link('${root.path}/unscoped').createSync(outside.path);
+
+      await cache.put('k', env('must stay out'));
+
+      expect(outside.listSync(recursive: true, followLinks: false), isEmpty);
+    },
+  );
 
   test(
     'a removed prepared bucket is recreated for a later offline write',

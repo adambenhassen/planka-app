@@ -98,9 +98,9 @@ class EnvelopeCache {
     if (prepared != null) {
       try {
         final base = await prepared;
-        // The OS can clear the base, so a prepared base is checked to exist. That
-        // is a lookup, not a permission check, and it restores nothing itself.
-        if (await base.exists()) return base;
+        // The OS can clear the base, so a prepared base is checked on every
+        // access. Do not follow a replacement symlink into an unprotected path.
+        if (await _realDirectoryExists(base)) return base;
       } catch (error, stackTrace) {
         logCacheFailure(
           'envelope cache base check failed',
@@ -121,11 +121,42 @@ class EnvelopeCache {
 
   Future<Directory> _prepareBase() async {
     final base = _override ?? await prepareCacheSupportDirectory();
-    // The base is created here at the default mode unless restricted first,
-    // so the board cache does not depend on the image cache having run.
-    await base.create(recursive: true);
+    if (!await _realDirectoryExists(base)) {
+      // The base is created here at the default mode unless restricted first,
+      // so the board cache does not depend on the image cache having run.
+      await base.create(recursive: true);
+    }
+    if (!await _realDirectoryExists(base)) {
+      throw FileSystemException(
+        'Envelope cache base was not created',
+        base.path,
+      );
+    }
     await restrictCacheDirectory(base.path);
     return base;
+  }
+
+  Future<bool> _realDirectoryExists(Directory directory) async {
+    final type = await FileSystemEntity.type(
+      directory.path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.notFound) return false;
+    if (type == FileSystemEntityType.directory) return true;
+    throw FileSystemException(
+      'Envelope cache path is not a real directory',
+      directory.path,
+    );
+  }
+
+  Future<void> _createDirectChildDirectory(Directory directory) async {
+    try {
+      await directory.create();
+    } on FileSystemException {
+      // Another process may have created the real directory after the type
+      // check. Accept that race, but never accept a link at the path.
+      if (!await _realDirectoryExists(directory)) rethrow;
+    }
   }
 
   Future<Directory> _cacheDirectory(
@@ -135,10 +166,24 @@ class EnvelopeCache {
   }) async {
     final base = await _baseDirectory();
     final root = Directory('${base.path}/$name');
-    final rootExisted = await root.exists();
-    await root.create(recursive: true);
-    if (!rootExisted) await restrictCacheDirectory(root.path);
+    final rootExisted = await _realDirectoryExists(root);
+    if (!rootExisted) {
+      await _createDirectChildDirectory(root);
+      if (!await _realDirectoryExists(root)) {
+        throw FileSystemException(
+          'Envelope cache root was not created',
+          root.path,
+        );
+      }
+      await restrictCacheDirectory(root.path);
+    }
     if (!_restrictedRoots.contains(root.path)) await _sweepRoot(root);
+    if (!await _realDirectoryExists(root)) {
+      throw FileSystemException(
+        'Envelope cache root is missing',
+        root.path,
+      );
+    }
     if (!await _excludeFromBackup(root) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
@@ -146,6 +191,12 @@ class EnvelopeCache {
 
     final directory = Directory('${root.path}/$child');
     await _createRestrictedDirectory(directory);
+    if (!await _realDirectoryExists(directory)) {
+      throw FileSystemException(
+        'Envelope cache account bucket is missing',
+        directory.path,
+      );
+    }
     if (!await _excludeFromBackup(directory) && requireBackupExclusion) {
       throw StateError('Cache backup exclusion failed');
     }
@@ -167,20 +218,26 @@ class EnvelopeCache {
   /// removed; a bucket already prepared here is not queued behind others.
   Future<void> _createRestrictedDirectory(Directory directory) async {
     if (_preparedBuckets.contains(directory.path)) {
-      if (await directory.exists()) return;
+      if (await _realDirectoryExists(directory)) return;
       _preparedBuckets.remove(directory.path);
     }
     final inFlight = _bucketPreparations[directory.path];
     if (inFlight != null) return inFlight;
     final creation = _directoryCreations.then((_) async {
       final marker = _bucketMarker(directory);
-      if (await directory.exists()) {
+      if (await _realDirectoryExists(directory)) {
         // A marked bucket was restricted when it was prepared, so it is not
         // walked again. An unmarked one may hold entries that a failed
         // restriction left at the default mode, so its tree is restricted.
         if (cachePermissionsApply && !await marker.exists()) {
           await restrictCacheTree(directory.path);
           await writeCacheFile(marker, '');
+        }
+        if (!await _realDirectoryExists(directory)) {
+          throw FileSystemException(
+            'Envelope cache account bucket is missing',
+            directory.path,
+          );
         }
         _preparedBuckets.add(directory.path);
         return;
@@ -190,7 +247,13 @@ class EnvelopeCache {
       if (cachePermissionsApply && await marker.exists()) {
         await marker.delete();
       }
-      await directory.create(recursive: true);
+      await _createDirectChildDirectory(directory);
+      if (!await _realDirectoryExists(directory)) {
+        throw FileSystemException(
+          'Envelope cache account bucket was not created',
+          directory.path,
+        );
+      }
       try {
         await restrictCacheDirectory(directory.path);
         if (cachePermissionsApply) await writeCacheFile(marker, '');
@@ -207,6 +270,12 @@ class EnvelopeCache {
           );
         }
         rethrow;
+      }
+      if (!await _realDirectoryExists(directory)) {
+        throw FileSystemException(
+          'Envelope cache account bucket is missing',
+          directory.path,
+        );
       }
       _preparedBuckets.add(directory.path);
     });
@@ -236,7 +305,19 @@ class EnvelopeCache {
   Future<void> _sweepRoot(Directory root) async {
     if (_restrictedRoots.contains(root.path)) return;
     try {
+      if (!await _realDirectoryExists(root)) {
+        throw FileSystemException(
+          'Envelope cache root is missing',
+          root.path,
+        );
+      }
       await restrictCacheTreeOnce(root);
+      if (!await _realDirectoryExists(root)) {
+        throw FileSystemException(
+          'Envelope cache root is missing',
+          root.path,
+        );
+      }
       _restrictedRoots.add(root.path);
     } catch (error, stackTrace) {
       if (_reportedRootSweepFailures.add(root.path)) {
