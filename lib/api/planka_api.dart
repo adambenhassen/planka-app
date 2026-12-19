@@ -2590,8 +2590,7 @@ Future<void> _prepareOwnerOnlyFile(String path) async {
   final initialType = await FileSystemEntity.type(path, followLinks: false);
   if (initialType == FileSystemEntityType.notFound) {
     try {
-      await file.create(exclusive: true);
-      created = true;
+      created = await createCacheFileOwnerOnly(path);
     } on FileSystemException {
       // Another writer may have created the file after the initial type check.
       if (await FileSystemEntity.type(path, followLinks: false) ==

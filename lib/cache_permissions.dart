@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -13,9 +16,9 @@ import 'security_redaction.dart';
 
 /// Owner-only permissions for the board and image caches.
 ///
-/// Dart's stdlib cannot create a file or directory with a mode, so the mode is
-/// set with chmod after creation. Creating a file inside an already owner-only
-/// directory keeps the brief default-mode window unreachable by other users.
+/// Dart's stdlib cannot create files with a mode, so POSIX open and fchmod set
+/// 0600 before cache bytes are written. Existing entries and directories use
+/// chmod. Cache directories are owner-only, so their creation window is private.
 ///
 /// Only Linux and macOS are restricted. Windows uses a different permission
 /// model, and iOS and Android keep their caches in app-private sandboxes.
@@ -1510,6 +1513,82 @@ const _ownerDirectoryMode = 0x1C0; // 0700
 const _ownerFileMode = 0x180; // 0600
 const _permissionBits = 0x1FF;
 
+typedef _OpenCacheFileNative =
+    ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32, ffi.Uint32);
+typedef _OpenCacheFileDart = int Function(ffi.Pointer<Utf8>, int, int);
+typedef _FchmodCacheFileNative = ffi.Int32 Function(ffi.Int32, ffi.Uint32);
+typedef _FchmodCacheFileDart = int Function(int, int);
+typedef _CloseCacheFileNative = ffi.Int32 Function(ffi.Int32);
+typedef _CloseCacheFileDart = int Function(int);
+
+final ffi.DynamicLibrary _cachePosixLibrary = ffi.DynamicLibrary.open(
+  Platform.isMacOS ? '/usr/lib/libSystem.dylib' : 'libc.so.6',
+);
+final _OpenCacheFileDart _openCacheFile = _cachePosixLibrary
+    .lookupFunction<_OpenCacheFileNative, _OpenCacheFileDart>('open');
+final _FchmodCacheFileDart _fchmodCacheFile = _cachePosixLibrary
+    .lookupFunction<_FchmodCacheFileNative, _FchmodCacheFileDart>('fchmod');
+final _CloseCacheFileDart _closeCacheFile = _cachePosixLibrary
+    .lookupFunction<_CloseCacheFileNative, _CloseCacheFileDart>('close');
+
+const _linuxExclusiveCreateFlags = 0xC1; // O_WRONLY | O_CREAT | O_EXCL
+const _macosExclusiveCreateFlags = 0xA01; // O_WRONLY | O_CREAT | O_EXCL
+
+/// Creates [path] exclusively with mode 0600 on Linux and macOS.
+///
+/// Returns false if another entry already occupies [path].
+Future<bool> createCacheFileOwnerOnly(String path) async {
+  if (!cachePermissionsApply) {
+    throw UnsupportedError('Owner-only file creation requires Linux or macOS');
+  }
+  final nativePath = path.toNativeUtf8();
+  late final int descriptor;
+  try {
+    descriptor = _openCacheFile(
+      nativePath,
+      Platform.isMacOS
+          ? _macosExclusiveCreateFlags
+          : _linuxExclusiveCreateFlags,
+      _ownerFileMode,
+    );
+  } finally {
+    malloc.free(nativePath);
+  }
+  if (descriptor < 0) {
+    if (await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return false;
+    }
+    throw FileSystemException('Cache file could not be created', path);
+  }
+
+  final modeSet = _fchmodCacheFile(descriptor, _ownerFileMode) == 0;
+  final closed = _closeCacheFile(descriptor) == 0;
+  if (!modeSet || !closed) {
+    await _deleteNewOwnerOnlyFile(File(path));
+    throw FileSystemException('Cache file could not be restricted', path);
+  }
+  return true;
+}
+
+Future<void> _deleteNewOwnerOnlyFile(File file) async {
+  try {
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return;
+    }
+    if (await file.length() != 0) return;
+    await file.delete();
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'new cache file not removed after owner-only creation failed at '
+      '${redactDiagnostic(file.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
 /// Sets [path] to 0700 when it is an existing directory.
 Future<void> restrictCacheDirectory(String path) =>
     _restrict(path, FileSystemEntityType.directory, _ownerDirectoryMode);
@@ -1520,10 +1599,10 @@ Future<void> restrictCacheFile(String path) =>
 
 /// Writes [contents] to [file] owner-only. The bytes go to a temporary sibling
 /// first, which is renamed over [file] only once it is restricted and checked.
-/// The sibling is created empty and secured before any byte is written, and the
-/// bytes go through the same handle, so no populated file ever exists at the
-/// default mode, even when the restriction and the cleanup both fail. A file
-/// that disappears during the chmod is not recreated at the default mode.
+/// The sibling is created empty at 0600 before any byte is written, so no
+/// populated file ever exists at the default mode, even when writing or
+/// cleanup fails. A file that disappears during restriction is not recreated
+/// at the default mode.
 Future<void> writeCacheFile(File file, String contents) =>
     writeCacheBytes(file, utf8.encode(contents));
 
@@ -1537,7 +1616,15 @@ Future<void> writeCacheBytes(File file, List<int> contents) async {
     '${file.path}.${DateTime.now().microsecondsSinceEpoch}'
     '.${Random().nextInt(1 << 31)}.tmp',
   );
+  var temporaryCreated = false;
   try {
+    temporaryCreated = await createCacheFileOwnerOnly(temporary.path);
+    if (!temporaryCreated) {
+      throw FileSystemException(
+        'Cache temporary file already exists',
+        temporary.path,
+      );
+    }
     final handle = await temporary.open(mode: FileMode.writeOnly);
     try {
       await restrictCacheFile(temporary.path);
@@ -1558,7 +1645,9 @@ Future<void> writeCacheBytes(File file, List<int> contents) async {
     await temporary.rename(file.path);
   } catch (_) {
     try {
-      if (await temporary.exists()) await temporaryFileDelete(temporary);
+      if (temporaryCreated && await temporary.exists()) {
+        await temporaryFileDelete(temporary);
+      }
     } catch (error, stackTrace) {
       // The original failure is the one the caller needs. A temporary file that
       // cannot be removed is logged here instead of replacing it.
@@ -1664,7 +1753,18 @@ Future<void> _restrict(
 /// Runs chmod. Tests replace it to remove a path between the stat and the
 /// change, the race that [_chmod] must tolerate.
 Future<ProcessResult> Function(String executable, List<String> arguments)
-chmodProcess = Process.run;
+chmodProcess = _runCachePermissionProcess;
+
+Future<ProcessResult> _runCachePermissionProcess(
+  String executable,
+  List<String> arguments,
+) async {
+  final result = await Isolate.run(() async {
+    final result = await Process.run(executable, arguments);
+    return (result.pid, result.exitCode, result.stdout, result.stderr);
+  });
+  return ProcessResult(result.$1, result.$2, result.$3, result.$4);
+}
 
 /// Runs ownership checks during legacy-cache migration. Tests replace it to
 /// simulate a failed `id` or `stat` command.

@@ -64,15 +64,18 @@ void main() {
     final realObserver = permissionCheckObserver;
     addTearDown(() => permissionCheckObserver = realObserver);
     final sizesBeforeRestriction = <int>[];
+    final modesBeforeRestriction = <int>[];
     permissionCheckObserver = (path) {
       if (p.basename(path).endsWith('.tmp') && File(path).existsSync()) {
         sizesBeforeRestriction.add(File(path).lengthSync());
+        modesBeforeRestriction.add(_mode(path));
       }
     };
     final file = File(p.join(root.path, 'entry.json'));
     await writeCacheFile(file, '{"ok":true}');
 
     expect(sizesBeforeRestriction, [0]);
+    expect(modesBeforeRestriction, [0x180]); // 0600 at creation time.
     expect(file.readAsStringSync(), '{"ok":true}');
     expect(_mode(file.path), 0x180); // 0600
   });

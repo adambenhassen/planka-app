@@ -1515,8 +1515,10 @@ void main() {
       if (!disposed) await cache.dispose();
     });
     final chmodPaths = <String>[];
+    var chmodCalls = 0;
     final realChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
+      chmodCalls++;
       chmodPaths.addAll(
         arguments
             .skip(1)
@@ -1530,9 +1532,37 @@ void main() {
     };
     addTearDown(() => chmodProcess = realChmod);
     final handle = cache.forAccount(account);
+    final warmupUrl = 'https://planka.example/media/warmup.png';
+    final warmupKey = plankaImageCacheKey(account, warmupUrl);
+    await handle.putFile(
+      warmupUrl,
+      Uint8List.fromList([0]),
+      key: warmupKey,
+      fileExtension: 'png',
+    );
+
+    // Keep first-use namespace and index setup outside the measured burst.
+    chmodPaths.clear();
+    chmodCalls = 0;
     final stopwatch = Stopwatch()..start();
+    final uiIsolateClock = Stopwatch()..start();
+    const uiPulseInterval = Duration(milliseconds: 1);
+    var lastUiPulse = uiIsolateClock.elapsed;
+    var longestUiPulseGap = Duration.zero;
+    var longestUiPulseWrite = -1;
+    var currentWrite = -1;
+    final uiPulse = Timer.periodic(uiPulseInterval, (_) {
+      final now = uiIsolateClock.elapsed;
+      final gap = now - lastUiPulse;
+      if (gap > longestUiPulseGap) {
+        longestUiPulseGap = gap;
+        longestUiPulseWrite = currentWrite;
+      }
+      lastUiPulse = now;
+    });
 
     for (var index = 0; index < 100; index++) {
+      currentWrite = index;
       final url = 'https://planka.example/media/uncached-$index.png';
       await handle.putFile(
         url,
@@ -1541,26 +1571,56 @@ void main() {
         fileExtension: 'png',
       );
     }
+    currentWrite = -1;
+    await Future<void>.delayed(uiPulseInterval * 2);
+    uiPulse.cancel();
 
     stopwatch.stop();
     await cache.dispose();
     disposed = true;
-    expect(chmodPaths, hasLength(100));
-    expect(chmodPaths.toSet(), hasLength(100));
+    expect(chmodCalls, 0);
+    expect(chmodPaths, isEmpty);
+    final namespaceFiles = await Directory(namespace.path)
+        .list(recursive: true)
+        .where((entry) => entry is File)
+        .cast<File>()
+        .toList();
+    final imageFiles = namespaceFiles
+        .where(
+          (file) =>
+              !p.basename(file.path).startsWith('.cache-permissions-sweep-'),
+        )
+        .toList();
+    expect(imageFiles, hasLength(101));
+    expect(
+      namespaceFiles.every(
+        (file) => FileStat.statSync(file.path).mode & 0x1FF == 0x180,
+      ),
+      isTrue,
+    );
     expect(defaultIndexStore, isNotNull);
     expect(
       ownerOnlyJsonIndexKeyVisitsForTesting(defaultIndexStore!),
-      lessThanOrEqualTo(100),
+      lessThanOrEqualTo(101),
     );
     final entries = jsonDecode(indexFile.readAsStringSync()) as List<dynamic>;
-    expect(entries, hasLength(seededIndexEntries + 100));
+    expect(entries, hasLength(seededIndexEntries + 101));
     expect(
       entries.map((entry) => (entry as Map<String, dynamic>)['_id']),
-      List<int>.generate(seededIndexEntries + 100, (index) => index + 1),
+      List<int>.generate(seededIndexEntries + 101, (index) => index + 1),
+    );
+    expect(
+      longestUiPulseGap,
+      lessThan(const Duration(milliseconds: 50)),
+      reason:
+          '100 image writes stalled the UI isolate for '
+          '${longestUiPulseGap.inMilliseconds} ms during write '
+          '$longestUiPulseWrite',
     );
     debugPrint(
-      '100 uncached image writes: ${stopwatch.elapsedMilliseconds} ms; '
-      '${chmodPaths.length} chmod subprocess calls',
+      '100 image writes after warmup: ${stopwatch.elapsedMilliseconds} ms; '
+      '$chmodCalls chmod subprocess calls; '
+      'maximum UI isolate timer gap: ${longestUiPulseGap.inMilliseconds} ms',
     );
   });
 
