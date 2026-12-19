@@ -102,9 +102,8 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     const channel = MethodChannel('app.planka/envelope_cache_backup');
     final excludedPaths = <String>[];
-    final messenger = TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'excludeFromBackup');
       excludedPaths.add(call.arguments as String);
@@ -121,18 +120,22 @@ void main() {
 
     expect(excludedPaths, contains('${dir.path}/envelope_cache'));
     expect(excludedPaths, contains('${dir.path}/envelope_cache_invalidations'));
-    expect(excludedPaths, contains('${dir.path}/envelope_cache_delete_intents'));
+    expect(
+      excludedPaths,
+      contains('${dir.path}/envelope_cache_delete_intents'),
+    );
     expect(excludedPaths, contains('${dir.path}/envelope_cache_fail_closed'));
   });
 
-  test('iOS backup exclusion failure does not hide a cached envelope', () async {
+  test(
+    'iOS backup exclusion failure does not hide a cached envelope',
+    () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await cache.put('k', env('offline'));
 
     const channel = MethodChannel('app.planka/envelope_cache_backup');
-    final messenger = TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       throw PlatformException(code: 'backup-exclusion-failed');
     });
@@ -143,16 +146,16 @@ void main() {
     });
 
     expect((await cache.get('k'))!.item['name'], 'offline');
-  });
+    },
+  );
 
   test(
     'iOS backup exclusion failure skips cache writes but keeps fetched data',
     () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('app.planka/envelope_cache_backup');
-      final messenger = TestDefaultBinaryMessengerBinding
-          .instance
-          .defaultBinaryMessenger;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         throw PlatformException(code: 'backup-exclusion-failed');
       });
@@ -215,11 +218,14 @@ void main() {
     }
   });
 
-  test('an existing world-readable envelope is restricted on first use', () async {
+  test(
+    'an existing world-readable envelope is restricted on first use',
+    () async {
     if (Platform.isWindows) return;
     final bucket = Directory('${dir.path}/envelope_cache/unscoped')
       ..createSync(recursive: true);
-    final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
+      final legacy = File('${bucket.path}/legacy.json')
+        ..writeAsStringSync('{}');
     await chmod('755', bucket.path);
     await chmod('644', legacy.path);
 
@@ -227,13 +233,16 @@ void main() {
 
     expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
     expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
-  });
+    },
+  );
 
   test('the legacy sweep leaves a marker so later launches skip it', () async {
     if (Platform.isWindows) return;
     await cache.put('k', env('hello'));
 
-    final marker = File('${dir.path}/envelope_cache/.owner-only');
+    final marker = File(
+      '${dir.path}/envelope_cache/.cache-permissions-sweep-v1',
+    );
     expect(marker.existsSync(), isTrue);
   });
 
@@ -260,7 +269,9 @@ void main() {
     expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
   });
 
-  test('a bucket whose chmod failed once is restricted by the next write', () async {
+  test(
+    'a bucket whose chmod failed once is restricted by the next write',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     const key = 'https://planka.example#u1-board';
     _forceModeAtPermissionCheck(
@@ -272,7 +283,8 @@ void main() {
     var failBucket = true;
     chmodProcess = (executable, arguments) async {
       final target = arguments.last;
-      if (failBucket && target.startsWith('${dir.path}/envelope_cache/account-')) {
+        if (failBucket &&
+            target.startsWith('${dir.path}/envelope_cache/account-')) {
         failBucket = false;
         return ProcessResult(0, 1, '', 'chmod: Operation not permitted');
       }
@@ -288,9 +300,12 @@ void main() {
         .singleWhere((entry) => entry.path.contains('/account-'));
     expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
     expect((await cache.get(key))!.item['name'], 'second');
-  });
+    },
+  );
 
-  test('a write to a prepared bucket does not wait behind a new bucket', () async {
+  test(
+    'a write to a prepared bucket does not wait behind a new bucket',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     const first = 'https://planka.example#u1';
     const second = 'https://planka.example#u2';
@@ -326,7 +341,8 @@ void main() {
 
     expect((await cache.get('$first-board'))!.item['name'], 'first again');
     expect((await cache.get('$second-board'))!.item['name'], 'second');
-  });
+    },
+  );
 
   test(
     'a bucket whose restriction and removal both fail is restricted by the next write',
@@ -437,10 +453,7 @@ void main() {
     // legacy entry and the bucket end owner-only, and the bucket is marked.
     expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
     expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
-    expect(
-      FileStat.statSync('${bucket.path}/legacy.json').mode & 0x1FF,
-      0x180,
-    );
+    expect(FileStat.statSync('${bucket.path}/legacy.json').mode & 0x1FF, 0x180);
   });
 
   test('a failed legacy root sweep is not repeated on later access', () async {
@@ -457,11 +470,11 @@ void main() {
     };
     addTearDown(() => debugPrint = previousDebugPrint);
     var rootWalks = 0;
-    final previousObserver = permissionCheckObserver;
-    permissionCheckObserver = (path) {
+    final previousObserver = cacheTreeSweepObserver;
+    cacheTreeSweepObserver = (path) {
       if (path == root.path) rootWalks++;
     };
-    addTearDown(() => permissionCheckObserver = previousObserver);
+    addTearDown(() => cacheTreeSweepObserver = previousObserver);
     var failedChmods = 0;
     final previousChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
@@ -481,7 +494,10 @@ void main() {
     expect(rootWalks, 1);
     expect(failedChmods, 1);
     expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4);
-    expect(File('${root.path}/.owner-only').existsSync(), isFalse);
+    expect(
+      File('${root.path}/.cache-permissions-sweep-v1').existsSync(),
+      isFalse,
+    );
     final sweepFailures = messages.where(
       (message) => message.startsWith('Envelope cache root sweep failed'),
     );
@@ -506,10 +522,7 @@ void main() {
     final written = await cache.putReplacement('k', env('hello'));
 
     expect(written, isFalse);
-    expect(
-      messages,
-      contains(startsWith('Envelope cache write failed: ')),
-    );
+    expect(messages, contains(startsWith('Envelope cache write failed: ')));
   });
 
   test(
@@ -564,10 +577,7 @@ void main() {
 
     expect(await cold.get('k'), isNull);
 
-    expect(
-      messages,
-      contains(startsWith('Envelope cache read failed: ')),
-    );
+    expect(messages, contains(startsWith('Envelope cache read failed: ')));
   });
 
   test('get returns null on a miss and on a corrupt entry', () async {
@@ -840,9 +850,7 @@ void main() {
   );
 
   for (final marker in const ['pending', 'failed', 'invalidated']) {
-    test(
-      'a blocked .$marker marker fails closed live and cold',
-      () async {
+    test('a blocked .$marker marker fails closed live and cold', () async {
         if (Platform.isWindows) return;
         final account = 'https://planka.example#blocked-$marker-marker';
         final otherAccount =
@@ -887,10 +895,7 @@ void main() {
           expect(await current.exists(), isTrue);
           for (final entry in markerPaths.entries) {
             expect(
-              await FileSystemEntity.type(
-                entry.value.path,
-                followLinks: false,
-              ),
+            await FileSystemEntity.type(entry.value.path, followLinks: false),
               entry.key == marker
                   ? FileSystemEntityType.directory
                   : FileSystemEntityType.notFound,
@@ -904,8 +909,7 @@ void main() {
         } finally {
           await chmod('0755', current.parent.path);
         }
-      },
-    );
+    });
   }
 
   test(
@@ -958,11 +962,16 @@ void main() {
       expect((await cold.get(otherKey))!.item['name'], 'other');
     },
   );
-  test('the default board cache lives under support, never temporary', () async {
+  test(
+    'the default board cache lives under support, never temporary',
+    () async {
     TestWidgetsFlutterBinding.ensureInitialized();
-    final sandbox = await Directory(
+      final sandbox =
+          await Directory(
       p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
-    ).create(recursive: true).then((base) => base.createTemp('envelope_base'));
+              )
+              .create(recursive: true)
+              .then((base) => base.createTemp('envelope_base'));
     addTearDown(() => sandbox.delete(recursive: true));
     final support = Directory(p.join(sandbox.path, 'support'))..createSync();
     final temporary = Directory(p.join(sandbox.path, 'temporary'))
@@ -987,7 +996,8 @@ void main() {
       isTrue,
     );
     expect(temporary.listSync(recursive: true), isEmpty);
-  });
+    },
+  );
 
   test(
     'account removal clears a legacy bucket after a failed migration',
@@ -999,9 +1009,7 @@ void main() {
       final testHome = Directory(
         p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
       )..createSync(recursive: true);
-      final sharedRoot = await testHome.createTemp(
-        'envelope_failed_migration',
-      );
+      final sharedRoot = await testHome.createTemp('envelope_failed_migration');
       addTearDown(() => sharedRoot.delete(recursive: true));
       final shared = Directory(p.join(sharedRoot.path, 'support'))
         ..createSync();
@@ -1016,9 +1024,8 @@ void main() {
       final bucket = Directory(
         p.join(shared.path, 'envelope_cache', 'account-$accountHash'),
       )..createSync(recursive: true);
-      final source = File(
-        p.join(bucket.path, '$keyHash.json'),
-      )..writeAsStringSync('{"item":{"id":"1","name":"stale"}}');
+      final source = File(p.join(bucket.path, '$keyHash.json'))
+        ..writeAsStringSync('{"item":{"id":"1","name":"stale"}}');
       final realFallback = cacheFallbackDirectory;
       final realOwnership = cacheOwnershipProcess;
       final realSharedRoots = cacheSharedTemporaryRoots;
@@ -1073,9 +1080,7 @@ void main() {
     },
   );
 
-  test(
-    'a failed shared migration stays failed for the process',
-    () async {
+  test('a failed shared migration stays failed for the process', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       const account = 'https://planka.example#failed-migration-memo';
@@ -1157,10 +1162,11 @@ void main() {
         ).existsSync(),
         isFalse,
       );
-    },
-  );
+  });
 
-  test('account removal purges both roots after marker migration fails', () async {
+  test(
+    'account removal purges both roots after marker migration fails',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#marker-migration-gate';
@@ -1170,7 +1176,8 @@ void main() {
     )..createSync(recursive: true);
     final sharedRoot = await testHome.createTemp('envelope_marker_migration');
     addTearDown(() => sharedRoot.delete(recursive: true));
-    final shared = Directory(p.join(sharedRoot.path, 'support'))..createSync();
+      final shared = Directory(p.join(sharedRoot.path, 'support'))
+        ..createSync();
     final fallback = Directory(
       p.join(testHome.path, 'marker-migration-fallback-$pid'),
     );
@@ -1224,7 +1231,12 @@ void main() {
       if (executable == 'stat') {
         final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
         final paths = arguments.skip(firstPathArgument);
-        return ProcessResult(0, 0, paths.map((_) => uid.trim()).join('\n'), '');
+          return ProcessResult(
+            0,
+            0,
+            paths.map((_) => uid.trim()).join('\n'),
+            '',
+          );
       }
       return realOwnership(executable, arguments);
     };
@@ -1262,8 +1274,9 @@ void main() {
     await firstRead.purgeAccount(account);
 
     expect(
-      Directory(p.join(shared.path, 'envelope_cache', 'account-$accountHash'))
-          .existsSync(),
+        Directory(
+          p.join(shared.path, 'envelope_cache', 'account-$accountHash'),
+        ).existsSync(),
       isFalse,
     );
     expect(
@@ -1286,7 +1299,9 @@ void main() {
     expect(
       messages,
       contains(
-        contains('account board cache migration failed; legacy purge succeeded'),
+          contains(
+            'account board cache migration failed; legacy purge succeeded',
+          ),
       ),
     );
 
@@ -1294,9 +1309,12 @@ void main() {
     lifecycle.reopen(account);
     final cold = EnvelopeCache(lifecycle: lifecycle);
     expect(await cold.get(key), isNull);
-  });
+    },
+  );
 
-  test('a warm board read does not re-check the base directory per root', () async {
+  test(
+    'a warm board read does not re-check the base directory per root',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     await cache.put('k', env('hello'));
     final checked = <String>[];
@@ -1307,7 +1325,8 @@ void main() {
     expect(await cache.get('k'), isNotNull);
 
     expect(checked.where((path) => path == dir.path), isEmpty);
-  });
+    },
+  );
 
   test('a failed base restriction is retried by the next write', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
@@ -1325,14 +1344,16 @@ void main() {
     expect(FileStat.statSync(dir.path).mode & 0x1FF, 0x1C0);
   });
 
-  test('a truncated entry logs its parse offset and never its contents', () async {
+  test(
+    'a truncated entry logs its parse offset and never its contents',
+    () async {
     if (Platform.isWindows) return;
     const title = 'Private card title 7c1e';
     final encoded = base64Url.encode(utf8.encode('k'));
     Directory('${dir.path}/envelope_cache').createSync(recursive: true);
-    File('${dir.path}/envelope_cache/$encoded.json').writeAsStringSync(
-      '{"item":{"id":"1","name":"$title"',
-    );
+      File(
+        '${dir.path}/envelope_cache/$encoded.json',
+      ).writeAsStringSync('{"item":{"id":"1","name":"$title"');
     final messages = <String>[];
     final previousDebugPrint = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
@@ -1348,16 +1369,22 @@ void main() {
 
     expect(messages.join('\n'), isNot(contains(title)));
     expect(messages, contains(contains('not valid JSON: offset ')));
-  });
+    },
+  );
 
-  test('an upgrade moves board data out of shared storage and account removal clears it', () async {
+  test(
+    'an upgrade moves board data out of shared storage and account removal clears it',
+    () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     const account = 'https://planka.example#upgrade';
     const key = '$account-board-1';
-    final sandbox = await Directory(
+      final sandbox =
+          await Directory(
       p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
-    ).create(recursive: true).then((base) => base.createTemp('envelope_upgrade'));
+              )
+              .create(recursive: true)
+              .then((base) => base.createTemp('envelope_upgrade'));
     addTearDown(() => sandbox.delete(recursive: true));
     // The support directory an earlier build used, under the shared /tmp.
     final shared = Directory('/tmp/envelope-upgrade-$pid')..createSync();
@@ -1388,10 +1415,7 @@ void main() {
     final upgraded = EnvelopeCache(lifecycle: lifecycle);
     final migrated = await upgraded.get(key);
     expect(migrated?.raw['item'], containsPair('name', 'kept'));
-    expect(
-      Directory('${shared.path}/envelope_cache').existsSync(),
-      isFalse,
-    );
+      expect(Directory('${shared.path}/envelope_cache').existsSync(), isFalse);
 
     await upgraded.purgeAccount(account);
     // A removed account stays closed until it is signed in again.
@@ -1407,9 +1431,9 @@ void main() {
       ),
     );
     expect(
-      !bucket.existsSync() ||
-          bucket.listSync().whereType<File>().isEmpty,
+        !bucket.existsSync() || bucket.listSync().whereType<File>().isEmpty,
       isTrue,
     );
-  });
+    },
+  );
 }

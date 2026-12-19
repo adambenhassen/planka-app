@@ -1463,25 +1463,23 @@ void main() {
 
   test('100 uncached image writes record chmod subprocess cost', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
-    final root = await Directory.systemTemp.createTemp('media_chmod_batch');
+    final root = await createCacheTestRoot('media_chmod_batch');
     addTearDown(() => root.delete(recursive: true));
-    final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+    _mockPathProvider(support, temporary);
     const account = 'https://planka.example#chmod-batch';
-    final namespace = Directory(
-      p.join(
-        root.path,
-        'planka-images-${sha256.convert(utf8.encode(account))}',
-      ),
-    );
+    final namespaceName =
+        'planka-images-${sha256.convert(utf8.encode(account))}';
+    final namespace = Directory(p.join(support.path, namespaceName));
     final cache = AccountImageCacheManager(
       lifecycle: AccountCacheLifecycle(),
-      cacheBaseDirectory: () async => root,
-      createRepository: (name) => JsonCacheInfoRepository.withFile(
-        File(p.join(metadata.path, '$name.json')),
-      ),
       fileService: _RecordingFileService(),
     );
-    addTearDown(cache.dispose);
+    var disposed = false;
+    addTearDown(() async {
+      if (!disposed) await cache.dispose();
+    });
     final chmodPaths = <String>[];
     final realChmod = chmodProcess;
     chmodProcess = (executable, arguments) async {
@@ -1491,7 +1489,7 @@ void main() {
             .where(
           (path) =>
               p.isWithin(namespace.path, path) &&
-              !p.basename(path).startsWith('.owner-only'),
+                  !p.basename(path).startsWith('.cache-permissions-sweep-'),
         ),
       );
       return realChmod(executable, arguments);
@@ -1511,8 +1509,17 @@ void main() {
     }
 
     stopwatch.stop();
+    await cache.dispose();
+    disposed = true;
     expect(chmodPaths, hasLength(100));
     expect(chmodPaths.toSet(), hasLength(100));
+    final index = File(p.join(support.path, '$namespaceName.json'));
+    final entries = jsonDecode(index.readAsStringSync()) as List<dynamic>;
+    expect(entries, hasLength(100));
+    expect(
+      entries.map((entry) => (entry as Map<String, dynamic>)['_id']),
+      List<int>.generate(100, (index) => index + 1),
+    );
     debugPrint(
       '100 uncached image writes: ${stopwatch.elapsedMilliseconds} ms; '
       '${chmodPaths.length} chmod subprocess calls',
@@ -1905,7 +1912,9 @@ void main() {
           .forAccount(account)
           .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
-      final marker = File(p.join(namespace.path, '.owner-only'));
+      final marker = File(
+        p.join(namespace.path, '.cache-permissions-sweep-v1'),
+      );
       expect(marker.existsSync(), isTrue);
       expect(
         FileStat.statSync(p.join(namespace.path, 'legacy.bin')).mode & 0x1FF,
@@ -1994,6 +2003,52 @@ void main() {
       expect(cached.existsSync(), isFalse);
       expect(namespace.existsSync(), isFalse);
       expect(temporary.listSync(recursive: true), isEmpty);
+    },
+  );
+
+  test(
+    'Linux account purge removes only its abandoned index temp siblings',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_default_purge_temps');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+      final fallback = Directory(p.join(root.path, 'fallback'))..createSync();
+      _mockPathProvider(support, temporary);
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      cacheFallbackDirectory = (_) async => fallback;
+
+      const account = 'https://planka.example#purge-abandoned-index';
+      const otherAccount = 'https://planka.example#keep-other-index';
+      String namespaceFor(String id) =>
+          'planka-images-${sha256.convert(utf8.encode(id))}';
+      final abandoned = <File>[];
+      final other = <File>[];
+      for (final location in [support, fallback]) {
+        final abandonedIndex = namespaceFor(account);
+        final otherIndex = namespaceFor(otherAccount);
+        final abandonedTemp = File(
+          p.join(location.path, '$abandonedIndex.json.123456.7.tmp'),
+        )..writeAsStringSync('unfinished account metadata');
+        final otherTemp = File(
+          p.join(location.path, '$otherIndex.json.123456.8.tmp'),
+        )..writeAsStringSync('other account metadata');
+        abandoned.add(abandonedTemp);
+        other.add(otherTemp);
+      }
+
+      final cache = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      addTearDown(cache.dispose);
+
+      await cache.purgeAccount(account);
+
+      expect(abandoned.map((file) => file.existsSync()), everyElement(isFalse));
+      expect(other.map((file) => file.existsSync()), everyElement(isTrue));
     },
   );
 
@@ -2088,7 +2143,9 @@ void main() {
           .forAccount(account)
           .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
 
-      final marker = File(p.join(namespace.path, '.owner-only'));
+      final marker = File(
+        p.join(namespace.path, '.cache-permissions-sweep-v1'),
+      );
       expect(marker.existsSync(), isTrue);
       expect(FileStat.statSync(marker.path).mode & 0x1FF, 0x180);
     },
@@ -2870,7 +2927,10 @@ void main() {
       expect(legacyChmodAttempts, 1);
       expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
       expect(FileStat.statSync(legacyFile.path).mode & 0x1FF, 0x1A4);
-      expect(File(p.join(namespace.path, '.owner-only')).existsSync(), isFalse);
+    expect(
+      File(p.join(namespace.path, '.cache-permissions-sweep-v1')).existsSync(),
+      isFalse,
+    );
   });
 
   test('a transient namespace create failure is retried', () async {
@@ -3036,6 +3096,109 @@ void main() {
       expect(created, greaterThan(1));
     },
   );
+
+  test(
+    'a failed Linux index read retries without replacing offline metadata',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_index_read_retry');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+      _mockPathProvider(support, temporary);
+      const account = 'https://planka.example#index-read-retry';
+      const imageUrl = 'https://planka.example/media/offline-after-retry.png';
+      final key = plankaImageCacheKey(account, imageUrl);
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = File(p.join(support.path, '$namespace.json'));
+
+      final seed = AccountImageCacheManager(
+        fileService: _RecordingFileService(),
+      );
+      final offlineImage = await seed
+          .forAccount(account)
+          .getSingleFile(imageUrl, key: key);
+      await seed.dispose();
+      final originalIndex = index.readAsStringSync();
+      expect(jsonDecode(originalIndex), hasLength(1));
+
+      final realRead = cacheIndexReadAsString;
+      addTearDown(() => cacheIndexReadAsString = realRead);
+      var reads = 0;
+      var failReads = true;
+      cacheIndexReadAsString = (file) async {
+        reads++;
+        if (failReads) {
+          throw FileSystemException('temporary index read failure', file.path);
+        }
+        return file.readAsString();
+      };
+
+      final repository = ownerOnlyCacheInfoRepositoryForTesting(namespace);
+      expect(await repository.open(), isFalse);
+      expect(reads, greaterThan(0));
+      expect(index.readAsStringSync(), originalIndex);
+
+      failReads = false;
+      expect(await repository.open(), isTrue);
+      final objects = await repository.getAllObjects();
+      expect(objects, hasLength(1));
+      expect(objects.single.key, key);
+      expect(await offlineImage.readAsString(), 'media');
+      await repository.close();
+      final entries = jsonDecode(index.readAsStringSync()) as List<dynamic>;
+      expect(entries, hasLength(1));
+      expect((entries.single as Map<String, dynamic>)['key'], key);
+      expect(reads, greaterThanOrEqualTo(2));
+    },
+  );
+
+  test('malformed Linux index diagnostics redact cache contents', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_index_parse_redaction');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+    _mockPathProvider(support, temporary);
+    const account = 'https://planka.example#index-parse-redaction';
+    const imageUrl = 'https://planka.example/media/malformed-index.png';
+    final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+    File(
+      p.join(support.path, '$namespace.json'),
+    ).writeAsStringSync('[{"key":"token=private-index-canary",}]');
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    final realFlutterError = FlutterError.onError;
+    addTearDown(() {
+      debugPrint = realDebugPrint;
+      FlutterError.onError = realFlutterError;
+    });
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    FlutterError.onError = (details) {
+      messages.add(details.exceptionAsString());
+    };
+
+    final cache = AccountImageCacheManager(
+      fileService: _RecordingFileService(),
+    );
+    await cache
+        .forAccount(account)
+        .getFileFromCache(
+          plankaImageCacheKey(account, imageUrl),
+          ignoreMemCache: true,
+        );
+    await cache.dispose();
+
+    expect(messages.join('\n'), isNot(contains('private-index-canary')));
+    expect(
+      messages,
+      contains(startsWith('cache index metadata could not be parsed')),
+    );
+  });
 
   test(
     'an index whose open returns false fails every request until it opens',

@@ -76,7 +76,8 @@ class CacheSupportLocation {
 Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   final support = await _applicationSupportDirectoryWithoutSharedCreation();
   final resolvedSupport = Directory(await _resolveLinks(support.path));
-  final supportOriginIsShared = isSharedTemporaryPath(support.path) ||
+  final supportOriginIsShared =
+      isSharedTemporaryPath(support.path) ||
       (cachePlatformName() == 'linux' &&
           await _directoryIsWritableByOthers(p.dirname(support.path)));
   final supportTargetIsShared = await _isSharedOrWritableCacheDirectory(
@@ -106,16 +107,13 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   }
   _legacySharedSupportDirectories.add(resolvedSupport.path);
   final resolvedFallback = await resolvePrivateCacheSupportDirectory();
-  return CacheSupportLocation._withPreparation(
-    resolvedFallback,
-    () async {
-      debugPrint(
-        'Cache support location is not private; using '
-        '${redactDiagnostic(resolvedFallback.path)}',
-      );
-      await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
-    },
-  );
+  return CacheSupportLocation._withPreparation(resolvedFallback, () async {
+    debugPrint(
+      'Cache support location is not private; using '
+      '${redactDiagnostic(resolvedFallback.path)}',
+    );
+    await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
+  });
 }
 
 const _linuxApplicationId = 'app.planka.planka_app';
@@ -184,16 +182,35 @@ Future<void> prepareDesktopCachePermissionsAtLaunch() async {
       stackTrace: stackTrace,
     );
   }
+  if (cachePlatformName() == 'macos') {
+    try {
+      await _restrictExistingCacheEntries(
+        await getTemporaryDirectory(),
+        includeBoardCaches: false,
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'temporary image cache permission preparation failed at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
 }
 
-Future<void> _restrictExistingCacheEntries(Directory support) async {
+Future<void> _restrictExistingCacheEntries(
+  Directory support, {
+  bool includeBoardCaches = true,
+}) async {
   if (!cachePermissionsApply ||
       await FileSystemEntity.type(support.path, followLinks: false) !=
           FileSystemEntityType.directory) {
     return;
   }
-  for (final name in _boardCacheRoots) {
-    await _restrictExistingCacheTree(Directory(p.join(support.path, name)));
+  if (includeBoardCaches) {
+    for (final name in _boardCacheRoots) {
+      await _restrictExistingCacheTree(Directory(p.join(support.path, name)));
+    }
   }
   await for (final entry in support.list(followLinks: false)) {
     final name = p.basename(entry.path);
@@ -220,19 +237,7 @@ Future<void> _restrictExistingCacheEntries(Directory support) async {
 
 Future<void> _restrictExistingCacheTree(Directory root) async {
   try {
-    if (await FileSystemEntity.type(root.path, followLinks: false) !=
-        FileSystemEntityType.directory) {
-      return;
-    }
-    await restrictCacheDirectory(root.path);
-    if (await _hasCompletedCacheTreeSweep(root)) return;
-    await restrictCacheTree(root.path);
-    // Future app writes use owner-only files, so only a completed legacy walk
-    // can make this marker safe to trust on later launches.
-    await writeCacheFile(
-      File(p.join(root.path, _cacheTreeSweepMarkerName)),
-      _cacheTreeSweepMarkerContents,
-    );
+    await restrictCacheTreeOnce(root);
   } catch (error, stackTrace) {
     logCacheFailure(
       'existing cache tree permission sweep failed '
@@ -243,19 +248,129 @@ Future<void> _restrictExistingCacheTree(Directory root) async {
   }
 }
 
-Future<bool> _hasCompletedCacheTreeSweep(Directory root) async {
-  final marker = File(p.join(root.path, _cacheTreeSweepMarkerName));
-  try {
-    if (await FileSystemEntity.type(marker.path, followLinks: false) !=
-        FileSystemEntityType.file) {
-      return false;
+/// Restricts an existing cache tree once across startup and first access.
+/// The durable marker lets later launches skip the legacy walk, while this
+/// process-local future makes concurrent callers share the same walk.
+Future<void> restrictCacheTreeOnce(Directory root) async {
+  if (!cachePermissionsApply) return;
+  final path = p.normalize(root.path);
+  if (await FileSystemEntity.type(path, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return;
+  }
+  await restrictCacheDirectory(path);
+  if (_completedCacheTreeSweeps.contains(path)) {
+    if (p.basename(path) == _envelopeBoardRoot) {
+      await _markExistingBoardBuckets(Directory(path));
     }
-    await restrictCacheFile(marker.path);
-    return await marker.readAsString() == _cacheTreeSweepMarkerContents;
-  } on Object {
-    return false;
+    return;
+  }
+  final existing = _cacheTreeSweepOperations[path];
+  if (existing != null) {
+    await existing;
+    return;
+  }
+
+  late final Future<void> sweep;
+  sweep = _prepareCacheTreeSweep(Directory(path)).then<void>(
+    (_) {
+      _completedCacheTreeSweeps.add(path);
+      _cacheTreeSweepOperations.remove(path);
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      Error.throwWithStackTrace(error, stackTrace);
+    },
+  );
+  _cacheTreeSweepOperations[path] = sweep;
+  await sweep;
+}
+
+Future<void> _prepareCacheTreeSweep(Directory root) async {
+  final state = await _cacheTreeSweepState(root);
+  final marker = File(p.join(root.path, _cacheTreeSweepMarkerName));
+  if (!state.completed) {
+    await restrictCacheTree(root.path);
+  }
+  if (!state.hasCurrentMarker) {
+    // Future app writes use owner-only files, so only a completed legacy walk
+    // can make this marker safe to trust on later launches.
+    await writeCacheFile(marker, _cacheTreeSweepMarkerContents);
+  }
+  if (p.basename(root.path) == _envelopeBoardRoot) {
+    await _markExistingBoardBuckets(root);
   }
 }
+
+Future<void> _markExistingBoardBuckets(Directory root) async {
+  await for (final entry in root.list(followLinks: false)) {
+    if (entry is! Directory || !p.basename(entry.path).startsWith('account-')) {
+      continue;
+    }
+    final marker = cacheBucketPreparationMarker(entry);
+    if (await FileSystemEntity.type(marker.path, followLinks: false) ==
+        FileSystemEntityType.file) {
+      await restrictCacheFile(marker.path);
+    } else {
+      await writeCacheFile(marker, '');
+    }
+  }
+}
+
+Future<({bool completed, bool hasCurrentMarker})> _cacheTreeSweepState(
+  Directory root,
+) async {
+  final currentMarker = File(p.join(root.path, _cacheTreeSweepMarkerName));
+  if (await FileSystemEntity.type(currentMarker.path, followLinks: false) ==
+      FileSystemEntityType.file) {
+    try {
+      await restrictCacheFile(currentMarker.path);
+      if (await currentMarker.readAsString() == _cacheTreeSweepMarkerContents) {
+        return (completed: true, hasCurrentMarker: true);
+      }
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'cache permission sweep marker read failed '
+        'path=${redactDiagnostic(currentMarker.path)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  final legacyMarker = File(p.join(root.path, _legacyOwnerOnlyTreeMarkerName));
+  if (await FileSystemEntity.type(legacyMarker.path, followLinks: false) ==
+      FileSystemEntityType.file) {
+    try {
+      await restrictCacheFile(legacyMarker.path);
+      if (await legacyMarker.readAsString() == '') {
+        return (completed: true, hasCurrentMarker: false);
+      }
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'cache permission sweep marker read failed '
+        'path=${redactDiagnostic(legacyMarker.path)}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+  return (completed: false, hasCurrentMarker: false);
+}
+
+/// Removes process-local completion state after a namespace is purged.
+void forgetCacheTreePreparation(String path) {
+  final normalized = p.normalize(path);
+  _completedCacheTreeSweeps.remove(normalized);
+  _cacheTreeSweepOperations.remove(normalized);
+}
+
+/// Returns the durable marker for a prepared account bucket.
+File cacheBucketPreparationMarker(Directory bucket) => File(
+  p.join(
+    bucket.parent.path,
+    '$_bucketPreparationMarkerPrefix${p.basename(bucket.path)}',
+  ),
+);
 
 /// Resolves locations account removal must inspect without preparing them.
 /// Fallbacks are only validated when they exist, since purge has nothing to
@@ -357,12 +472,16 @@ List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
 
 final _legacySharedSupportDirectories = <String>{};
 final _privateCacheSupportDirectories = <String>{};
+final _cacheTreeSweepOperations = <String, Future<void>>{};
+final _completedCacheTreeSweeps = <String>{};
 
 @visibleForTesting
 void resetCachePermissionProcessStateForTesting() {
   _legacySharedSupportDirectories.clear();
   _privateCacheSupportDirectories.clear();
   _sharedSupportMigrations.clear();
+  _cacheTreeSweepOperations.clear();
+  _completedCacheTreeSweeps.clear();
 }
 
 /// Whether [path] is the shared temporary directory or lies inside it. Other
@@ -726,12 +845,11 @@ const _markerBoardRoots = {
   'envelope_cache_delete_intents',
   'envelope_cache_fail_closed',
 };
-const _boardCacheRoots = {
-  _envelopeBoardRoot,
-  ..._markerBoardRoots,
-};
+const _boardCacheRoots = {_envelopeBoardRoot, ..._markerBoardRoots};
 const _cacheTreeSweepMarkerName = '.cache-permissions-sweep-v1';
 const _cacheTreeSweepMarkerContents = 'complete';
+const _legacyOwnerOnlyTreeMarkerName = '.owner-only';
+const _bucketPreparationMarkerPrefix = '.prepared-';
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 final _legacyImageIndex = RegExp(
   r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',
@@ -740,11 +858,9 @@ final _legacyImageIndex = RegExp(
 bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
     (type == FileSystemEntityType.directory &&
         _legacyImageNamespace.hasMatch(name)) ||
-    ((type == FileSystemEntityType.file ||
-            type == FileSystemEntityType.link) &&
+    ((type == FileSystemEntityType.file || type == FileSystemEntityType.link) &&
         _legacyImageIndex.hasMatch(name)) ||
-    (type == FileSystemEntityType.link &&
-        _legacyImageNamespace.hasMatch(name));
+    (type == FileSystemEntityType.link && _legacyImageNamespace.hasMatch(name));
 
 /// Replaced in tests to model an unremovable legacy shared cache entry.
 Future<void> Function(String path) legacySharedCacheEntryDelete =
@@ -1464,6 +1580,7 @@ Future<void> restrictCacheTree(String root) async {
       FileSystemEntityType.notFound) {
     return;
   }
+  cacheTreeSweepObserver(root);
   await restrictCacheDirectory(root);
   final directories = <String>[];
   final files = <String>[];
@@ -1517,6 +1634,10 @@ Future<void> _restrictAll(
 /// often a cache's permissions are checked.
 void Function(String path) permissionCheckObserver = (_) {};
 
+/// Receives each root whose full legacy tree walk begins.
+@visibleForTesting
+void Function(String path) cacheTreeSweepObserver = (_) {};
+
 Future<void> _restrict(
   String path,
   FileSystemEntityType expected,
@@ -1551,10 +1672,7 @@ Future<void> _chmod(
   FileSystemEntityType expected,
   int mode,
 ) async {
-  final result = await chmodProcess('chmod', [
-    mode.toRadixString(8),
-    ...paths,
-  ]);
+  final result = await chmodProcess('chmod', [mode.toRadixString(8), ...paths]);
   if (result.exitCode == 0) return;
   for (final path in paths) {
     if (!await _isRestricted(path, expected, mode)) {

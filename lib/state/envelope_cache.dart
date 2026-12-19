@@ -21,18 +21,9 @@ final envelopeCacheProvider = Provider<EnvelopeCache>(
 
 const _iosBackupChannel = MethodChannel('app.planka/envelope_cache_backup');
 
-/// Written into a cache root once its legacy permission walk has finished.
-const _ownerOnlyMarker = '.owner-only';
-
 /// Prefix of the marker, written beside a bucket, that records the bucket as
 /// restricted. A bucket without it may hold entries a failed restriction left
 /// at the default mode, so its whole tree is restricted before it is used.
-const _bucketMarkerPrefix = '.prepared-';
-
-// A failed sweep stays failed for this process. Repeating a partially failed
-// permission walk on every read is expensive and can never make that read safe.
-final Map<String, Future<void>> _rootSweeps = {};
-
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
 /// servers never see each other's data.
@@ -48,6 +39,7 @@ class EnvelopeCache {
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
   final Set<String> _restrictedRoots = {};
+  final Set<String> _reportedRootSweepFailures = {};
   // Bucket preparations in progress. Concurrent first writes share one walk.
   final Map<String, Future<void>> _bucketPreparations = {};
   // Account buckets this instance has created or verified owner-only. A purge
@@ -241,51 +233,24 @@ class EnvelopeCache {
   /// memoized for this process and can be retried after restart. The sweep
   /// marks buckets it secured, so a bucket is not walked again on its first
   /// write.
-  Future<void> _sweepRoot(Directory root) {
-    final existing = _rootSweeps[root.path];
-    if (existing != null) return existing;
-    late final Future<void> sweep;
-    sweep = _walkRoot(root).then<void>(
-      (_) {
-        if (identical(_rootSweeps[root.path], sweep)) {
-          _rootSweeps.remove(root.path);
-        }
-        _restrictedRoots.add(root.path);
-      },
-      onError: (Object error, StackTrace stackTrace) {
+  Future<void> _sweepRoot(Directory root) async {
+    if (_restrictedRoots.contains(root.path)) return;
+    try {
+      await restrictCacheTreeOnce(root);
+      _restrictedRoots.add(root.path);
+    } catch (error, stackTrace) {
+      if (_reportedRootSweepFailures.add(root.path)) {
         logCacheFailure(
           'Envelope cache root sweep failed at ${redactDiagnostic(root.path)}',
           error: error,
           stackTrace: stackTrace,
         );
-        Error.throwWithStackTrace(error, stackTrace);
-      },
-    );
-    _rootSweeps[root.path] = sweep;
-    return sweep;
-  }
-
-  Future<void> _walkRoot(Directory root) async {
-    // A marker records that the walk finished, so later launches skip it.
-    // Mobile has no owner-only permissions to sweep, so it writes no marker.
-    if (!cachePermissionsApply) return;
-    final marker = File('${root.path}/$_ownerOnlyMarker');
-    if (await marker.exists()) return;
-    await restrictCacheTree(root.path);
-    await for (final entry in root.list(followLinks: false)) {
-      if (entry is Directory && p.basename(entry.path).startsWith('account-')) {
-        await writeCacheFile(_bucketMarker(entry), '');
       }
+      Error.throwWithStackTrace(error, stackTrace);
     }
-    await writeCacheFile(marker, '');
   }
 
-  File _bucketMarker(Directory bucket) => File(
-    p.join(
-      bucket.parent.path,
-      '$_bucketMarkerPrefix${p.basename(bucket.path)}',
-    ),
-  );
+  File _bucketMarker(Directory bucket) => cacheBucketPreparationMarker(bucket);
 
   Future<bool> _excludeFromBackup(Directory directory) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return true;
@@ -313,10 +278,7 @@ class EnvelopeCache {
   Future<void> put(String key, Envelope env) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
-      await _serializeKeyOperation(
-        key,
-        () => _putWithLease(key, env, lease),
-      );
+      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
       lease.ensureOpen();
     } finally {
       lease.release();
@@ -324,8 +286,7 @@ class EnvelopeCache {
   }
 
   /// Version of the last successful full replacement written for [key].
-  int replacementGeneration(String key) =>
-      _replacementGenerations[key] ?? 0;
+  int replacementGeneration(String key) => _replacementGenerations[key] ?? 0;
 
   bool isGenerationCurrent(String key, int generation) =>
       replacementGeneration(key) == generation;
@@ -377,10 +338,7 @@ class EnvelopeCache {
   /// Deletes [key] only when no newer full server response replaced it.
   /// Writes and deletes for a key are serialized so a later replacement write
   /// cannot be removed by this denial's delayed file operations.
-  Future<bool> deleteIfUnchanged(
-    String key,
-    int expectedGeneration,
-  ) async {
+  Future<bool> deleteIfUnchanged(String key, int expectedGeneration) async {
     final lease = _lifecycle.acquireForKey(key);
     try {
       return await _serializeKeyOperation(key, () async {
@@ -590,8 +548,7 @@ class EnvelopeCache {
       directory = await _directory();
     } catch (e, s) {
       final failedMigrationWasAlreadyPurged =
-          legacyPurgeSucceeded &&
-          e is CacheSupportMigrationException;
+          legacyPurgeSucceeded && e is CacheSupportMigrationException;
       if (failedMigrationWasAlreadyPurged) {
         logCacheFailure(
           'account board cache migration failed; legacy purge succeeded',
@@ -787,10 +744,7 @@ class EnvelopeCache {
       try {
         final env = await fetch();
         lease.ensureOpen();
-        await _serializeKeyOperation(
-          key,
-          () => _putWithLease(key, env, lease),
-        );
+        await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
         lease.ensureOpen();
         return env;
       } catch (e, s) {
@@ -817,10 +771,7 @@ class EnvelopeCache {
     try {
       final env = await fetch();
       lease.ensureOpen();
-      await _serializeKeyOperation(
-        key,
-        () => _putWithLease(key, env, lease),
-      );
+      await _serializeKeyOperation(key, () => _putWithLease(key, env, lease));
       lease.ensureOpen();
       return env;
     } finally {
@@ -931,10 +882,7 @@ class EnvelopeCache {
   /// at that path is treated as fail-closed too, because a blocked marker
   /// write must never make stale content readable again.
   Future<bool> _markerExists(File marker) async {
-    return await FileSystemEntity.type(
-          marker.path,
-          followLinks: false,
-        ) !=
+    return await FileSystemEntity.type(marker.path, followLinks: false) !=
         FileSystemEntityType.notFound;
   }
 

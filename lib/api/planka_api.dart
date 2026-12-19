@@ -381,18 +381,34 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
-/// Written into a namespace once its legacy permission walk has finished.
-const _ownerOnlyMarker = '.owner-only';
+Future<List<File>> _linuxIndexTemporarySiblings(
+  Directory directory,
+  String namespace,
+) async {
+  if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return const [];
+  }
+  final pattern = RegExp(
+    '^${RegExp.escape(namespace)}\\.json\\.[0-9]+\\.[0-9]+\\.tmp\$',
+  );
+  final siblings = <File>[];
+  await for (final entry in directory.list(followLinks: false)) {
+    if (entry is File && pattern.hasMatch(p.basename(entry.path))) {
+      siblings.add(entry);
+    }
+  }
+  return siblings;
+}
+
+const _legacyOwnerOnlyMarker = '.owner-only';
+const _cacheTreeSweepMarker = '.cache-permissions-sweep-v1';
 
 final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 List<Directory> Function() legacyLinuxImageCacheRoots = () => [
   Directory('/tmp'),
   Directory('/var/tmp'),
 ];
-
-/// Image namespace directories already swept for pre-upgrade permissions.
-final _restrictedImageNamespaces = <String>{};
-final _failedImageNamespaceSweeps = <String>{};
 
 /// Namespace preparations in flight. Failed legacy tree sweeps stay memoized
 /// for this process; other setup failures are discarded so they can be retried.
@@ -780,9 +796,8 @@ class AccountImageCacheManager {
             final namespace = await accountFileSystem.prepareExisting();
             if (namespace != null && await namespace.exists()) {
               await namespace.delete(recursive: true);
-              _restrictedImageNamespaces.remove(namespace.path);
+              forgetCacheTreePreparation(namespace.path);
               _imageNamespacePreparations.remove(namespace.path);
-              _failedImageNamespaceSweeps.remove(namespace.path);
               accountFileSystem.clearPreparationAfterPurge();
             }
           }
@@ -828,13 +843,53 @@ class AccountImageCacheManager {
                 throw FileSystemException('Media cache target remains', target);
               }
               if (target == namespacePath) {
-                _restrictedImageNamespaces.remove(namespacePath);
+                forgetCacheTreePreparation(namespacePath);
                 _imageNamespacePreparations.remove(namespacePath);
-                _failedImageNamespaceSweeps.remove(namespacePath);
               }
             } catch (error, stackTrace) {
               logCacheFailure(
                 'legacy image cache entry not removed at ${redactDiagnostic(target)}',
+                error: error,
+                stackTrace: stackTrace,
+              );
+              firstFailure ??= error;
+              firstFailureStack ??= stackTrace;
+            }
+          }
+          final List<File> temporarySiblings;
+          try {
+            temporarySiblings = await _linuxIndexTemporarySiblings(
+              directory,
+              namespace,
+            );
+          } catch (error, stackTrace) {
+            logCacheFailure(
+              'legacy image cache temporary files could not be listed '
+              'at ${redactDiagnostic(directory.path)}',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+            continue;
+          }
+          for (final sibling in temporarySiblings) {
+            try {
+              await deleteOwnedLegacyCacheEntry(sibling.path);
+              if (await FileSystemEntity.type(
+                    sibling.path,
+                    followLinks: false,
+                  ) !=
+                  FileSystemEntityType.notFound) {
+                throw FileSystemException(
+                  'Media cache temporary file remains',
+                  sibling.path,
+                );
+              }
+            } catch (error, stackTrace) {
+              logCacheFailure(
+                'legacy image cache entry not removed at '
+                '${redactDiagnostic(sibling.path)}',
                 error: error,
                 stackTrace: stackTrace,
               );
@@ -1011,8 +1066,7 @@ class AccountImageCacheManager {
       if (identical(
         _imageNamespacePreparations[namespaceDirectory.path],
         preparation,
-      ) &&
-          !_failedImageNamespaceSweeps.contains(namespaceDirectory.path)) {
+      )) {
         _imageNamespacePreparations.remove(namespaceDirectory.path);
       }
       rethrow;
@@ -1024,7 +1078,6 @@ class AccountImageCacheManager {
     file.Directory namespaceDirectory,
     file.FileSystem fileSystem,
   ) async {
-    final existed = await namespaceDirectory.exists();
     await fileSystem.directory(base.path).create(recursive: true);
     if (cachePermissionsApply) await restrictCacheDirectory(base.path);
     await namespaceDirectory.create(recursive: true);
@@ -1037,30 +1090,7 @@ class AccountImageCacheManager {
     // Restricted on every preparation, even when the directory already exists:
     // a chmod that failed on an earlier attempt leaves it at the default mode.
     await restrictCacheDirectory(namespaceDirectory.path);
-    final marker = p.join(namespaceDirectory.path, _ownerOnlyMarker);
-    final hasMarker = await File(marker).exists();
-    if (!existed) {
-      // A namespace born here has no legacy entries to sweep, so record that
-      // now. Without the marker the next launch walks every cached file.
-      _restrictedImageNamespaces.add(namespaceDirectory.path);
-    } else if (!_restrictedImageNamespaces.contains(namespaceDirectory.path)) {
-      // Caches written by an earlier build kept default permissions. The walk
-      // runs once per namespace: a marker records that it finished, so later
-      // launches skip it. Current builds restrict every entry as it is
-      // created, so nothing new needs the walk.
-      if (!hasMarker) {
-        try {
-          await restrictCacheTree(namespaceDirectory.path);
-        } catch (_) {
-          _failedImageNamespaceSweeps.add(namespaceDirectory.path);
-          rethrow;
-        }
-        // The walk is complete even if writing its durable marker fails. Keep
-        // that fact for this process so a retry does not walk the tree again.
-      }
-      _restrictedImageNamespaces.add(namespaceDirectory.path);
-    }
-    if (!hasMarker) await writeCacheFile(File(marker), '');
+    await restrictCacheTreeOnce(Directory(namespaceDirectory.path));
     return _PreparedCacheNamespace(namespaceDirectory);
   }
 
@@ -1170,7 +1200,8 @@ class AccountImageCacheManager {
             recursive: true,
             followLinks: false,
           )) {
-            if (p.basename(entry.path) != _ownerOnlyMarker) {
+            if (p.basename(entry.path) != _cacheTreeSweepMarker &&
+                p.basename(entry.path) != _legacyOwnerOnlyMarker) {
               throw StateError('Media cache files remain');
             }
           }
@@ -1191,6 +1222,10 @@ CacheInfoRepository Function(String index) indexStoreFactory = (index) {
   return JsonCacheInfoRepository.withFile(File(index));
 };
 
+@visibleForTesting
+Future<String> Function(File file) cacheIndexReadAsString = (file) =>
+    file.readAsString();
+
 final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _OwnerOnlyJsonCacheInfoRepository(this._file);
 
@@ -1198,6 +1233,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   final Map<String, CacheObject> _cacheObjects = {};
   final Map<int, Map<String, dynamic>> _jsonCache = {};
   var _openConnections = 0;
+  var _nextId = 1;
   Completer<bool>? _opening;
   Timer? _saveTimer;
   Future<void> _saveTail = Future<void>.value();
@@ -1214,6 +1250,9 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
 
     final attempt = Completer<bool>();
     _opening = attempt;
+    unawaited(
+      attempt.future.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+    );
     try {
       await _readFile();
       attempt.complete(true);
@@ -1228,31 +1267,44 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   }
 
   Future<void> _readFile() async {
-    _cacheObjects.clear();
-    _jsonCache.clear();
-    if (!await _file.exists()) return;
+    if (!await _file.exists()) {
+      _cacheObjects.clear();
+      _jsonCache.clear();
+      _nextId = 1;
+      return;
+    }
+    final contents = await cacheIndexReadAsString(_file);
+    final loadedObjects = <String, CacheObject>{};
+    final loadedJson = <int, Map<String, dynamic>>{};
+    var nextId = 1;
     try {
-      final decoded = jsonDecode(await _file.readAsString()) as List<dynamic>;
+      final decoded = jsonDecode(contents) as List<dynamic>;
       for (final element in decoded) {
         if (element is! Map<String, dynamic>) continue;
         final object = CacheObject.fromMap(element);
-        _jsonCache[object.id!] = element;
-        _cacheObjects[object.key] = object;
+        final id = object.id!;
+        loadedJson[id] = element;
+        loadedObjects[object.key] = object;
+        if (id >= nextId) nextId = id + 1;
       }
     } on Object catch (error, stackTrace) {
-      FlutterError.reportError(
-        FlutterErrorDetails(
-          exception: error,
-          stack: stackTrace,
-          library: 'flutter cache manager',
-          context: ErrorDescription(
-            'The cached image metadata could not be read and will be fetched again.',
-          ),
-        ),
+      logCacheFailure(
+        'cache index metadata could not be parsed',
+        error: redactDiagnostic(error),
+        stackTrace: stackTrace,
       );
       _cacheObjects.clear();
       _jsonCache.clear();
+      _nextId = 1;
+      return;
     }
+    _cacheObjects
+      ..clear()
+      ..addAll(loadedObjects);
+    _jsonCache
+      ..clear()
+      ..addAll(loadedJson);
+    _nextId = nextId;
   }
 
   @override
@@ -1267,10 +1319,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     if (cacheObject.id != null) {
       throw ArgumentError("Inserted objects shouldn't have an existing id.");
     }
-    final id = _jsonCache.keys.isEmpty
-        ? 1
-        : _jsonCache.keys.reduce((left, right) => left > right ? left : right) +
-              1;
+    final id = _nextId++;
     return _put(cacheObject.copyWith(id: id), setTouchedToNow);
   }
 
@@ -1287,8 +1336,10 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   }
 
   CacheObject _put(CacheObject cacheObject, bool setTouchedToNow) {
+    final id = cacheObject.id!;
+    if (id >= _nextId) _nextId = id + 1;
     final map = cacheObject.toMap(setTouchedToNow: setTouchedToNow);
-    _jsonCache[cacheObject.id!] = map;
+    _jsonCache[id] = map;
     final updated = CacheObject.fromMap(map);
     _cacheObjects[updated.key] = updated;
     _scheduleSave();
@@ -1369,6 +1420,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     }
     _cacheObjects.clear();
     _jsonCache.clear();
+    _nextId = 1;
     if (await _file.exists()) await _file.delete();
   }
 
@@ -1665,10 +1717,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// Joins the library's initial open, or opens after a failed attempt.
   /// Explicit purge opens use [_connect] directly because each one has its own
   /// matching close.
-  Future<void> _ensureOpen(
-    _IndexStoreReady ready,
-    _IndexOpenState openState,
-  ) {
+  Future<void> _ensureOpen(_IndexStoreReady ready, _IndexOpenState openState) {
     if (openState.connections > 0) return Future.value();
     final existing = openState.opening;
     if (existing != null) return existing;
@@ -1734,11 +1783,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<CacheObject> insert(
     CacheObject cacheObject, {
     bool setTouchedToNow = true,
-  }) async =>
-      (await _store).repository.insert(
-        cacheObject,
-        setTouchedToNow: setTouchedToNow,
-      );
+  }) async => (await _store).repository.insert(
+    cacheObject,
+    setTouchedToNow: setTouchedToNow,
+  );
 
   @override
   Future<CacheObject?> get(String key) async =>
@@ -1755,11 +1803,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<int> update(
     CacheObject cacheObject, {
     bool setTouchedToNow = true,
-  }) async =>
-      (await _store).repository.update(
-        cacheObject,
-        setTouchedToNow: setTouchedToNow,
-      );
+  }) async => (await _store).repository.update(
+    cacheObject,
+    setTouchedToNow: setTouchedToNow,
+  );
 
   @override
   Future<List<CacheObject>> getAllObjects() async =>

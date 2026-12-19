@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/planka_api.dart';
+import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 
@@ -125,8 +126,14 @@ void main() {
     () async {
       if (!posix) return;
       TestWidgetsFlutterBinding.ensureInitialized();
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
       final support = Directory(p.join(pathFixtures.path, 'signed-out-support'))
         ..createSync(recursive: true);
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'signed-out-temporary'),
+      )..createSync(recursive: true);
       final boardBucket = Directory(
         p.join(support.path, 'envelope_cache', 'account-a'),
       )..createSync(recursive: true);
@@ -139,20 +146,29 @@ void main() {
         ..writeAsStringSync('offline image');
       final index = File(p.join(support.path, 'planka-images-$imageHash.json'))
         ..writeAsStringSync('[]');
+      final temporaryImages = Directory(
+        p.join(temporary.path, 'planka-images-${List.filled(64, 'f').join()}'),
+      )..createSync();
+      final temporaryImage = File(p.join(temporaryImages.path, 'image.bin'))
+        ..writeAsStringSync('offline image');
       await Process.run('chmod', ['755', boardBucket.parent.path]);
       await Process.run('chmod', ['755', boardBucket.path]);
       await Process.run('chmod', ['644', board.path]);
       await Process.run('chmod', ['755', images.path]);
       await Process.run('chmod', ['644', image.path]);
       await Process.run('chmod', ['644', index.path]);
+      await Process.run('chmod', ['755', temporaryImages.path]);
+      await Process.run('chmod', ['644', temporaryImage.path]);
 
       const channel = MethodChannel('plugins.flutter.io/path_provider');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
-        return call.method == 'getApplicationSupportDirectory'
-            ? support.path
-            : null;
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
@@ -165,8 +181,137 @@ void main() {
       expect(_mode(images.path), 0x1C0);
       expect(_mode(image.path), 0x180);
       expect(_mode(index.path), 0x180);
+      expect(_mode(temporaryImages.path), 0x1C0);
+      expect(_mode(temporaryImage.path), 0x180);
     },
   );
+
+  test(
+    'startup and first cache access share tree sweeps and board buckets',
+    () async {
+      if (!posix) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final realPlatform = cachePlatformName;
+      addTearDown(() => cachePlatformName = realPlatform);
+      cachePlatformName = () => 'macos';
+      final support = Directory(
+        p.join(pathFixtures.path, 'shared-sweep-support'),
+      )..createSync(recursive: true);
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'shared-sweep-temporary'),
+      )..createSync(recursive: true);
+      const account = 'https://planka.example#shared-sweep';
+      final bucketName = 'account-${sha256.convert(utf8.encode(account))}';
+      final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+        ..createSync();
+      final boardBucket = Directory(p.join(boardRoot.path, bucketName))
+        ..createSync();
+      final board = File(p.join(boardBucket.path, 'board.json'))
+        ..writeAsStringSync('{}');
+      final imageRoot = Directory(
+        p.join(temporary.path, 'planka-images-${List.filled(64, 'a').join()}'),
+      )..createSync();
+      final image = File(p.join(imageRoot.path, 'legacy.bin'))
+        ..writeAsStringSync('legacy image');
+      for (final directory in [boardRoot, boardBucket, imageRoot]) {
+        await Process.run('chmod', ['755', directory.path]);
+      }
+      for (final file in [board, image]) {
+        await Process.run('chmod', ['644', file.path]);
+      }
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final sweepPaths = <String>[];
+      final realSweepObserver = cacheTreeSweepObserver;
+      addTearDown(() => cacheTreeSweepObserver = realSweepObserver);
+      cacheTreeSweepObserver = sweepPaths.add;
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      const sweepMarker = '.cache-permissions-sweep-v1';
+      expect(File(p.join(boardRoot.path, sweepMarker)).existsSync(), isTrue);
+      expect(File(p.join(imageRoot.path, sweepMarker)).existsSync(), isTrue);
+      expect(
+        File(p.join(boardRoot.path, '.prepared-$bucketName')).existsSync(),
+        isTrue,
+      );
+
+      final lifecycle = AccountCacheLifecycle()..register(account);
+      final envelopeCache = EnvelopeCache(
+        directory: support,
+        lifecycle: lifecycle,
+      );
+      await envelopeCache.put(
+        '$account-board',
+        Envelope(item: const {}, items: const [], included: Included(null)),
+      );
+      final mediaCache = AccountImageCacheManager(lifecycle: lifecycle);
+      addTearDown(mediaCache.dispose);
+      const imageUrl = 'https://planka.example/media/shared-sweep.png';
+      expect(
+        await mediaCache
+            .forAccount(account)
+            .getFileFromCache(
+              plankaImageCacheKey(account, imageUrl),
+              ignoreMemCache: true,
+            ),
+        isNull,
+      );
+
+      expect(File(p.join(boardRoot.path, '.owner-only')).existsSync(), isFalse);
+      expect(File(p.join(imageRoot.path, '.owner-only')).existsSync(), isFalse);
+      expect(sweepPaths.where((path) => path == boardRoot.path), hasLength(1));
+      expect(sweepPaths.where((path) => path == imageRoot.path), hasLength(1));
+      expect(sweepPaths, isNot(contains(boardBucket.path)));
+      expect(_mode(board.path), 0x180);
+      expect(_mode(image.path), 0x180);
+    },
+  );
+
+  test('a cache sweep marker read failure is logged', () async {
+    if (!posix) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final support = Directory(
+      p.join(pathFixtures.path, 'unreadable-sweep-marker'),
+    )..createSync(recursive: true);
+    final boardRoot = Directory(p.join(support.path, 'envelope_cache'))
+      ..createSync();
+    final marker = File(p.join(boardRoot.path, '.cache-permissions-sweep-v1'))
+      ..writeAsBytesSync([0xff]);
+    await Process.run('chmod', ['600', marker.path]);
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'getApplicationSupportDirectory'
+          ? support.path
+          : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final messages = <String>[];
+    final realDebugPrint = debugPrint;
+    addTearDown(() => debugPrint = realDebugPrint);
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+
+    await prepareDesktopCachePermissionsAtLaunch();
+
+    expect(
+      messages,
+      contains(startsWith('cache permission sweep marker read failed')),
+    );
+  });
 
   test(
     'startup continues sweeping independent roots after one root fails',
@@ -229,9 +374,7 @@ void main() {
     },
   );
 
-  test(
-    'a completed root sweep is skipped on the next launch',
-    () async {
+  test('a completed root sweep is skipped on the next launch', () async {
       if (!posix) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final support = Directory(p.join(pathFixtures.path, 'marked-sweep'))
@@ -270,8 +413,7 @@ void main() {
       expect(boardChmodAttempts, 0);
       expect(_mode(board.path), 0x1A4);
       await Process.run('chmod', ['600', board.path]);
-    },
-  );
+  });
 
   test('restrictCacheFile on a missing path is a no-op', () async {
     await restrictCacheFile(p.join(root.path, 'missing.json'));
