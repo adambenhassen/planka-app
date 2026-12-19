@@ -311,6 +311,7 @@ Future<void> _markExistingBoardBuckets(Directory root) async {
         FileSystemEntityType.file) {
       await restrictCacheFile(marker.path);
     } else {
+      await restrictCacheTree(entry.path);
       await writeCacheFile(marker, '');
     }
   }

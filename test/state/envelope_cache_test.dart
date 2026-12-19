@@ -255,10 +255,36 @@ void main() {
     await chmod('644', planted.path);
 
     final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
+    resetCachePermissionProcessStateForTesting();
     await relaunched.put('k', env('again'));
 
     expect(FileStat.statSync(planted.path).mode & 0x1FF, 0x1A4); // 0644
   });
+
+  test(
+    'a later launch restricts an unmarked bucket under a swept root',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#unmarkedbucket';
+      await cache.put('initial', env('initial'));
+
+      final root = Directory('${dir.path}/envelope_cache');
+      final bucket = Directory(
+        '${root.path}/account-${sha256.convert(utf8.encode(account))}',
+      )..createSync(recursive: true);
+      final legacy = File('${bucket.path}/legacy.json')
+        ..writeAsStringSync('{}');
+      await chmod('755', bucket.path);
+      await chmod('644', legacy.path);
+
+      resetCachePermissionProcessStateForTesting();
+      final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
+      await relaunched.put('$account-board', env('after launch'));
+
+      expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+    },
+  );
 
   test('a board write restricts the application support base', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
