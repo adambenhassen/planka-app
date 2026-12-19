@@ -502,6 +502,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   var _keyringUnavailable = false;
   var _fileStorageUnavailable = false;
   var _corruptProfileData = false;
+  var _removalStateCorrupt = false;
   var _usingFileStorageNoticeReported = false;
   var _savedAccountsUnavailableLogged = false;
   final _keyringFailuresLogged = <String>{};
@@ -758,6 +759,7 @@ class LinuxKeyringStore extends SecureKeyValueStore {
   }
 
   void _reportCorruptProfileData(String operation, String key, Object error) {
+    if (key == _removalKey.storageKey) _removalStateCorrupt = true;
     _corruptProfileData = true;
     _logFailure(operation, key, error);
     onFallback?.call(KeyringFallbackNotice.corruptProfileData);
@@ -1408,11 +1410,18 @@ class LinuxKeyringStore extends SecureKeyValueStore {
 
   @override
   Future<String?> read(String key) async {
+    if (key == _removalKey.storageKey && _removalStateCorrupt) {
+      throw const CorruptProfileStateException();
+    }
     if (_rollbackUnavailable(key)) {
       throw const ProfileStateUnavailableException();
     }
     if (_hasLaunchValue(key)) return _cachedLaunchValue(key);
-    if (await _keyringReady()) {
+    final keyringReady = await _keyringReady();
+    if (key == _removalKey.storageKey && _removalStateCorrupt) {
+      throw const CorruptProfileStateException();
+    }
+    if (keyringReady) {
       if (_rollbackUnavailable(key)) {
         throw const ProfileStateUnavailableException();
       }

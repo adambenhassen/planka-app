@@ -2152,6 +2152,10 @@ void main() {
         );
 
         await store.load();
+        await expectLater(
+          store.loadRemovalFailures(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
 
         expect(
           notices,
@@ -2183,6 +2187,10 @@ void main() {
         );
 
         await store.load();
+        await expectLater(
+          store.loadRemovalFailures(),
+          throwsA(isA<CorruptProfileStateException>()),
+        );
 
         expect(
           notices,
