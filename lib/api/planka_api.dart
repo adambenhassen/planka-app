@@ -224,6 +224,8 @@ class _AccountFileService extends FileService {
     String url, {
     Map<String, String>? headers,
   }) async {
+    // Keep an unreadable cached image intact until permissions recover.
+    _TrackedCacheOperation.current?.checkFileAccess();
     final generation = _lifecycle.generationFor(_accountId);
     final requestHeaders = <String, String>{...?headers};
     final originalUrl = requestHeaders.remove(_originalMediaUrlHeader) ?? url;
@@ -1303,6 +1305,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _CacheDeleteNamespace? _images;
   final Map<String, CacheObject> _cacheObjects = {};
   final Map<int, Map<String, dynamic>> _jsonCache = {};
+  final Map<int, CacheObject> _cleanupCandidates = {};
   var _openConnections = 0;
   var _nextId = 1;
   Completer<bool>? _opening;
@@ -1474,21 +1477,36 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
 
   // CacheStore calls delete for a lookup whose file is already missing.
   @override
-  Future<int> delete(int id) => _deleteRows([id]);
+  Future<int> delete(int id) => _deleteRows([?_objectForId(id)]);
+
+  CacheObject? _objectForId(int id) {
+    final row = _jsonCache[id];
+    if (row == null) return null;
+    // Older rows without an explicit key use the URL as CacheObject.key.
+    final key = row[CacheObject.columnKey] ?? row[CacheObject.columnUrl];
+    final object = _cacheObjects[key];
+    return object?.id == id ? object : null;
+  }
 
   @override
   Future<int> deleteAll(Iterable<int> ids) {
     final images = _images;
     if (ids.isEmpty) return Future.value(0);
-    if (images == null) return _deleteRows(ids);
+    if (images == null) return _deleteRows(ids.map(_objectForId).nonNulls);
+    // CacheStore passes only IDs back. A refresh reuses the ID but replaces
+    // the object, so retain the selected versions across the queue wait.
+    final selected = <CacheObject>[
+      for (final id in ids.toSet())
+        ?(_cleanupCandidates.remove(id) ?? _objectForId(id)),
+    ];
     // Order file removal with migration, snapshots and account removal.
     return serializeCacheSupportMutation('image-index-evict', () {
-      return _deleteRows(ids, images);
+      return _deleteRows(selected, images);
     });
   }
 
   Future<int> _deleteRows(
-    Iterable<int> ids, [
+    Iterable<CacheObject> selected, [
     _CacheDeleteNamespace? images,
   ]) async {
     var deleted = 0;
@@ -1499,13 +1517,9 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
         references.update(object.relativePath, (n) => n + 1, ifAbsent: () => 1);
       }
     }
-    for (final id in ids) {
-      final row = _jsonCache[id];
-      if (row == null) continue;
-      // Older rows without an explicit key use the URL as CacheObject.key.
-      final key = row[CacheObject.columnKey] ?? row[CacheObject.columnUrl];
-      final object = _cacheObjects[key];
-      if (object == null || object.id != id) continue;
+    for (final object in selected) {
+      final key = object.key;
+      if (!identical(_cacheObjects[key], object)) continue;
       if (images != null) {
         final name = object.relativePath;
         final count = references[name];
@@ -1531,7 +1545,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
         references[name] = count - 1;
       }
       _cacheObjects.remove(key);
-      _jsonCache.remove(id);
+      _jsonCache.remove(object.id);
       deleted++;
     }
     if (deleted > 0 && _openConnections > 0) _scheduleSave();
@@ -1544,8 +1558,11 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
 
   // CacheStore removes the memory entries and passes their ids to deleteAll.
   // Give it no local filename to unlink relative to the working directory.
-  CacheObject _forCleanup(CacheObject object) =>
-      _images == null ? object : object.copyWith(relativePath: '');
+  CacheObject _forCleanup(CacheObject object) {
+    if (_images == null) return object;
+    _cleanupCandidates.putIfAbsent(object.id!, () => object);
+    return object.copyWith(relativePath: '');
+  }
 
   @override
   Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async {
@@ -1603,6 +1620,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     }
     _cacheObjects.clear();
     _jsonCache.clear();
+    _cleanupCandidates.clear();
     _nextId = 1;
     await serializeCacheSupportMutation('image-index-delete', () {
       return deleteOwnedLegacyCacheEntry(_file.path, allowDirectory: false);
@@ -2110,8 +2128,7 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   }
 
   _TrackedCacheOperation get _currentOperation =>
-      (Zone.current[_cacheOperationZoneKey] as _TrackedCacheOperation?) ??
-      _unowned;
+      _TrackedCacheOperation.current ?? _unowned;
 
   Future<T> _track<T>(Future<T> operation) {
     _trackCompletion(operation);
@@ -2160,6 +2177,7 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
     while (operation.pending.isNotEmpty) {
       await Future.wait(operation.pending.toList());
     }
+    operation.checkFileAccess();
     if (operation.failures.isNotEmpty) {
       final failure = operation.failures.first;
       operation.failures.clear();
@@ -2267,7 +2285,12 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   Future<CacheObject?> get(String key) => _delegate.get(key);
 
   @override
-  Future<int> delete(int id) => _trackWrite<int>(() => _delegate.delete(id), 0);
+  Future<int> delete(int id) {
+    // CacheStore interprets an inaccessible file as missing. Preserve its
+    // row and let the owning request report the failure at settlement.
+    if (_currentOperation.fileFailure != null) return Future.value(0);
+    return _trackWrite<int>(() => _delegate.delete(id), 0);
+  }
 
   @override
   Future<int> deleteAll(Iterable<int> ids) =>
@@ -2317,8 +2340,17 @@ class _TrackedRepositoryFailure {
 }
 
 class _TrackedCacheOperation {
+  static _TrackedCacheOperation? get current =>
+      Zone.current[_cacheOperationZoneKey] as _TrackedCacheOperation?;
+
   final Set<Future<void>> pending = {};
   final List<_TrackedRepositoryFailure> failures = [];
+  CachePermissionException? fileFailure;
+
+  void checkFileAccess() {
+    final failure = fileFailure;
+    if (failure != null) throw failure;
+  }
 }
 
 final Object _cacheOperationZoneKey = Object();
@@ -3604,6 +3636,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
     // namespace that removal has purged, with owner-only setup in it.
     final io.File target;
     try {
+      _TrackedCacheOperation.current?.checkFileAccess();
       final base = await _location.resolve();
       if (cachePermissionsApply) await restrictCacheDirectory(base.path);
       final directory = _fileSystem.directory(p.join(base.path, _namespace));
@@ -3639,6 +3672,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
               'Cache namespace directory could not be resolved',
               cause: RedactedCacheCause(error, stackTrace),
             );
+      _TrackedCacheOperation.current?.fileFailure ??= failure;
       logCacheFailure(
         'cache namespace directory resolution failed',
         error: error,

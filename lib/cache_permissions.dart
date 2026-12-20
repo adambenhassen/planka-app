@@ -2173,8 +2173,12 @@ final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 final _legacyImageSidecar = RegExp(
   r'^planka-images-[0-9a-f]{64}\.db-(?:journal|wal|shm)$',
 );
+const _jsonIndexTemporary = r'[0-9]+\.[0-9]+\.tmp';
+// Older migrations appended another temporary suffix when copying a
+// sibling. Keep those interrupted copies discoverable by a cold purge.
 const _jsonIndexSibling =
-    r'(?:[0-9]+\.[0-9]+\.tmp|corrupt-[0-9]+(?:-[0-9]+)?)';
+    '(?:$_jsonIndexTemporary|corrupt-[0-9]+(?:-[0-9]+)?)'
+    '(?:\\.$_jsonIndexTemporary)*';
 
 RegExp imageIndexSiblingPattern(String namespace) =>
     RegExp('^${RegExp.escape(namespace)}\\.json\\.$_jsonIndexSibling\$');
@@ -3267,7 +3271,13 @@ Future<void> writeCacheBytes(File file, List<int> contents) async {
   final random = Random().nextInt(1 << 31);
   final suffix = '.$timestamp.$random.tmp';
   final targetName = p.basename(file.path);
-  final temporaryName = '$targetName$suffix';
+  // Migrating an archive or abandoned write must use the same account's
+  // index prefix, even when the destination already has a suffix.
+  final sibling = targetName.indexOf('.json.');
+  final prefix = sibling >= 0 && _legacyImageIndex.hasMatch(targetName)
+      ? targetName.substring(0, sibling + '.json'.length)
+      : targetName;
+  final temporaryName = '$prefix$suffix';
   final boundedTemporaryName =
       utf8.encode(temporaryName).length <= _maxCacheFilenameBytes
       ? temporaryName

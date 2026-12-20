@@ -2016,6 +2016,55 @@ void main() {
     },
   );
 
+  test('a refresh during queued Linux eviction survives restart', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#queued-eviction';
+    const url = 'https://planka.example/media/queued.png';
+    final fixture = await _indexReadinessFixture(account);
+    final index = File(fixture.index);
+    final image = File(p.join(fixture.namespace.path, 'queued.file'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('old');
+    final key = await _indexCachedImage(index, image, account, url);
+    final rows = jsonDecode(index.readAsStringSync()) as List<dynamic>;
+    rows.single['touched'] = DateTime.now()
+        .subtract(const Duration(days: 31))
+        .millisecondsSinceEpoch;
+    index.writeAsStringSync(jsonEncode(rows));
+    final handle = fixture.cache.forAccount(account);
+    final clock = FakeAsync();
+    await _withCacheTimers(clock, () => handle.getFileFromCache('miss'));
+
+    final release = Completer<void>();
+    final barrier = serializeCacheSupportMutation(
+      'hold eviction',
+      () => release.future,
+    );
+    final starts = <String>[];
+    final observer = cacheSupportMutationStartObserver;
+    addTearDown(() => cacheSupportMutationStartObserver = observer);
+    cacheSupportMutationStartObserver = starts.add;
+    try {
+      clock.elapse(const Duration(seconds: 10));
+      await Future<void>.delayed(Duration.zero);
+      final refreshed = await handle.putFile(
+        url,
+        Uint8List.fromList('refreshed'.codeUnits),
+        key: key,
+      );
+      expect(refreshed.path, image.path);
+    } finally {
+      release.complete();
+      await barrier;
+    }
+    await fixture.cache.dispose();
+    expect(starts, contains('image-index-evict'));
+    final cold = AccountImageCacheManager();
+    addTearDown(cold.dispose);
+    final hit = await cold.forAccount(account).getFileFromCache(key);
+    expect(await hit?.file.readAsString(), 'refreshed');
+  });
+
   for (final overCapacity in [false, true]) {
     final reason = overCapacity ? 'over capacity' : 'stale';
     test(
@@ -2769,6 +2818,50 @@ void main() {
         expect(fallback.readAsStringSync(), '{"item":{"name":"fallback"}}');
       },
     );
+
+    test('cold purge removes an interrupted archived index copy', () async {
+      if (!Platform.isLinux) return;
+      final archive = await source.rename('${source.path}.corrupt-123');
+      final check = permissionCheckObserver;
+      final cleanup = temporaryFileDelete;
+      addTearDown(() {
+        permissionCheckObserver = check;
+        temporaryFileDelete = cleanup;
+      });
+      final destination = Directory('${target.path}.corrupt-123');
+      File? interrupted;
+      permissionCheckObserver = (path) {
+        if (path.startsWith('${target.path}.') && path.endsWith('.tmp')) {
+          // Block the final rename after the temporary file was created.
+          destination.createSync();
+        }
+      };
+      temporaryFileDelete = (file) async {
+        interrupted = file;
+        throw FileSystemException('cleanup interrupted', file.path);
+      };
+      await prepareCacheSupportDirectory();
+      permissionCheckObserver = check;
+      temporaryFileDelete = cleanup;
+      await destination.delete();
+      expect(await interrupted?.readAsBytes(), await archive.readAsBytes());
+      final previous = File('${target.path}.corrupt-123.456.7.tmp')
+        ..writeAsStringSync('previous interrupted copy');
+      resetCachePermissionProcessStateForTesting();
+      await images.purgeAccount(account);
+      expect(interrupted!.existsSync(), isFalse);
+      expect(previous.existsSync(), isFalse);
+      expect(archive.existsSync(), isFalse);
+      expect(
+        p.basename(interrupted!.path),
+        matches(
+          RegExp(
+            '^${RegExp.escape(p.basename(target.path))}'
+            r'\.[0-9]+\.[0-9]+\.tmp$',
+          ),
+        ),
+      );
+    });
 
     test('recovers a failed PNG copy after an offline miss and close', () async {
       if (!Platform.isLinux) return;
@@ -5996,6 +6089,48 @@ void main() {
       expect(messages, contains(contains('cache getFileStream failed')));
     },
   );
+
+  test('a denied image chmod preserves the offline entry for retry', () async {
+    if (!Platform.isLinux) return;
+    const account = 'https://planka.example#retry-chmod';
+    const url = 'https://planka.example/media/retry.png';
+    final key = plankaImageCacheKey(account, url);
+    final fixture = await _indexReadinessFixture(account);
+    final handle = fixture.cache.forAccount(account);
+    final image = await handle.putFile(
+      url,
+      Uint8List.fromList('offline'.codeUnits),
+      key: key,
+    );
+    final chmod = chmodProcess;
+    addTearDown(() => chmodProcess = chmod);
+    await Process.run('chmod', ['644', image.path]);
+    chmodProcess = (executable, arguments) async {
+      if (arguments.contains(image.path)) {
+        return ProcessResult(0, 1, '', 'chmod denied');
+      }
+      return chmod(executable, arguments);
+    };
+    await expectLater(
+      handle
+          .getFileFromCache(key, ignoreMemCache: true)
+          .timeout(const Duration(seconds: 5)),
+      throwsA(isA<CacheOperationException>()),
+    );
+    await expectLater(
+      handle.getSingleFile(url, key: key),
+      throwsA(isA<CacheOperationException>()),
+    );
+    chmodProcess = chmod;
+    final retry = await handle.getFileFromCache(key, ignoreMemCache: true);
+    expect(await retry?.file.readAsString(), 'offline');
+    await fixture.cache.dispose();
+    final cold = AccountImageCacheManager();
+    addTearDown(cold.dispose);
+    final restored = await cold.forAccount(account).getFileFromCache(key);
+    expect(await restored?.file.readAsString(), 'offline');
+    expect(FileStat.statSync(image.path).mode & 0x1FF, 0x180);
+  });
 
   test('repeated denied downloads keep no descriptor or lease', () async {
     if (!Platform.isLinux) return;
