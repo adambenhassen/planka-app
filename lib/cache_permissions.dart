@@ -122,7 +122,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     }
     return CacheSupportLocation._withoutPreparation(resolvedSupport);
   }
-  _legacySharedSupportDirectories.add(resolvedSupport.path);
+  _ownershipCheckedCacheSupportDirectories.add(resolvedSupport.path);
   final resolvedFallback = await resolvePrivateCacheSupportDirectory();
   return CacheSupportLocation._withPreparation(resolvedFallback, () async {
     debugPrint(
@@ -669,10 +669,16 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
           await _directoryIsWritableByOthers(p.dirname(support.path))) ||
       await _isSharedOrWritableCacheDirectory(resolvedSupport.path);
   if (supportIsShared) {
-    _legacySharedSupportDirectories.add(resolvedSupport.path);
+    _ownershipCheckedCacheSupportDirectories.add(resolvedSupport.path);
   }
 
   final directories = <Directory>[resolvedSupport];
+  final defaultSupportDirectories =
+      await _existingDefaultLinuxApplicationSupportDirectories();
+  for (final directory in defaultSupportDirectories) {
+    _ownershipCheckedCacheSupportDirectories.add(directory.path);
+    directories.add(directory);
+  }
   final fallbacks = <String>{
     ..._privateCacheSupportDirectories,
     if (cachePlatformName() == 'linux' &&
@@ -689,7 +695,7 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
       // Purge is read-only with respect to location preparation. Inspect an
       // existing unsafe fallback as shared storage and let the ownership checks
       // decide which account entries may be removed.
-      _legacySharedSupportDirectories.add(resolvedFallback.path);
+      _ownershipCheckedCacheSupportDirectories.add(resolvedFallback.path);
     } else {
       _privateCacheSupportDirectories.add(resolvedFallback.path);
     }
@@ -700,6 +706,33 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   return directories
       .where((directory) => seen.add(p.normalize(directory.path)))
       .toList();
+}
+
+/// Existing XDG default paths may hold cache data from before XDG_DATA_HOME
+/// changed. Purge includes them without asking path_provider to create them.
+Future<List<Directory>> _existingDefaultLinuxApplicationSupportDirectories() async {
+  if (cachePlatformName() != 'linux') return const [];
+  final home = homeDirectory();
+  if (home == null || home.isEmpty) return const [];
+
+  final appNames = <String>{_linuxApplicationId};
+  final executableName =
+      p.basenameWithoutExtension(Platform.resolvedExecutable);
+  if (executableName.isNotEmpty) appNames.add(executableName);
+  final directories = <Directory>[];
+  for (final appName in appNames) {
+    final path = p.join(home, '.local', 'share', appName);
+    if (await FileSystemEntity.type(path, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      continue;
+    }
+    final resolved = await _resolveLinks(path);
+    if (await FileSystemEntity.type(resolved, followLinks: false) ==
+        FileSystemEntityType.directory) {
+      directories.add(Directory(resolved));
+    }
+  }
+  return directories;
 }
 
 /// Resolves the private fallback for [appName]. Replaced in tests so they do
@@ -763,7 +796,7 @@ List<String> Function() cacheSharedTemporaryRoots = () => const [
 
 List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
 
-final _legacySharedSupportDirectories = <String>{};
+final _ownershipCheckedCacheSupportDirectories = <String>{};
 final _privateCacheSupportDirectories = <String>{};
 final _privatePrimaryGroupChecks = <String, Future<bool>>{};
 final _cacheTreeSweepOperations = <String, Future<void>>{};
@@ -771,7 +804,7 @@ final _completedCacheTreeSweeps = <String>{};
 
 @visibleForTesting
 void resetCachePermissionProcessStateForTesting() {
-  _legacySharedSupportDirectories.clear();
+  _ownershipCheckedCacheSupportDirectories.clear();
   _privateCacheSupportDirectories.clear();
   _privatePrimaryGroupChecks.clear();
   _sharedSupportMigrations.clear();
@@ -1375,6 +1408,10 @@ final _legacyImageIndex = RegExp(
 final _legacyBoardWriteTemporary = RegExp(
   r'^([A-Za-z0-9_-]+={0,2})\.json\.[0-9]+\.[0-9]+\.tmp$',
 );
+final _boundedBoardWriteTemporary = RegExp(
+  r'^\.account-([0-9a-f]{64})\.[0-9]+\.[0-9]+\.tmp$',
+);
+const _maxCacheFilenameBytes = 255;
 
 bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
     (type == FileSystemEntityType.directory &&
@@ -1563,12 +1600,30 @@ Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
     );
     return false;
   }
+  var reconciled = false;
   if (targetType == FileSystemEntityType.notFound) {
     await writeCacheBytes(target, await source.readAsBytes());
-  } else {
+  } else if (await _sameFileBytes(source, target)) {
     await restrictCacheFile(target.path);
+  } else if (p.basename(sourcePath).endsWith('.json')) {
+    if (!await _reconcileSharedImageIndexes(source, target)) {
+      _logSharedBoardRootRejection(
+        sourcePath,
+        'image index contents could not be reconciled',
+        entryPath: target.path,
+      );
+      return false;
+    }
+    reconciled = true;
+  } else {
+    _logSharedBoardRootRejection(
+      sourcePath,
+      'image index destination contents differ',
+      entryPath: target.path,
+    );
+    return false;
   }
-  if (!await _sameFileBytes(source, target)) {
+  if (!reconciled && !await _sameFileBytes(source, target)) {
     _logSharedBoardRootRejection(
       sourcePath,
       'image index destination contents differ',
@@ -1600,6 +1655,45 @@ Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
   return true;
 }
 
+Future<bool> _reconcileSharedImageIndexes(File source, File target) async {
+  final List<dynamic> sourceEntries;
+  final List<dynamic> targetEntries;
+  try {
+    final decodedSource = jsonDecode(await source.readAsString());
+    final decodedTarget = jsonDecode(await target.readAsString());
+    if (decodedSource is! List<dynamic> || decodedTarget is! List<dynamic>) {
+      return false;
+    }
+    sourceEntries = decodedSource;
+    targetEntries = decodedTarget;
+  } on Object catch (error, stackTrace) {
+    logCacheFailure(
+      'shared image cache indexes could not be parsed '
+      'path=${redactDiagnostic(source.path)}',
+      error: redactDiagnostic(error),
+      stackTrace: stackTrace,
+    );
+    return false;
+  }
+
+  final entriesByKey = <String, Map<String, dynamic>>{};
+  for (final entry in [...sourceEntries, ...targetEntries]) {
+    if (entry is! Map<String, dynamic>) return false;
+    final key = entry['key'];
+    if (key is! String || key.isEmpty || entry['_id'] is! int) {
+      return false;
+    }
+    entriesByKey[key] = Map<String, dynamic>.from(entry);
+  }
+  final entries = entriesByKey.values.toList();
+  for (var index = 0; index < entries.length; index++) {
+    entries[index]['_id'] = index + 1;
+  }
+  final reconciled = jsonEncode(entries);
+  await writeCacheFile(target, reconciled);
+  return await target.readAsString() == reconciled;
+}
+
 void _logSharedBoardRootRejection(
   String rootPath,
   String reason, {
@@ -1624,15 +1718,14 @@ Future<bool> _sameFileBytes(File left, File right) async {
   return true;
 }
 
-/// Removes [accountId]'s envelope buckets from both a shared legacy support
-/// location and its private fallback. Account removal calls this before normal
-/// directory preparation, so a failed earlier migration cannot leave data
-/// that a later launch revives.
+/// Removes [accountId]'s envelope buckets from known support locations and the
+/// private fallback. Account removal calls this before normal directory
+/// preparation, so a failed earlier migration cannot leave revived data.
 Future<void> purgeLegacyBoardCache(String accountId) async {
   final bucket = 'account-${sha256.convert(utf8.encode(accountId))}';
   Object? firstFailure;
   StackTrace? firstFailureStack;
-  final bases = <String>{..._legacySharedSupportDirectories};
+  final bases = <String>{..._ownershipCheckedCacheSupportDirectories};
   try {
     bases.addAll(
       (await cacheSupportDirectoriesForPurge()).map(
@@ -1649,7 +1742,9 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
     firstFailureStack ??= stackTrace;
   }
   for (final base in bases) {
-    final sharedSource = _legacySharedSupportDirectories.contains(base);
+    final ownershipChecked = _ownershipCheckedCacheSupportDirectories.contains(
+      base,
+    );
     try {
       final resolved = await _resolveLinks(base);
       if (await _isSharedTemporaryRoot(resolved)) continue;
@@ -1670,7 +1765,7 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           try {
             await _removeLegacyAccountTarget(
               target,
-              sharedSource,
+              ownershipChecked,
               allowDirectory: p.basename(target) == bucket,
             );
           } catch (error, stackTrace) {
@@ -1682,6 +1777,22 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
         if (rootName != _envelopeBoardRoot) continue;
         await for (final entry in root.list(followLinks: false)) {
           final name = p.basename(entry.path);
+          final boundedTemporaryMatch = _boundedBoardWriteTemporary
+              .firstMatch(name);
+          if (boundedTemporaryMatch != null) {
+            if (boundedTemporaryMatch.group(1) !=
+                bucket.substring('account-'.length)) {
+              continue;
+            }
+            try {
+              await _removeLegacyAccountTarget(entry.path, ownershipChecked);
+            } catch (error, stackTrace) {
+              _logLegacyBoardCachePurgeFailure(entry.path, error, stackTrace);
+              firstFailure ??= error;
+              firstFailureStack ??= stackTrace;
+            }
+            continue;
+          }
           final temporaryMatch = _legacyBoardWriteTemporary.firstMatch(name);
           final encodedKey = name.endsWith('.json')
               ? name.substring(0, name.length - 5)
@@ -1690,7 +1801,7 @@ Future<void> purgeLegacyBoardCache(String accountId) async {
           try {
             final key = utf8.decode(base64Url.decode(encodedKey));
             if (!key.startsWith('$accountId-')) continue;
-            await _removeLegacyAccountTarget(entry.path, sharedSource);
+            await _removeLegacyAccountTarget(entry.path, ownershipChecked);
           } on FormatException {
             debugPrint(
               'legacy board cache filename could not be decoded: '
@@ -1732,7 +1843,7 @@ void _logLegacyBoardCachePurgeFailure(
 
 Future<void> _removeLegacyAccountTarget(
   String path,
-  bool sharedSource, {
+  bool ownershipChecked, {
   bool allowDirectory = false,
 }) async {
   final type = await FileSystemEntity.type(path, followLinks: false);
@@ -1743,7 +1854,7 @@ Future<void> _removeLegacyAccountTarget(
       path,
     );
   }
-  if (sharedSource) {
+  if (ownershipChecked) {
     await legacySharedCacheEntryDelete(path);
   } else {
     await _removeWithoutFollowing(path);
@@ -2274,16 +2385,66 @@ Future<void> restrictCacheFile(String path) =>
 Future<void> writeCacheFile(File file, String contents) =>
     writeCacheBytes(file, utf8.encode(contents));
 
+String? _accountHashForCacheWrite(File file) {
+  final parent = p.basename(p.dirname(file.path));
+  final accountBucket = RegExp(r'^account-([0-9a-f]{64})$').firstMatch(parent);
+  if (accountBucket != null) return accountBucket.group(1);
+  if (parent != _envelopeBoardRoot) return null;
+
+  final name = p.basename(file.path);
+  if (!name.endsWith('.json')) return null;
+  final String key;
+  try {
+    key = utf8.decode(
+      base64Url.decode(name.substring(0, name.length - '.json'.length)),
+    );
+  } on FormatException {
+    return null;
+  }
+  final accountId = _legacyBoardAccountIdForKey(key);
+  if (accountId == null) return null;
+  return sha256.convert(utf8.encode(accountId)).toString();
+}
+
+String? _legacyBoardAccountIdForKey(String key) {
+  final hash = key.indexOf('#');
+  if (hash < 0) return null;
+  for (final marker in const ['-projects', '-project-', '-board-']) {
+    final separator = key.indexOf(marker, hash + 1);
+    if (separator <= hash + 1) continue;
+    if (marker == '-projects' && separator + marker.length != key.length) {
+      continue;
+    }
+    return key.substring(0, separator);
+  }
+  final separator = key.indexOf('-', hash + 1);
+  if (separator <= hash + 1) return null;
+  return key.substring(0, separator);
+}
+
+String _accountScopedTemporaryName(File file, String suffix) {
+  final accountHash = _accountHashForCacheWrite(file);
+  return accountHash == null
+      ? '.cache-write$suffix'
+      : '.account-$accountHash$suffix';
+}
+
 /// Writes [contents] to [file] owner-only, preserving arbitrary cache bytes.
 Future<void> writeCacheBytes(File file, List<int> contents) async {
   if (!cachePermissionsApply) {
     await file.writeAsBytes(contents);
     return;
   }
-  final temporary = File(
-    '${file.path}.${DateTime.now().microsecondsSinceEpoch}'
-    '.${Random().nextInt(1 << 31)}.tmp',
-  );
+  final timestamp = DateTime.now().microsecondsSinceEpoch;
+  final random = Random().nextInt(1 << 31);
+  final suffix = '.$timestamp.$random.tmp';
+  final targetName = p.basename(file.path);
+  final temporaryName = '$targetName$suffix';
+  final boundedTemporaryName =
+      utf8.encode(temporaryName).length <= _maxCacheFilenameBytes
+      ? temporaryName
+      : _accountScopedTemporaryName(file, suffix);
+  final temporary = File(p.join(p.dirname(file.path), boundedTemporaryName));
   var temporaryCreated = false;
   try {
     temporaryCreated = await createCacheFileOwnerOnly(temporary.path);

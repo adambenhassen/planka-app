@@ -1421,6 +1421,14 @@ void main() {
             p.join(boardRoot.path, '$encodedKey.json.123456789.42.tmp'),
           )..writeAsStringSync('board for $account');
           temporaryFiles[account]!.add(copy);
+          final scopedCopy = File(
+            p.join(
+              boardRoot.path,
+              '.account-${sha256.convert(utf8.encode(account))}.'
+                  '123456789.42.tmp',
+            ),
+          )..writeAsStringSync('scoped board write for $account');
+          temporaryFiles[account]!.add(scopedCopy);
         }
       }
 
@@ -1434,6 +1442,54 @@ void main() {
         temporaryFiles[accountB]!.every((file) => file.existsSync()),
         isTrue,
       );
+    },
+  );
+
+  test(
+    'shared migration supports a maximum-length legacy board filename',
+    () async {
+      if (!posix) return;
+      resetCachePermissionProcessStateForTesting();
+      addTearDown(resetCachePermissionProcessStateForTesting);
+      const account = 'https://planka.example#longlegacy';
+      final suffix =
+          '-board-${List.filled(180 - account.length - 7, 'x').join()}';
+      final key = '$account$suffix';
+      expect(utf8.encode(key), hasLength(180));
+      final encodedKey = base64Url.encode(utf8.encode(key));
+      expect(utf8.encode('$encodedKey.json'), hasLength(245));
+      final boardRoot = Directory(p.join(shared.path, 'envelope_cache'))
+        ..createSync();
+      final boardContents = jsonEncode({
+        'item': {'id': 'long-board', 'name': 'offline'},
+      });
+      final source = File(p.join(boardRoot.path, '$encodedKey.json'))
+        ..writeAsStringSync(boardContents);
+
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => shared.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() => cacheFallbackDirectory = realFallback);
+      final fallback = Directory(p.join(privateRoot.path, 'private-long-key'));
+      cacheFallbackDirectory = (_) async => fallback;
+
+      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+
+      final migrated = File(
+        p.join(fallback.path, 'envelope_cache', '$encodedKey.json'),
+      );
+      expect(source.existsSync(), isFalse);
+      expect(migrated.readAsStringSync(), boardContents);
+      expect((await EnvelopeCache().get(key))?.item['name'], 'offline');
     },
   );
 
