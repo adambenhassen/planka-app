@@ -296,6 +296,7 @@ void main() {
   test('the legacy sweep leaves a marker so later launches skip it', () async {
     if (Platform.isWindows) return;
     await cache.put('k', env('hello'));
+    await restrictCacheTreeOnce(Directory('${dir.path}/envelope_cache'));
 
     final marker = File(
       '${dir.path}/envelope_cache/.cache-permissions-sweep-v1',
@@ -307,12 +308,14 @@ void main() {
     if (Platform.isWindows) return;
     await cache.put('k', env('hello'));
     final bucket = Directory('${dir.path}/envelope_cache/unscoped');
+    await restrictCacheTreeOnce(Directory('${dir.path}/envelope_cache'));
     final planted = File('${bucket.path}/planted.json')
       ..writeAsStringSync('{}');
     await chmod('644', planted.path);
 
     final relaunched = EnvelopeCache(directory: dir, lifecycle: lifecycle);
     resetCachePermissionProcessStateForTesting();
+    await restrictCacheTreeOnce(Directory('${dir.path}/envelope_cache'));
     await relaunched.put('k', env('again'));
 
     expect(FileStat.statSync(planted.path).mode & 0x1FF, 0x1A4); // 0644
@@ -326,6 +329,7 @@ void main() {
       await cache.put('initial', env('initial'));
 
       final root = Directory('${dir.path}/envelope_cache');
+      await restrictCacheTreeOnce(root);
       final bucket = Directory(
         '${root.path}/account-${sha256.convert(utf8.encode(account))}',
       )..createSync(recursive: true);
@@ -515,7 +519,7 @@ void main() {
       expect(FileStat.statSync(intents.path).mode & 0x1FF, 0x1C0);
     },
   );
-  test('concurrent first reads walk a legacy root once', () async {
+  test('concurrent first reads prepare a legacy bucket once', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     const account = 'https://planka.example#concurrentsweep';
     final root = Directory('${dir.path}/envelope_cache');
@@ -539,19 +543,66 @@ void main() {
     expect(FileStat.statSync('${bucket.path}/legacy.json').mode & 0x1FF, 0x180);
   });
 
-  test('a failed legacy root sweep is not repeated on later access', () async {
+  test(
+    'a board read does not wait for the background legacy root sweep',
+    () async {
+      if (!(Platform.isLinux || Platform.isMacOS)) return;
+      const account = 'https://planka.example#backgroundrootsweep';
+      const key = '$account-board';
+      final lifecycle = AccountCacheLifecycle()..register(account);
+      final root = Directory('${dir.path}/envelope_cache')..createSync();
+      final accountBucket = Directory(
+        '${root.path}/account-${sha256.convert(utf8.encode(account))}',
+      )..createSync();
+      final unrelatedBucket = Directory('${root.path}/unrelated-account')
+        ..createSync();
+      final unrelated = File('${unrelatedBucket.path}/legacy.json')
+        ..writeAsStringSync('{}');
+      await chmod('644', unrelated.path);
+
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      var released = false;
+      final previousChmod = chmodProcess;
+      chmodProcess = (executable, arguments) async {
+        if (arguments.contains(unrelated.path)) {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+        }
+        return previousChmod(executable, arguments);
+      };
+      addTearDown(() {
+        chmodProcess = previousChmod;
+        if (!released) release.complete();
+      });
+
+      final sweep = restrictCacheTreeOnce(root);
+      await entered.future;
+      final read = EnvelopeCache(directory: dir, lifecycle: lifecycle).get(key);
+      final completedBeforeSweep = await Future.any<bool>([
+        read.then((_) => true, onError: (Object _, StackTrace _) => false),
+        Future<void>.delayed(const Duration(seconds: 2)).then(
+          (_) => false,
+        ),
+      ]);
+      release.complete();
+      released = true;
+      await sweep;
+
+      expect(completedBeforeSweep, isTrue);
+      expect(await read, isNull);
+      expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(accountBucket.path).mode & 0x1FF, 0x1C0);
+    },
+  );
+
+  test('a failed legacy root sweep remains failed for this process', () async {
     if (!(Platform.isLinux || Platform.isMacOS)) return;
     final root = Directory('${dir.path}/envelope_cache')..createSync();
     final bucket = Directory('${root.path}/unscoped')..createSync();
     final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
     await chmod('644', legacy.path);
 
-    final previousDebugPrint = debugPrint;
-    final messages = <String>[];
-    debugPrint = (String? message, {int? wrapWidth}) {
-      if (message != null) messages.add(message);
-    };
-    addTearDown(() => debugPrint = previousDebugPrint);
     var rootWalks = 0;
     final previousObserver = cacheTreeSweepObserver;
     cacheTreeSweepObserver = (path) {
@@ -569,23 +620,22 @@ void main() {
     };
     addTearDown(() => chmodProcess = previousChmod);
 
-    expect(await cache.get('failed-sweep-first'), isNull);
+    await expectLater(
+      restrictCacheTreeOnce(root),
+      throwsA(isA<CachePermissionException>()),
+    );
     expect(failedChmods, 1);
-    expect(await cache.get('failed-sweep-retry'), isNull);
-    expect(await cache.get('failed-sweep-after-retry'), isNull);
-
+    await expectLater(
+      restrictCacheTreeOnce(root),
+      throwsA(isA<CachePermissionException>()),
+    );
+    expect(failedChmods, 1);
     expect(rootWalks, 1);
-    expect(failedChmods, 1);
     expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4);
     expect(
       File('${root.path}/.cache-permissions-sweep-v1').existsSync(),
       isFalse,
     );
-    final sweepFailures = messages.where(
-      (message) => message.startsWith('Envelope cache root sweep failed'),
-    );
-    expect(sweepFailures, hasLength(1));
-    expect(sweepFailures.single, contains(root.path));
   });
 
   test('a failed write is logged and reported as not written', () async {

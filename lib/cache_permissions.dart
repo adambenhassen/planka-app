@@ -651,8 +651,9 @@ Future<Directory> prepareCacheSupportDirectory() async {
 }
 
 /// Secures existing desktop caches during startup, including signed-out
-/// launches. Startup calls this without waiting for it; the first cache read
-/// still awaits the same preparation before accessing its data.
+/// launches. Startup calls this without waiting for it. Each cache access
+/// secures its own account namespace before using its data while this legacy
+/// sweep continues in the background.
 Future<void> prepareDesktopCachePermissionsAtLaunch() async {
   if (!cachePermissionsApply) return;
   if (cachePlatformName() == 'linux') {
@@ -1618,33 +1619,40 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   if (existing != null) return existing;
   late final Future<void> migration;
   migration = () async {
-    await _removeSharedSupportMigrationMarker(to);
-    final result = await _migrateSharedSupport(from, to);
-    if (!result.boardsComplete) {
-      logCacheFailure(
-        'shared cache migration incomplete '
-        'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
-        error: StateError('Shared cache migration was incomplete'),
-        stackTrace: StackTrace.current,
-      );
-      throw CacheSupportMigrationException(
-        cause: RedactedCacheCause(
-          StateError('Shared cache migration was incomplete'),
-          StackTrace.current,
-        ),
-      );
+    try {
+      await _removeSharedSupportMigrationMarker(to);
+      final result = await _migrateSharedSupport(from, to);
+      if (!result.boardsComplete) {
+        logCacheFailure(
+          'shared cache migration incomplete '
+          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+          error: StateError('Shared cache migration was incomplete'),
+          stackTrace: StackTrace.current,
+        );
+        throw CacheSupportMigrationException(
+          cause: RedactedCacheCause(
+            StateError('Shared cache migration was incomplete'),
+            StackTrace.current,
+          ),
+        );
+      }
+      if (!result.imagesComplete) {
+        logCacheFailure(
+          'shared image cache migration incomplete '
+          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+          error: StateError('Shared image cache migration was incomplete'),
+          stackTrace: StackTrace.current,
+        );
+        _sharedSupportMigrations.remove(key);
+        return;
+      }
+      await _writeSharedSupportMigrationMarker(to, from);
+    } catch (_) {
+      if (identical(_sharedSupportMigrations[key], migration)) {
+        _sharedSupportMigrations.remove(key);
+      }
+      rethrow;
     }
-    if (!result.imagesComplete) {
-      logCacheFailure(
-        'shared image cache migration incomplete '
-        'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
-        error: StateError('Shared image cache migration was incomplete'),
-        stackTrace: StackTrace.current,
-      );
-      _sharedSupportMigrations.remove(key);
-      return;
-    }
-    await _writeSharedSupportMigrationMarker(to, from);
   }();
   _sharedSupportMigrations[key] = migration;
   return migration;

@@ -3300,6 +3300,57 @@ void main() {
   );
 
   test(
+    'a legacy image namespace sweep measures 1000 cached files',
+    () async {
+      if (!cachePermissionsApply || !(Platform.isLinux || Platform.isMacOS)) {
+        return;
+      }
+      const account = 'https://planka.example#legacy-sweep-size';
+      const fileCount = 1000;
+      final root = await Directory.systemTemp.createTemp('media_sweep_size');
+      addTearDown(() => root.delete(recursive: true));
+      final namespace = Directory(
+        p.join(
+          root.path,
+          'planka-images-${sha256.convert(utf8.encode(account))}',
+        ),
+      )..createSync();
+      final files = <File>[];
+      for (var index = 0; index < fileCount; index++) {
+        final image = File(p.join(namespace.path, 'legacy-$index.bin'))
+          ..writeAsBytesSync([index & 0xFF]);
+        files.add(image);
+      }
+
+      final cache = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
+      );
+      addTearDown(cache.dispose);
+      final stopwatch = Stopwatch()..start();
+      final cached = await cache
+          .forAccount(account)
+          .getFileFromCache('missing')
+          .timeout(const Duration(seconds: 30));
+      stopwatch.stop();
+
+      expect(cached, isNull);
+      expect(
+        stopwatch.elapsed,
+        lessThan(const Duration(seconds: 30)),
+        reason:
+            'The first read swept $fileCount files in '
+            '${stopwatch.elapsedMilliseconds} ms',
+      );
+      debugPrint(
+        'legacy image namespace sweep: $fileCount files in '
+        '${stopwatch.elapsedMilliseconds} ms',
+      );
+      expect(FileStat.statSync(files.last.path).mode & 0x1FF, 0x180);
+    },
+  );
+
+  test(
     'a legacy image cache that cannot be deleted is reported, not swallowed',
     () async {
       final tmp = await Directory.systemTemp.createTemp('media_legacy_locked');

@@ -38,8 +38,6 @@ class EnvelopeCache {
   final AccountCacheLifecycle _lifecycle;
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
-  final Set<String> _restrictedRoots = {};
-  final Set<String> _reportedRootSweepFailures = {};
   // Bucket preparations in progress. Concurrent first writes share one walk.
   final Map<String, Future<void>> _bucketPreparations = {};
   // Account buckets this instance has created or verified owner-only. A purge
@@ -175,9 +173,10 @@ class EnvelopeCache {
           root.path,
         );
       }
-      await restrictCacheDirectory(root.path);
     }
-    if (!_restrictedRoots.contains(root.path)) await _sweepRoot(root);
+    // Secure the shared root directly, but leave the legacy tree walk to the
+    // startup sweep. The account bucket below is fully restricted before use.
+    await restrictCacheDirectory(root.path);
     if (!await _realDirectoryExists(root)) {
       throw FileSystemException(
         'Envelope cache root is missing',
@@ -295,40 +294,6 @@ class EnvelopeCache {
       ),
     );
     await creation;
-  }
-
-  /// Restricts what an earlier build wrote into [root] with default
-  /// permissions. Concurrent first reads share one sweep. A failed sweep stays
-  /// memoized for this process and can be retried after restart. The sweep
-  /// marks buckets it secured, so a bucket is not walked again on its first
-  /// write.
-  Future<void> _sweepRoot(Directory root) async {
-    if (_restrictedRoots.contains(root.path)) return;
-    try {
-      if (!await _realDirectoryExists(root)) {
-        throw FileSystemException(
-          'Envelope cache root is missing',
-          root.path,
-        );
-      }
-      await restrictCacheTreeOnce(root);
-      if (!await _realDirectoryExists(root)) {
-        throw FileSystemException(
-          'Envelope cache root is missing',
-          root.path,
-        );
-      }
-      _restrictedRoots.add(root.path);
-    } catch (error, stackTrace) {
-      if (_reportedRootSweepFailures.add(root.path)) {
-        logCacheFailure(
-          'Envelope cache root sweep failed at ${redactDiagnostic(root.path)}',
-          error: error,
-          stackTrace: stackTrace,
-        );
-      }
-      Error.throwWithStackTrace(error, stackTrace);
-    }
   }
 
   File _bucketMarker(Directory bucket) => cacheBucketPreparationMarker(bucket);

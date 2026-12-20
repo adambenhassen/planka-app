@@ -11,6 +11,7 @@ import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
+import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 
 int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
@@ -1894,6 +1895,79 @@ void main() {
   );
 
   test(
+    'account purge fails closed when a recorded root is no longer private',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(
+        p.join(pathFixtures.path, 'recorded-root-unsafe-target-home'),
+      )..createSync();
+      final dataHome = Directory(
+        p.join(pathFixtures.path, 'recorded-root-unsafe-target-xdg'),
+      )..createSync();
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = defaultFallbackDirectory;
+      cachePrimaryGroupProcess = (executable, _) async => ProcessResult(
+        0,
+        0,
+        executable == 'id' ? 'primary-group\n' : 'other-group\n',
+        '',
+      );
+      resetCachePermissionProcessStateForTesting();
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      expect((await prepareCacheSupportDirectory()).path, support.path);
+      final account = 'https://planka.example#unsafe-recorded-root';
+      final board = File(
+        p.join(
+          support.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+          'board.json',
+        ),
+      )..createSync(recursive: true);
+      board.writeAsStringSync('offline');
+      await Process.run('chmod', ['770', support.path]);
+
+      await expectLater(
+        EnvelopeCache().purgeAccount(account),
+        throwsA(isA<CachePurgeException>()),
+      );
+
+      expect(board.existsSync(), isTrue);
+      expect(board.readAsStringSync(), 'offline');
+    },
+  );
+
+  test(
     'custom XDG support is not used when private root tracking is unavailable',
     () async {
       if (!Platform.isLinux) return;
@@ -2604,6 +2678,74 @@ void main() {
           hasLength(fileCount),
         );
         expect(bucket.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'a failed board migration is retried by the next prepare',
+      () async {
+        if (!posix || !Platform.isLinux) return;
+        final bucket = Directory(
+          p.join(shared.path, 'envelope_cache', 'account-a'),
+        )..createSync(recursive: true);
+        final board = File(p.join(bucket.path, 'board.json'))
+          ..writeAsStringSync('{"board":"offline"}');
+
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          return call.method == 'getApplicationSupportDirectory'
+              ? shared.path
+              : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final realFallback = cacheFallbackDirectory;
+        addTearDown(() => cacheFallbackDirectory = realFallback);
+        final fallback = Directory(p.join(privateRoot.path, 'private-retry'));
+        cacheFallbackDirectory = (appName) async => fallback;
+
+        final realOwnershipProcess = cacheOwnershipProcess;
+        addTearDown(() => cacheOwnershipProcess = realOwnershipProcess);
+        final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+        var failedBoardOwnershipChecks = 0;
+        cacheOwnershipProcess = (executable, arguments) async {
+          if (executable == 'id') return ProcessResult(0, 0, uid, '');
+          final firstPathArgument = cachePlatformName() == 'macos' ? 2 : 3;
+          final paths = arguments.skip(firstPathArgument).toList();
+          if (paths.contains(p.join(shared.path, 'envelope_cache')) &&
+              failedBoardOwnershipChecks == 0) {
+            failedBoardOwnershipChecks++;
+            return ProcessResult(0, 1, '', 'stat denied once');
+          }
+          return ProcessResult(
+            0,
+            0,
+            List.filled(paths.length, uid).join('\n'),
+            '',
+          );
+        };
+
+        final location = await resolveCacheSupportLocation();
+        await expectLater(
+          location.prepare(),
+          throwsA(isA<CacheSupportMigrationException>()),
+        );
+        expect(board.existsSync(), isTrue);
+
+        final prepared = await location.prepare();
+
+        expect(prepared.path, fallback.path);
+        expect(failedBoardOwnershipChecks, 1);
+        expect(
+          File(
+            p.join(prepared.path, 'envelope_cache', 'account-a', 'board.json'),
+          ).readAsStringSync(),
+          '{"board":"offline"}',
+        );
+        expect(board.existsSync(), isFalse);
       },
     );
 
