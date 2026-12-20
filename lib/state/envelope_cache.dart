@@ -21,9 +21,6 @@ final envelopeCacheProvider = Provider<EnvelopeCache>(
 
 const _iosBackupChannel = MethodChannel('app.planka/envelope_cache_backup');
 
-/// Prefix of the marker, written beside a bucket, that records the bucket as
-/// restricted. A bucket without it may hold entries a failed restriction left
-/// at the default mode, so its whole tree is restricted before it is used.
 /// Offline read cache: the last successful response envelope per key, stored
 /// as a JSON file. Keys must include the account id so accounts on different
 /// servers never see each other's data.
@@ -38,7 +35,7 @@ class EnvelopeCache {
   final AccountCacheLifecycle _lifecycle;
   final Map<String, int> _replacementGenerations = {};
   final Map<String, Future<void>> _keyOperationTails = {};
-  // Bucket preparations in progress. Concurrent first writes share one walk.
+  // Concurrent first reads and writes share the same bucket preparation.
   final Map<String, Future<void>> _bucketPreparations = {};
   // Account buckets this instance has created or verified owner-only. A purge
   // removes its bucket and forgets it here, so the next write checks it again.

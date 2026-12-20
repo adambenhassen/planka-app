@@ -1284,7 +1284,12 @@ void forgetCacheTreePreparation(String path) {
   _cacheTreeSweepOperations.remove(normalized);
 }
 
-/// Returns the durable marker for a prepared account bucket.
+/// Returns the path of the preparation marker beside [bucket].
+///
+/// The cache writes the marker after restricting a new bucket. For existing
+/// board buckets, the startup sweep restricts each unmarked bucket's tree
+/// before writing the marker. Requests restrict the bucket directory and
+/// the files they access without waiting for the sweep.
 File cacheBucketPreparationMarker(Directory bucket) => File(
   p.join(
     bucket.parent.path,
