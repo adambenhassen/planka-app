@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
@@ -21,6 +22,12 @@ final class ParsedCacheIndexEntry {
   final Map<String, dynamic> json;
   final CacheObject cacheObject;
 }
+
+/// Reads process environment values. Tests replace this to model platform
+/// home variables without mutating the host environment.
+@visibleForTesting
+String? Function(String name) cacheEnvironmentVariable =
+    (name) => Platform.environment[name];
 
 /// Parses valid rows from a cache index and logs malformed rows individually.
 List<ParsedCacheIndexEntry> parseCacheIndexEntries(List<dynamic> entries) {
@@ -225,7 +232,7 @@ final _cacheSupportRootMarkerName = RegExp(
 /// The data home path used by path_provider_linux. Tests replace this to model
 /// XDG_DATA_HOME without changing the process environment.
 String? Function() linuxXdgDataHomePath = () {
-  final xdgDataHome = Platform.environment['XDG_DATA_HOME'];
+  final xdgDataHome = cacheEnvironmentVariable('XDG_DATA_HOME');
   if (xdgDataHome != null && xdgDataHome.isNotEmpty) return xdgDataHome;
   final home = homeDirectory();
   return home == null || home.isEmpty ? null : p.join(home, '.local', 'share');
@@ -568,6 +575,16 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
       'Cache root storage is not a directory at '
       '${redactDiagnostic(dataRoot.path)}',
     );
+  }
+  if (!create &&
+      await FileSystemEntity.type(
+            p.join(dataRoot.path, _cacheSupportRootRegistryName),
+            followLinks: false,
+          ) ==
+          FileSystemEntityType.notFound) {
+    // An absent registry contains no trusted data. Do not reject a writable
+    // root parent before purge can inspect the private fallback.
+    return null;
   }
   if (await _directoryIsWritableByOthers(dataRoot.path)) {
     throw CachePermissionFailure(
@@ -1201,7 +1218,11 @@ Future<Directory> resolvePrivateCacheSupportDirectory({
 
 /// The home directory the fallback is built from. Replaced in tests, which
 /// cannot change the process environment.
-String? Function() homeDirectory = () => Platform.environment['HOME'];
+String? Function() homeDirectory = () {
+  final home = cacheEnvironmentVariable('HOME');
+  if (home != null && home.isNotEmpty) return home;
+  return cacheEnvironmentVariable('USERPROFILE');
+};
 
 /// Keeps Linux's fallback outside the default XDG data home, which may be
 /// group-writable and unsafe to use for owner-only caches.
@@ -1260,6 +1281,7 @@ void resetCachePermissionProcessStateForTesting() {
   _recordedCacheSupportRootPaths.clear();
   _privatePrimaryGroupChecks.clear();
   _sharedSupportMigrations.clear();
+  _cacheSupportMutationTail = Future<void>.value();
   _cacheTreeSweepOperations.clear();
   _completedCacheTreeSweeps.clear();
 }
@@ -1602,6 +1624,29 @@ Future<String> resolveCacheLocationPath(String path) => _resolveLinks(path);
 
 /// Coalesces migrations for the same support and fallback paths.
 final _sharedSupportMigrations = <String, Future<void>>{};
+Future<void> _cacheSupportMutationTail = Future<void>.value();
+
+Future<T> _serializeCacheSupportMutation<T>(
+  String operationName,
+  Future<T> Function() action,
+) {
+  final operation = _cacheSupportMutationTail.then<T>((_) {
+    cacheSupportMutationStartObserver(operationName);
+    return action();
+  });
+  _cacheSupportMutationTail = operation.then<void>(
+    (_) {},
+    onError: (Object _, StackTrace _) {},
+  );
+  return operation;
+}
+
+@visibleForTesting
+void Function(String operation) cacheSupportMutationStartObserver = (_) {};
+
+@visibleForTesting
+Future<List<int>> Function(File file) cacheSharedSupportMigrationReadBytes =
+    (file) => file.readAsBytes();
 
 final class _SharedSupportMigrationResult {
   const _SharedSupportMigrationResult({
@@ -1618,42 +1663,45 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   final existing = _sharedSupportMigrations[key];
   if (existing != null) return existing;
   late final Future<void> migration;
-  migration = () async {
-    try {
-      await _removeSharedSupportMigrationMarker(to);
-      final result = await _migrateSharedSupport(from, to);
-      if (!result.boardsComplete) {
-        logCacheFailure(
-          'shared cache migration incomplete '
-          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
-          error: StateError('Shared cache migration was incomplete'),
-          stackTrace: StackTrace.current,
-        );
-        throw CacheSupportMigrationException(
-          cause: RedactedCacheCause(
-            StateError('Shared cache migration was incomplete'),
-            StackTrace.current,
-          ),
-        );
+  migration = _serializeCacheSupportMutation(
+    'shared-support-migration',
+    () async {
+      try {
+        await _removeSharedSupportMigrationMarker(to);
+        final result = await _migrateSharedSupport(from, to);
+        if (!result.boardsComplete) {
+          logCacheFailure(
+            'shared cache migration incomplete '
+            'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+            error: StateError('Shared cache migration was incomplete'),
+            stackTrace: StackTrace.current,
+          );
+          throw CacheSupportMigrationException(
+            cause: RedactedCacheCause(
+              StateError('Shared cache migration was incomplete'),
+              StackTrace.current,
+            ),
+          );
+        }
+        if (!result.imagesComplete) {
+          logCacheFailure(
+            'shared image cache migration incomplete '
+            'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
+            error: StateError('Shared image cache migration was incomplete'),
+            stackTrace: StackTrace.current,
+          );
+          _sharedSupportMigrations.remove(key);
+          return;
+        }
+        await _writeSharedSupportMigrationMarker(to, from);
+      } catch (_) {
+        if (identical(_sharedSupportMigrations[key], migration)) {
+          _sharedSupportMigrations.remove(key);
+        }
+        rethrow;
       }
-      if (!result.imagesComplete) {
-        logCacheFailure(
-          'shared image cache migration incomplete '
-          'root=${redactDiagnostic(from.path)} reason=one or more entries were rejected',
-          error: StateError('Shared image cache migration was incomplete'),
-          stackTrace: StackTrace.current,
-        );
-        _sharedSupportMigrations.remove(key);
-        return;
-      }
-      await _writeSharedSupportMigrationMarker(to, from);
-    } catch (_) {
-      if (identical(_sharedSupportMigrations[key], migration)) {
-        _sharedSupportMigrations.remove(key);
-      }
-      rethrow;
-    }
-  }();
+    },
+  );
   _sharedSupportMigrations[key] = migration;
   return migration;
 }
@@ -2041,7 +2089,10 @@ Future<bool> _moveBoardRoot(
       }
       continue;
     }
-    await writeCacheBytes(File(target), await File(file).readAsBytes());
+    await writeCacheBytes(
+      File(target),
+      await cacheSharedSupportMigrationReadBytes(File(file)),
+    );
     if (verifyCopiedFiles && !await _sameFileBytes(File(file), File(target))) {
       _logSharedBoardRootRejection(
         rootPath,
@@ -2097,7 +2148,10 @@ Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
   }
   var reconciled = false;
   if (targetType == FileSystemEntityType.notFound) {
-    await writeCacheBytes(target, await source.readAsBytes());
+    await writeCacheBytes(
+      target,
+      await cacheSharedSupportMigrationReadBytes(source),
+    );
   } else if (await _sameFileBytes(source, target)) {
     await restrictCacheFile(target.path);
   } else if (p.basename(sourcePath).endsWith('.json')) {
@@ -2214,7 +2268,12 @@ Future<bool> _sameFileBytes(File left, File right) async {
 /// Removes [accountId]'s envelope buckets from known support locations and the
 /// private fallback. Account removal calls this before normal directory
 /// preparation, so a failed earlier migration cannot leave revived data.
-Future<void> purgeLegacyBoardCache(String accountId) async {
+Future<void> purgeLegacyBoardCache(String accountId) =>
+    _serializeCacheSupportMutation('legacy-board-purge', () {
+      return _purgeLegacyBoardCache(accountId);
+    });
+
+Future<void> _purgeLegacyBoardCache(String accountId) async {
   final bucket = 'account-${sha256.convert(utf8.encode(accountId))}';
   Object? firstFailure;
   StackTrace? firstFailureStack;
@@ -2998,7 +3057,7 @@ Future<void> restrictCacheTree(String root) async {
       FileSystemEntityType.notFound) {
     return;
   }
-  cacheTreeSweepObserver(root);
+  await cacheTreeSweepObserver(root);
   await restrictCacheDirectory(root);
   final directories = <String>[];
   final files = <String>[];
@@ -3054,7 +3113,7 @@ void Function(String path) permissionCheckObserver = (_) {};
 
 /// Receives each root whose full legacy tree walk begins.
 @visibleForTesting
-void Function(String path) cacheTreeSweepObserver = (_) {};
+FutureOr<void> Function(String path) cacheTreeSweepObserver = (_) {};
 
 Future<void> _restrict(
   String path,

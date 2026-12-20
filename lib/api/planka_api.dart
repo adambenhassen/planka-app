@@ -423,8 +423,8 @@ List<Directory> Function() legacyLinuxImageCacheRoots = () => [
   Directory('/var/tmp'),
 ];
 
-/// Namespace preparations in flight. Failed legacy tree sweeps stay memoized
-/// for this process; other setup failures are discarded so they can be retried.
+/// Namespace preparations in flight. Failed setup is discarded so it can be
+/// retried on the next access.
 final Map<String, Future<_CacheNamespace>> _imageNamespacePreparations =
     {};
 
@@ -1141,7 +1141,6 @@ class AccountImageCacheManager {
     // Restricted on every preparation, even when the directory already exists:
     // a chmod that failed on an earlier attempt leaves it at the default mode.
     await restrictCacheDirectory(namespaceDirectory.path);
-    await restrictCacheTreeOnce(Directory(namespaceDirectory.path));
     return _CacheNamespace(namespaceDirectory);
   }
 
@@ -3444,13 +3443,34 @@ class _AccountDirectoryFileSystem implements FileSystem {
     // must be reported by the returned file's write readiness. Preparing the
     // namespace is likewise reported by the write that awaits it. A closed
     // generation only resolves the path. Preparing it would recreate a
-    // namespace that removal has purged, with the owner-only marker and chmod
-    // in it.
+    // namespace that removal has purged, with owner-only setup in it.
     final io.File target;
     try {
       final base = await _location.resolve();
+      if (cachePermissionsApply) await restrictCacheDirectory(base.path);
       final directory = _fileSystem.directory(p.join(base.path, _namespace));
       target = directory.childFile(safeName) as io.File;
+      if (cachePermissionsApply) {
+        final namespaceType = await FileSystemEntity.type(
+          directory.path,
+          followLinks: false,
+        );
+        if (namespaceType == FileSystemEntityType.directory) {
+          await restrictCacheDirectory(directory.path);
+        } else if (namespaceType != FileSystemEntityType.notFound) {
+          throw CachePermissionFailure(
+            'Image cache namespace is not a directory at '
+            '${redactDiagnostic(directory.path)}',
+          );
+        }
+        final targetType = await FileSystemEntity.type(
+          target.path,
+          followLinks: false,
+        );
+        if (targetType != FileSystemEntityType.notFound) {
+          await restrictCacheFile(target.path);
+        }
+      }
     } catch (error, stackTrace) {
       // Cache Manager can use the returned handle for reads, existence checks,
       // and deletion as well as writes. Never give it a process-relative path

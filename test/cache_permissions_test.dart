@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
@@ -2070,8 +2071,10 @@ void main() {
       homeDirectory = realHome;
       cacheFallbackDirectory = realFallback;
       cachePrimaryGroupProcess = realGroupProcess;
+      resetCachePermissionProcessStateForTesting();
     });
     TestWidgetsFlutterBinding.ensureInitialized();
+    resetCachePermissionProcessStateForTesting();
     cachePlatformName = () => 'linux';
     linuxXdgDataHomePath = () => dataHome.path;
     homeDirectory = () => home.path;
@@ -2101,6 +2104,97 @@ void main() {
     final fallbackPath = p.join(home.path, '.cache', 'app.planka.planka_app');
     expect(await location.matchesPath(fallbackPath), isTrue);
     expect(providerCalls, 0);
+
+    const accountA = 'https://planka.example#group-writable-A';
+    const accountB = 'https://planka.example#group-writable-B';
+    const imageUrlA = 'https://planka.example/media/group-writable-A.png';
+    const imageUrlB = 'https://planka.example/media/group-writable-B.png';
+    const boardKeyA = '$accountA-projects';
+    const boardKeyB = '$accountB-projects';
+    final imageKeyA = plankaImageCacheKey(accountA, imageUrlA);
+    final imageKeyB = plankaImageCacheKey(accountB, imageUrlB);
+    final lifecycle = AccountCacheLifecycle();
+    final boards = EnvelopeCache(lifecycle: lifecycle);
+    await boards.put(
+      boardKeyA,
+      Envelope.parse({
+        'item': {'id': 'group-A', 'name': 'account A'},
+      }),
+    );
+    await boards.put(
+      boardKeyB,
+      Envelope.parse({
+        'item': {'id': 'group-B', 'name': 'account B'},
+      }),
+    );
+    final images = AccountImageCacheManager(lifecycle: lifecycle);
+    final cachedImageA = await images
+        .forAccount(accountA)
+        .putFile(
+          imageUrlA,
+          Uint8List.fromList('image A'.codeUnits),
+          key: imageKeyA,
+        );
+    final cachedImageB = await images
+        .forAccount(accountB)
+        .putFile(
+          imageUrlB,
+          Uint8List.fromList('image B'.codeUnits),
+          key: imageKeyB,
+        );
+    await images.dispose();
+
+    final support = Directory(fallbackPath);
+    File boardFile(String account, String key) => File(
+      p.join(
+        support.path,
+        'envelope_cache',
+        'account-${sha256.convert(utf8.encode(account))}',
+        '${sha256.convert(utf8.encode(key))}.json',
+      ),
+    );
+    expect(boardFile(accountA, boardKeyA).existsSync(), isTrue);
+    expect(boardFile(accountB, boardKeyB).existsSync(), isTrue);
+    expect(cachedImageA.existsSync(), isTrue);
+    expect(cachedImageB.existsSync(), isTrue);
+    expect(
+      Directory(p.join(dataHome.path, '.planka-cache-support-roots'))
+          .existsSync(),
+      isFalse,
+    );
+
+    resetCachePermissionProcessStateForTesting();
+    await EnvelopeCache(lifecycle: AccountCacheLifecycle()).purgeAccount(
+      accountA,
+    );
+    final removingImages = AccountImageCacheManager(
+      lifecycle: AccountCacheLifecycle(),
+    );
+    await removingImages.purgeAccount(accountA);
+    await removingImages.dispose();
+
+    expect(boardFile(accountA, boardKeyA).existsSync(), isFalse);
+    expect(boardFile(accountB, boardKeyB).existsSync(), isTrue);
+    expect(cachedImageA.existsSync(), isFalse);
+    expect(cachedImageB.existsSync(), isTrue);
+    final coldBoards = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+    expect(await coldBoards.get(boardKeyA), isNull);
+    expect((await coldBoards.get(boardKeyB))?.item['name'], 'account B');
+    final coldImages = AccountImageCacheManager(
+      lifecycle: AccountCacheLifecycle(),
+    );
+    expect(
+      await coldImages
+          .forAccount(accountA)
+          .getFileFromCache(imageKeyA, ignoreMemCache: true),
+      isNull,
+    );
+    final restoredB = await coldImages
+        .forAccount(accountB)
+        .getFileFromCache(imageKeyB, ignoreMemCache: true);
+    expect(restoredB, isNotNull);
+    expect(await restoredB!.file.readAsString(), 'image B');
+    await coldImages.dispose();
   });
 
   test('a platform without owner-only caches writes without chmod', () async {

@@ -1403,6 +1403,110 @@ void main() {
     },
   );
 
+  test(
+    'account removal waits for an in-flight startup board migration',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const account = 'https://planka.example#migration-removal-race';
+      final key = '$account-projects';
+      final testHome = Directory(
+        p.join(Directory.current.path, '.dart_tool', 'cache-tests'),
+      )..createSync(recursive: true);
+      final root = await testHome.createTemp('envelope_migration_removal_race');
+      addTearDown(() => root.delete(recursive: true));
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final dataHome = Directory(p.join(root.path, 'shared-data'))
+        ..createSync();
+      await chmod('0777', dataHome.path);
+      final shared = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      )..createSync();
+      final sourceRoot = Directory(p.join(shared.path, 'envelope_cache'))
+        ..createSync();
+      final source = File(
+        p.join(sourceRoot.path, '${base64Url.encode(utf8.encode(key))}.json'),
+      )..writeAsStringSync(jsonEncode(env('migrating').raw));
+      final fallback = Directory(
+        p.join(testHome.path, 'migration-removal-fallback-$pid'),
+      );
+      addTearDown(() {
+        if (fallback.existsSync()) fallback.deleteSync(recursive: true);
+      });
+
+      final realPlatform = cachePlatformName;
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      final realMigrationRead = cacheSharedSupportMigrationReadBytes;
+      final realMutationStartObserver = cacheSupportMutationStartObserver;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        cacheSharedSupportMigrationReadBytes = realMigrationRead;
+        cacheSupportMutationStartObserver = realMutationStartObserver;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => dataHome.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      final mutationStarts = <String>[];
+      cacheSupportMutationStartObserver = mutationStarts.add;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? shared.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final sourceOpened = Completer<void>();
+      final releaseRead = Completer<void>();
+      addTearDown(() {
+        if (!releaseRead.isCompleted) releaseRead.complete();
+      });
+      cacheSharedSupportMigrationReadBytes = (file) async {
+        if (file.path != source.path) return file.readAsBytes();
+        final handle = await file.open();
+        if (!sourceOpened.isCompleted) sourceOpened.complete();
+        try {
+          await releaseRead.future;
+          return await handle.read(await handle.length());
+        } finally {
+          await handle.close();
+        }
+      };
+
+      final migration = prepareCacheSupportDirectory();
+      await sourceOpened.future.timeout(const Duration(seconds: 5));
+      final removing = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+      var removalFinished = false;
+      final removal = removing.purgeAccount(account).then((_) {
+        removalFinished = true;
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(removalFinished, isFalse);
+      expect(mutationStarts, ['shared-support-migration']);
+
+      releaseRead.complete();
+      expect((await migration).path, fallback.path);
+      await removal;
+      expect(mutationStarts, [
+        'shared-support-migration',
+        'legacy-board-purge',
+      ]);
+      expect(source.existsSync(), isFalse);
+      final cold = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+      expect(await cold.get(key), isNull);
+    },
+  );
+
   test('a failed shared migration is retried on the next read', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
