@@ -1197,8 +1197,7 @@ void main() {
     expect(escaped.readAsStringSync(), 'keep');
   });
 
-  test('a macOS account purge removes only its SQLite index', () async {
-    if (!Platform.isMacOS && !Platform.isLinux) return;
+  void useMacOSIndex() {
     TestWidgetsFlutterBinding.ensureInitialized();
     databaseFactory = databaseFactoryFfi;
     if (Platform.isLinux) {
@@ -1220,6 +1219,73 @@ void main() {
             : arguments,
       );
     }
+  }
+
+  void simulateForeignOwner(String path) {
+    final realOwnership = cacheOwnershipProcess;
+    addTearDown(() => cacheOwnershipProcess = realOwnership);
+    cacheOwnershipProcess = (executable, arguments) async {
+      if (executable == 'stat' && arguments.contains(path)) {
+        final uid = await realOwnership('id', ['-u']);
+        final other = int.parse(uid.stdout as String) == 0 ? 1 : 0;
+        return ProcessResult(0, 0, '$other', '');
+      }
+      return realOwnership(executable, arguments);
+    };
+  }
+
+  test('a live macOS fallback purge removes a retained source index', () async {
+    if (!Platform.isMacOS && !Platform.isLinux) return;
+    useMacOSIndex();
+    final root = await createCacheTestRoot('media_live_macos_purge');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+    final fallback = Directory(p.join(root.path, 'fallback'));
+    final realFallback = cacheFallbackDirectory;
+    final realDelete = legacySharedCacheEntryDelete;
+    addTearDown(() {
+      cacheFallbackDirectory = realFallback;
+      legacySharedCacheEntryDelete = realDelete;
+      resetCachePermissionProcessStateForTesting();
+    });
+    cacheFallbackDirectory = (_) async => fallback;
+    _mockPathProvider(support, temporary);
+    const url = 'https://planka.example/media/retained.png';
+    final key = plankaImageCacheKey(accountA, url);
+    final namespace = 'planka-images-${sha256.convert(utf8.encode(accountA))}';
+    final source = File(p.join(support.path, '$namespace.db'));
+    final copy = File(p.join(fallback.path, '$namespace.db'));
+    final seed = AccountImageCacheManager(fileService: _RecordingFileService());
+    await seed.forAccount(accountA).getSingleFile(url, key: key);
+    await seed.dispose();
+    expect(source.existsSync(), isTrue);
+
+    // An existing fallback cache selects the migration path on restart.
+    Directory(p.join(fallback.path, 'planka-images-${'b' * 64}'))
+        .createSync(recursive: true);
+    resetCachePermissionProcessStateForTesting();
+    legacySharedCacheEntryDelete = (path) async {
+      if (path == source.path) throw FileSystemException('busy', path);
+      await realDelete(path);
+    };
+    final live = AccountImageCacheManager(fileService: _RecordingFileService());
+    addTearDown(live.dispose);
+    final hit = await live.forAccount(accountA).getFileFromCache(key);
+    expect(hit, isNotNull);
+    expect(copy.existsSync(), isTrue);
+    expect(source.existsSync(), isTrue);
+
+    legacySharedCacheEntryDelete = realDelete;
+    await live.purgeAccount(accountA);
+    expect(source.existsSync(), isFalse);
+    expect(copy.existsSync(), isFalse);
+    expect(await hit!.file.exists(), isFalse);
+  });
+
+  test('a macOS account purge removes only its SQLite index', () async {
+    if (!Platform.isMacOS && !Platform.isLinux) return;
+    useMacOSIndex();
     final root = await createCacheTestRoot('media_macos_index_purge');
     addTearDown(() => root.delete(recursive: true));
     final support = Directory(p.join(root.path, 'support'))..createSync();
@@ -2892,8 +2958,7 @@ void main() {
       );
     });
 
-    test('recovers a failed PNG copy after an offline miss and close', () async {
-      if (!Platform.isLinux) return;
+    Future<void> failPngCopy() async {
       cacheSharedSupportMigrationReadBytes = (file) async {
         if (p.basename(file.path) == 'retry.png') {
           throw FileSystemException('PNG copy failed');
@@ -2907,6 +2972,53 @@ void main() {
       expect(FileStat.statSync(source.path).mode & 0x1FF, 0x180);
 
       cacheSharedSupportMigrationReadBytes = readBytes;
+    }
+
+    test('purges a failed PNG copy after switching XDG roots', () async {
+      if (!Platform.isLinux) return;
+      await failPngCopy();
+      final oldSupport = source.parent;
+      final root = target.parent.parent;
+      final image = File(
+        p.join(
+          oldSupport.path,
+          p.basenameWithoutExtension(source.path),
+          'retry.png',
+        ),
+      );
+      expect(image.existsSync(), isTrue);
+      final next = Directory(p.join(root.path, 'new', 'app.planka.planka_app'))
+        ..createSync(recursive: true);
+      linuxXdgDataHomePath = () => next.parent.path;
+      _mockPathProvider(next, root);
+      resetCachePermissionProcessStateForTesting();
+      final realOwnership = cacheOwnershipProcess;
+      simulateForeignOwner(oldSupport.path);
+      await expectLater(
+        cacheSupportDirectoriesForPurge(),
+        throwsA(isA<CachePermissionFailure>()),
+      );
+      expect(image.existsSync(), isTrue);
+      cacheOwnershipProcess = realOwnership;
+      resetCachePermissionProcessStateForTesting();
+      final purge = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+      await purge.purgeAccount(account);
+      await purge.dispose();
+      expect(image.existsSync(), isFalse);
+      expect(source.existsSync(), isFalse);
+      expect(target.existsSync(), isFalse);
+
+      linuxXdgDataHomePath = () => oldSupport.parent.path;
+      _mockPathProvider(oldSupport, root);
+      resetCachePermissionProcessStateForTesting();
+      final cold = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+      addTearDown(cold.dispose);
+      expect(await cold.forAccount(account).getFileFromCache(key), isNull);
+    });
+
+    test('recovers a failed PNG copy after an offline miss and close', () async {
+      if (!Platform.isLinux) return;
+      await failPngCopy();
       await prepareCacheSupportDirectory();
       expect(source.existsSync(), isFalse);
       final cold = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
@@ -4288,6 +4400,70 @@ void main() {
       expect(oldNamespace.existsSync(), isFalse);
     },
   );
+
+  test('retries a failed custom TMPDIR entry after switching paths', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_retry_tmpdir');
+    addTearDown(() => root.delete(recursive: true));
+    final first = Directory(p.join(root.path, 'first'))..createSync();
+    final next = Directory(p.join(root.path, 'next'))..createSync();
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final realDelete = legacyEntryDelete;
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() {
+      legacyEntryDelete = realDelete;
+      cacheFallbackDirectory = realFallback;
+      resetCachePermissionProcessStateForTesting();
+    });
+    final cacheRoot = Directory(p.join(root.path, '.cache'));
+    cacheFallbackDirectory = (_) async =>
+        Directory(p.join(cacheRoot.path, 'app.planka.planka_app'));
+    _mockPathProvider(support, first);
+    final entry = Directory(p.join(first.path, 'planka-images-${'a' * 64}'))
+      ..createSync();
+    legacyEntryDelete = (entry) async => throw FileSystemException('busy');
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isTrue);
+    final registry = Directory(
+      p.join(cacheRoot.path, '.planka-pending-image-deletes'),
+    );
+    final marker = registry.listSync().single;
+    expect(FileStat.statSync(cacheRoot.path).mode & 0x1FF, 0x1C0);
+    expect(FileStat.statSync(registry.path).mode & 0x1FF, 0x1C0);
+    expect(FileStat.statSync(marker.path).mode & 0x1FF, 0x180);
+
+    legacyEntryDelete = realDelete;
+    final unrelated = Directory(p.join(first.path, 'planka-images-${'b' * 64}'))
+      ..createSync();
+    resetCachePermissionProcessStateForTesting();
+    _mockPathProvider(first, next);
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isTrue, reason: 'active support directory');
+
+    resetCachePermissionProcessStateForTesting();
+    _mockPathProvider(entry, next);
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isTrue, reason: 'entry became active support');
+
+    resetCachePermissionProcessStateForTesting();
+    _mockPathProvider(support, next);
+    final realOwnership = cacheOwnershipProcess;
+    simulateForeignOwner(entry.path);
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isTrue, reason: 'foreign-owned replacement');
+    cacheOwnershipProcess = realOwnership;
+    resetCachePermissionProcessStateForTesting();
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isFalse);
+    expect(marker.existsSync(), isFalse);
+    expect(unrelated.existsSync(), isTrue);
+
+    entry.createSync();
+    resetCachePermissionProcessStateForTesting();
+    await purgeLegacyLinuxImageCache();
+    expect(entry.existsSync(), isTrue);
+  });
 
   test('startup purge removes old shared cache after TMPDIR changes', () async {
       if (!Platform.isLinux) return;

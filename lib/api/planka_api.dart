@@ -451,15 +451,21 @@ Future<void> _deleteLegacyEntry(FileSystemEntity entry) async {
 /// Every matching entry is attempted. Entries that still cannot be removed,
 /// such as another user's leftovers, make the call throw so the caller can
 /// report them; they are retried on the next launch.
-Future<void> removeLegacyImageCache(Directory temporary) async {
+Future<void> removeLegacyImageCache(
+  Directory temporary, {
+  CacheSupportLocation? activeSupport,
+  Set<String>? failedTargets,
+}) async {
   if (!await temporary.exists()) return;
   Object? firstFailure;
   StackTrace? firstFailureStack;
   await for (final entry in temporary.list(followLinks: false)) {
     if (!_legacyImageNamespace.hasMatch(p.basename(entry.path))) continue;
+    if (activeSupport?.overlapsLegacyEntry(entry.path) ?? false) continue;
     try {
       await legacyEntryDelete(entry);
     } catch (e, s) {
+      failedTargets?.add(entry.path);
       logCacheFailure(
         'legacy image cache entry not removed',
         error: e,
@@ -516,7 +522,10 @@ Future<void> purgeLegacyLinuxImageCache() async {
       if (activeSupport != null && await activeSupport.matchesPath(resolved)) {
         continue;
       }
-      await removeLegacyImageCache(Directory(resolved));
+      await removeLegacyImageCache(
+        Directory(resolved),
+        activeSupport: activeSupport,
+      );
     } catch (e, stackTrace) {
       _logLegacyImageCachePurgeFailure(e, stackTrace);
     }
@@ -524,12 +533,24 @@ Future<void> purgeLegacyLinuxImageCache() async {
   // A custom temporary path may also be the active image cache base. If the
   // support lookup failed, its role is ambiguous, so leave it for a later
   // launch while still sweeping the known shared roots above.
-  if (temporaryPath == null || activeSupport == null) return;
-  try {
-    final resolved = await resolveCacheLocationPath(temporaryPath);
-    if (!await activeSupport.matchesPath(resolved)) {
-      await removeLegacyImageCache(Directory(resolved));
+  if (activeSupport == null) return;
+  final failedTargets = <String>{};
+  if (temporaryPath != null) {
+    try {
+      final resolved = await resolveCacheLocationPath(temporaryPath);
+      if (!await activeSupport.matchesPath(resolved)) {
+        await removeLegacyImageCache(
+          Directory(resolved),
+          activeSupport: activeSupport,
+          failedTargets: failedTargets,
+        );
+      }
+    } catch (e, stackTrace) {
+      _logLegacyImageCachePurgeFailure(e, stackTrace);
     }
+  }
+  try {
+    await retryLegacyImageDeletes(activeSupport, failedTargets);
   } catch (e, stackTrace) {
     _logLegacyImageCachePurgeFailure(e, stackTrace);
   }
@@ -830,7 +851,9 @@ class AccountImageCacheManager {
       }
     }
 
-    if (firstFailure == null && !purgeDefaultLinuxNamespace) {
+    if (firstFailure == null &&
+        !purgeDefaultLinuxNamespace &&
+        !purgeDefaultMacOSIndex) {
       BaseCacheManager? reconstructed;
       try {
         reconstructed = _createManager(accountId);
@@ -1005,6 +1028,23 @@ class AccountImageCacheManager {
         'macos-media-purge',
         purgeMacOSIndexes,
       );
+      // Both database paths were verified absent above. Opening another
+      // manager would recreate the original SQLite file, so check the cold
+      // namespace directly as well.
+      try {
+        final temporary = await getTemporaryDirectory();
+        final path = p.join(
+          temporary.path,
+          _plankaImageCacheNamespace(accountId),
+        );
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          throw FileSystemException('Media cache namespace remains', path);
+        }
+      } catch (error, stackTrace) {
+        firstFailure ??= error;
+        firstFailureStack ??= stackTrace;
+      }
     } else if (purgeDefaultLinuxNamespace) {
       await serializeCacheSupportMutation(
         'linux-media-purge',

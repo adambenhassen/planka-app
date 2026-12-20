@@ -109,6 +109,12 @@ class CacheSupportLocation {
   Future<bool> matchesPath(String path) async =>
       p.equals(await _resolveLinks(path), _directory.path);
 
+  /// The parent is already resolved. Do not follow a link at the entry itself.
+  bool overlapsLegacyEntry(String path) =>
+      p.equals(path, _directory.path) ||
+      p.isWithin(_directory.path, path) ||
+      p.isWithin(path, _directory.path);
+
   Future<Directory> _prepareLocation() async {
     await _prepare?.call();
     return _directory;
@@ -206,7 +212,11 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
       resolvedSupport,
       resolvedFallback,
       moveIndexSiblings: true,
-      unregisteredSupport: supportIsShared ? null : support,
+      unregisteredSupport: cachePlatformName() == 'linux' &&
+              _isKnownApplicationSupportRoot(support.path)
+          ? support
+          : null,
+      sharedSource: supportIsShared,
     );
   });
 }
@@ -368,11 +378,92 @@ Future<File> _writeSupportRootRecord(Directory registry, String contents) async 
   return marker;
 }
 
+Future<String> _readRegistryMarker(FileSystemEntity marker) async {
+  if (await FileSystemEntity.type(marker.path, followLinks: false) !=
+      FileSystemEntityType.file) {
+    throw CachePermissionFailure(
+      'Cache support root marker is not a regular file at '
+      '${redactDiagnostic(marker.path)}',
+    );
+  }
+  final markerOwnership = await _entriesOwnedByCurrentUser([marker.path]);
+  if (markerOwnership == null || !markerOwnership.contains(marker.path)) {
+    throw CachePermissionFailure(
+      'Cache support root marker ownership could not be verified at '
+      '${redactDiagnostic(marker.path)}',
+    );
+  }
+  await restrictCacheFile(marker.path);
+  final contents = await File(marker.path).readAsString();
+  final expectedHash = sha256.convert(utf8.encode(contents)).toString();
+  if (p.basename(marker.path) != '$_cacheSupportRootMarkerPrefix$expectedHash') {
+    throw CachePermissionFailure(
+      'Cache support root marker contents are invalid at '
+      '${redactDiagnostic(marker.path)}',
+    );
+  }
+  return contents;
+}
+
+/// Store only failed namespaces, never a request to sweep an old TMPDIR.
+/// A sibling registry avoids creating the fallback and changing which cache
+/// is active on the next launch.
+Future<void> retryLegacyImageDeletes(
+  CacheSupportLocation activeSupport,
+  Set<String> failedThisLaunch,
+) async {
+  final fallback = await resolvePrivateCacheSupportDirectory();
+  if (failedThisLaunch.isNotEmpty && !await fallback.parent.exists()) {
+    await _createRestrictedDirectory(fallback.parent.path);
+  }
+  final registry = await _validatedRootRegistry(
+    fallback.parent,
+    '.planka-pending-image-deletes',
+    create: failedThisLaunch.isNotEmpty,
+  );
+  if (registry == null) return;
+  for (final path in failedThisLaunch) {
+    try {
+      await _writeSupportRootRecord(registry, path);
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'legacy image cache retry could not be recorded',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+  await for (final marker in registry.list(followLinks: false)) {
+    if (!_cacheSupportRootMarkerName.hasMatch(p.basename(marker.path))) continue;
+    try {
+      final path = await _readRegistryMarker(marker);
+      if (failedThisLaunch.contains(path)) continue;
+      final parent = p.dirname(path);
+      if (!p.isAbsolute(path) ||
+          p.normalize(path) != path ||
+          !_legacyImageNamespace.hasMatch(p.basename(path)) ||
+          await _resolveLinks(parent) != parent) {
+        throw CachePermissionFailure('Invalid legacy image cache retry path');
+      }
+      if (activeSupport.overlapsLegacyEntry(path)) continue;
+      await deleteOwnedLegacyCacheEntry(path);
+      await marker.delete();
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'legacy image cache retry incomplete',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+}
+
 typedef _SupportRootRecord = ({
   File marker,
   String contents,
   String path,
   bool legacy,
+  bool sharedSource,
 });
 
 Stream<_SupportRootRecord> _cacheSupportRootRecords({
@@ -395,32 +486,10 @@ Stream<_SupportRootRecord> _cacheSupportRootRecords({
     await for (final marker in entry.directory.list(followLinks: false)) {
       final name = p.basename(marker.path);
       if (!_cacheSupportRootMarkerName.hasMatch(name)) continue;
-      if (await FileSystemEntity.type(marker.path, followLinks: false) !=
-          FileSystemEntityType.file) {
-        throw CachePermissionFailure(
-          'Cache support root marker is not a regular file at '
-          '${redactDiagnostic(marker.path)}',
-        );
-      }
-      final markerOwnership = await _entriesOwnedByCurrentUser([marker.path]);
-      if (markerOwnership == null || !markerOwnership.contains(marker.path)) {
-        throw CachePermissionFailure(
-          'Cache support root marker ownership could not be verified at '
-          '${redactDiagnostic(marker.path)}',
-        );
-      }
-      await restrictCacheFile(marker.path);
-      final contents = await File(marker.path).readAsString();
-      final expectedHash = sha256.convert(utf8.encode(contents)).toString();
-      if (name != '$_cacheSupportRootMarkerPrefix$expectedHash') {
-        throw CachePermissionFailure(
-          'Cache support root marker contents are invalid at '
-          '${redactDiagnostic(marker.path)}',
-        );
-      }
-
+      final contents = await _readRegistryMarker(marker);
       final String source;
       final String path;
+      var sharedSource = false;
       if (entry.legacy) {
         source = p.normalize(contents);
         path = source;
@@ -436,6 +505,7 @@ Stream<_SupportRootRecord> _cacheSupportRootRecords({
         }
         source = p.normalize(decoded['source'] as String);
         path = p.normalize(decoded['resolved'] as String);
+        sharedSource = pendingRegistry != null && decoded['shared'] == true;
       }
       if (!p.isAbsolute(source) ||
           !p.isAbsolute(path) ||
@@ -450,6 +520,7 @@ Stream<_SupportRootRecord> _cacheSupportRootRecords({
         contents: contents,
         path: path,
         legacy: entry.legacy,
+        sharedSource: sharedSource,
       );
     }
   }
@@ -504,8 +575,11 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge({
         '${redactDiagnostic(path)}',
       );
     }
-    if (await isSharedTemporaryLocation(path) ||
-        await _directoryIsWritableByOthers(path)) {
+    // Only a move recorded as shared from the start can use a shared
+    // ancestor. The resolved directory and each purge target must be ours.
+    if (!record.sharedSource &&
+        (await isSharedTemporaryLocation(path) ||
+            await _directoryIsWritableByOthers(path))) {
       throw CachePermissionFailure(
         'Recorded cache support target is no longer private at '
         '${redactDiagnostic(path)}',
@@ -1810,6 +1884,7 @@ Future<void> _migrateSharedSupportOnce(
   Directory to, {
   required bool moveIndexSiblings,
   Directory? unregisteredSupport,
+  bool sharedSource = false,
 }) {
   final key = '$moveIndexSiblings\u0000${from.path}\u0000${to.path}';
   final existing = _sharedSupportMigrations[key];
@@ -1836,6 +1911,7 @@ Future<void> _migrateSharedSupportOnce(
             jsonEncode({
               'source': p.normalize(unregisteredSupport.path),
               'resolved': p.normalize(from.path),
+              if (sharedSource) 'shared': true,
             }),
           );
         }
