@@ -2936,6 +2936,7 @@ void main() {
 
       resetCachePermissionProcessStateForTesting();
       linuxXdgDataHomePath = () => dataHome.path;
+      activeSupport = support;
       final restoredEnvelopes = EnvelopeCache(
         lifecycle: AccountCacheLifecycle(),
       );
