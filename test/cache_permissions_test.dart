@@ -1451,6 +1451,19 @@ void main() {
       if (!posix) return;
       resetCachePermissionProcessStateForTesting();
       addTearDown(resetCachePermissionProcessStateForTesting);
+      final privateRoot = Directory(
+        p.join(
+          Directory.current.path,
+          '.dart_tool',
+          'cache-long-key-$pid',
+        ),
+      )..createSync(recursive: true);
+      final shared = Directory(p.join(privateRoot.path, 'shared-support'))
+        ..createSync();
+      addTearDown(() => privateRoot.delete(recursive: true));
+      final realSharedRoots = cacheSharedTemporaryRoots;
+      addTearDown(() => cacheSharedTemporaryRoots = realSharedRoots);
+      cacheSharedTemporaryRoots = () => [...realSharedRoots(), shared.path];
       const account = 'https://planka.example#longlegacy';
       final suffix =
           '-board-${List.filled(180 - account.length - 7, 'x').join()}';
