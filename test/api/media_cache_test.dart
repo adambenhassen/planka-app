@@ -35,6 +35,30 @@ AccountCacheRepositoryFactory _cacheRepositoryAt(
       ),
     );
 
+Future<String> _indexCachedImage(
+  File index,
+  File image,
+  String account,
+  String imageUrl,
+) async {
+  final key = plankaImageCacheKey(account, imageUrl);
+  final seed = JsonCacheInfoRepository.withFile(index);
+  expect(await seed.open(), isTrue);
+  final touched = DateTime.now();
+  await seed.insert(
+    CacheObject(
+      imageUrl,
+      key: key,
+      relativePath: p.basename(image.path),
+      validTill: touched.add(const Duration(days: 1)),
+      touched: touched,
+      length: await image.length(),
+    ),
+  );
+  await seed.close();
+  return key;
+}
+
 class _ControlledMediaCache implements BaseCacheManager {
   _ControlledMediaCache({
     this.writeGate,
@@ -1622,21 +1646,26 @@ void main() {
       await Process.run('chmod', ['755', namespace.path]);
       await Process.run('chmod', ['644', legacy.path]);
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
+      const imageUrl = 'https://planka.example/attachments/3/cover.png';
+      final key = await _indexCachedImage(
+        File(p.join(metadata.path, '${p.basename(namespace.path)}.json')),
+        legacy,
+        account,
+        imageUrl,
+      );
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
         cacheLocation: _cacheLocationFor(root),
-        createRepository: (ns) => JsonCacheInfoRepository.withFile(
-          File(p.join(metadata.path, '$ns.json')),
-        ),
+        createRepository: _cacheRepositoryAt(metadata),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
-      const imageUrl = 'https://planka.example/attachments/3/cover.png';
 
-      await cache
+      final cached = await cache
           .forAccount(account)
-          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
+          .getSingleFile(imageUrl, key: key);
 
+      expect(cached.path, legacy.path);
       expect(FileStat.statSync(namespace.path).mode & 0x1FF, 0x1C0);
       expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
     },
@@ -3528,20 +3557,12 @@ void main() {
       await Process.run('chmod', ['0644', unrelated.path]);
 
       final index = File(p.join(root.path, '$namespaceName.json'));
-      final seed = JsonCacheInfoRepository.withFile(index);
-      expect(await seed.open(), isTrue);
-      final touched = DateTime.now();
-      await seed.insert(
-        CacheObject(
-          'https://planka.example/media/requested.png',
-          key: 'cached-image',
-          relativePath: 'requested.png',
-          validTill: touched.add(const Duration(days: 1)),
-          touched: touched,
-          length: 12,
-        ),
+      final key = await _indexCachedImage(
+        index,
+        requested,
+        account,
+        'https://planka.example/media/requested.png',
       );
-      await seed.close();
       await Process.run('chmod', ['0600', index.path]);
 
       final sweepStarted = Completer<void>();
@@ -3571,7 +3592,7 @@ void main() {
       try {
         final cached = await cache
             .forAccount(account)
-            .getFileFromCache('cached-image', ignoreMemCache: true)
+            .getFileFromCache(key, ignoreMemCache: true)
             .timeout(const Duration(seconds: 5));
 
         expect(cached, isNotNull);
