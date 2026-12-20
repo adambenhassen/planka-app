@@ -1697,6 +1697,22 @@ void main() {
       const accountA = 'A';
       const accountB = 'B';
       final temporaryFiles = <String, List<File>>{accountA: [], accountB: []};
+      final check = permissionCheckObserver;
+      final cleanup = temporaryFileDelete;
+      addTearDown(() {
+        permissionCheckObserver = check;
+        temporaryFileDelete = cleanup;
+      });
+      final interrupted = <File>[];
+      permissionCheckObserver = (path) {
+        if (path.endsWith('.tmp')) {
+          throw FileSystemException('copy interrupted');
+        }
+      };
+      temporaryFileDelete = (file) async {
+        interrupted.add(file);
+        throw FileSystemException('cleanup interrupted');
+      };
       for (final cacheRoot in [support, fallback]) {
         final boardRoot = Directory(p.join(cacheRoot.path, 'envelope_cache'))
           ..createSync();
@@ -1716,8 +1732,21 @@ void main() {
             ),
           )..writeAsStringSync('scoped board write for $account');
           temporaryFiles[account]!.add(scopedCopy);
+          for (final target in [copy, scopedCopy]) {
+            await expectLater(
+              writeCacheBytes(target, target.readAsBytesSync()),
+              throwsA(isA<FileSystemException>()),
+            );
+            temporaryFiles[account]!.add(interrupted.last);
+            // Copies left by older builds already have two suffixes.
+            temporaryFiles[account]!.add(
+              File('${target.path}.456.8.tmp')..writeAsStringSync('old copy'),
+            );
+          }
         }
       }
+      permissionCheckObserver = check;
+      temporaryFileDelete = cleanup;
 
       await purgeLegacyBoardCache(accountA);
 
@@ -1729,6 +1758,9 @@ void main() {
         temporaryFiles[accountB]!.every((file) => file.existsSync()),
         isTrue,
       );
+      for (final file in interrupted) {
+        expect('.tmp'.allMatches(p.basename(file.path)), hasLength(1));
+      }
     },
   );
 

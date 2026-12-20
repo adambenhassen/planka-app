@@ -13,6 +13,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:pool/pool.dart';
 
 import '../cache_lifecycle.dart';
 import '../cache_permissions.dart';
@@ -211,10 +212,14 @@ class _RedactingFileServiceResponse implements FileServiceResponse {
 /// cache manager package owns the subscription that writes the file, so the
 /// account lease must cancel the response body directly when removal starts.
 class _AccountFileService extends FileService {
-  _AccountFileService(this._accountId, this._lifecycle, this._delegate) {
-    concurrentFetches = _delegate.concurrentFetches;
+  _AccountFileService(this._accountId, this._lifecycle, this._delegate)
+    : _fetches = Pool(_delegate.concurrentFetches) {
+    // WebHelper drains its queue in the completing download's zone. Let each
+    // request reach this service in its own zone and enforce the limit here.
+    concurrentFetches = 0x7fffffff;
   }
 
+  final Pool _fetches;
   final String _accountId;
   final AccountCacheLifecycle _lifecycle;
   final FileService _delegate;
@@ -225,7 +230,10 @@ class _AccountFileService extends FileService {
     Map<String, String>? headers,
   }) async {
     // Keep an unreadable cached image intact until permissions recover.
-    _TrackedCacheOperation.current?.checkFileAccess();
+    final operation = _TrackedCacheOperation.current!;
+    operation.checkFileAccess();
+    operation.fetchSlot = await _fetches.request();
+    if (!_lifecycle.isUsable(_accountId)) throw AccountCacheClosedException();
     final generation = _lifecycle.generationFor(_accountId);
     final requestHeaders = <String, String>{...?headers};
     final originalUrl = requestHeaders.remove(_originalMediaUrlHeader) ?? url;
@@ -395,15 +403,14 @@ String plankaImageCacheKey(String accountId, String imageUrl) =>
 String _plankaImageCacheNamespace(String accountId) =>
     'planka-images-${sha256.convert(utf8.encode(accountId))}';
 
-Future<List<FileSystemEntity>> _linuxIndexPurgeSiblings(
+Future<List<FileSystemEntity>> _indexPurgeSiblings(
   Directory directory,
-  String namespace,
+  RegExp pattern,
 ) async {
   if (await FileSystemEntity.type(directory.path, followLinks: false) !=
       FileSystemEntityType.directory) {
     return const [];
   }
-  final pattern = imageIndexSiblingPattern(namespace);
   final siblings = <FileSystemEntity>[];
   await for (final entry in directory.list(followLinks: false)) {
     if (pattern.hasMatch(p.basename(entry.path))) {
@@ -841,18 +848,32 @@ class AccountImageCacheManager {
       }
     }
 
-    if (firstFailure == null && purgeDefaultMacOSIndex) {
+    Future<void> purgeMacOSIndexes() async {
       try {
         final namespace = _plankaImageCacheNamespace(accountId);
         final directories = await cacheSupportDirectoriesForPurge();
         for (final directory in directories) {
-          for (final suffix in [
-            '.db',
-            '.db-journal',
-            '.db-wal',
-            '.db-shm',
+          var copies = const <FileSystemEntity>[];
+          try {
+            copies = await _indexPurgeSiblings(
+              directory,
+              sqliteIndexTemporaryPattern(namespace),
+            );
+          } catch (error, stackTrace) {
+            logCacheFailure(
+              'macOS image cache copies could not be listed at '
+              '${redactDiagnostic(directory.path)}',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            firstFailure ??= error;
+            firstFailureStack ??= stackTrace;
+          }
+          for (final target in [
+            for (final sidecar in ['', '-journal', '-wal', '-shm'])
+              p.join(directory.path, '$namespace.db$sidecar'),
+            for (final copy in copies) copy.path,
           ]) {
-            final target = p.join(directory.path, '$namespace$suffix');
             try {
               await deleteOwnedLegacyCacheEntry(
                 target,
@@ -923,9 +944,9 @@ class AccountImageCacheManager {
           }
           final List<FileSystemEntity> siblings;
           try {
-            siblings = await _linuxIndexPurgeSiblings(
+            siblings = await _indexPurgeSiblings(
               directory,
-              namespace,
+              imageIndexSiblingPattern(namespace),
             );
           } catch (error, stackTrace) {
             logCacheFailure(
@@ -979,7 +1000,12 @@ class AccountImageCacheManager {
     }
 
     // Drain the manager first. Its last open or save may need the same queue.
-    if (purgeDefaultLinuxNamespace) {
+    if (firstFailure == null && purgeDefaultMacOSIndex) {
+      await serializeCacheSupportMutation(
+        'macos-media-purge',
+        purgeMacOSIndexes,
+      );
+    } else if (purgeDefaultLinuxNamespace) {
       await serializeCacheSupportMutation(
         'linux-media-purge',
         purgeLinuxNamespace,
@@ -2346,6 +2372,7 @@ class _TrackedCacheOperation {
   final Set<Future<void>> pending = {};
   final List<_TrackedRepositoryFailure> failures = [];
   CachePermissionException? fileFailure;
+  PoolResource? fetchSlot;
 
   void checkFileAccess() {
     final failure = fileFailure;
@@ -2493,6 +2520,7 @@ class _AccountCacheHandle implements BaseCacheManager {
         throw _cacheOperationFailure(operation, e, stackTrace);
       }
     } finally {
+      backendOperation?.fetchSlot?.release();
       lease.release();
     }
   }
@@ -2516,7 +2544,9 @@ class _AccountCacheHandle implements BaseCacheManager {
     }
 
     void markSourceSettled() {
-      if (!sourceSettled.isCompleted) sourceSettled.complete();
+      if (sourceSettled.isCompleted) return;
+      backendOperation?.fetchSlot?.release();
+      sourceSettled.complete();
     }
 
     Future<void> settleBackend() =>

@@ -2173,26 +2173,32 @@ final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 final _legacyImageSidecar = RegExp(
   r'^planka-images-[0-9a-f]{64}\.db-(?:journal|wal|shm)$',
 );
-const _jsonIndexTemporary = r'[0-9]+\.[0-9]+\.tmp';
+const _cacheTemporary = r'[0-9]+\.[0-9]+\.tmp';
+const _temporarySuffixes = '(?:\\.$_cacheTemporary)+';
+const _sqliteIndex = r'\.db(?:-(?:journal|wal|shm))?';
 // Older migrations appended another temporary suffix when copying a
 // sibling. Keep those interrupted copies discoverable by a cold purge.
 const _jsonIndexSibling =
-    '(?:$_jsonIndexTemporary|corrupt-[0-9]+(?:-[0-9]+)?)'
-    '(?:\\.$_jsonIndexTemporary)*';
+    '(?:$_cacheTemporary|corrupt-[0-9]+(?:-[0-9]+)?)'
+    '(?:\\.$_cacheTemporary)*';
 
 RegExp imageIndexSiblingPattern(String namespace) =>
     RegExp('^${RegExp.escape(namespace)}\\.json\\.$_jsonIndexSibling\$');
 
+RegExp sqliteIndexTemporaryPattern(String namespace) =>
+    RegExp('^${RegExp.escape(namespace)}$_sqliteIndex$_temporarySuffixes\$');
+
 final _legacyImageIndex = RegExp(
   '^planka-images-[0-9a-f]{64}(?:\\.json(?:\\.$_jsonIndexSibling)?'
-  r'|\.db(?:-(?:journal|wal|shm))?)$',
+  '|$_sqliteIndex(?:$_temporarySuffixes)?)\$',
 );
 final _legacyBoardWriteTemporary = RegExp(
-  r'^([A-Za-z0-9_-]+={0,2})\.json\.[0-9]+\.[0-9]+\.tmp$',
+  '^([A-Za-z0-9_-]+={0,2})\\.json$_temporarySuffixes\$',
 );
 final _boundedBoardWriteTemporary = RegExp(
-  r'^\.account-([0-9a-f]{64})\.[0-9]+\.[0-9]+\.tmp$',
+  '^\\.account-([0-9a-f]{64})$_temporarySuffixes\$',
 );
+final _trailingTemporarySuffixes = RegExp('$_temporarySuffixes\$');
 const _maxCacheFilenameBytes = 255;
 
 bool _isLegacyImageCacheEntry(String name, FileSystemEntityType type) =>
@@ -3261,6 +3267,19 @@ String _accountScopedTemporaryName(File file, String suffix) {
       : '.account-$accountHash$suffix';
 }
 
+// Copies of abandoned writes must keep a single account-scoped suffix.
+// Archived JSON indexes share the active index's temporary prefix.
+String _cacheWritePrefix(String name) {
+  if (_legacyImageIndex.hasMatch(name)) {
+    final sibling = name.indexOf('.json.');
+    if (sibling >= 0) return name.substring(0, sibling + '.json'.length);
+  } else if (!_legacyBoardWriteTemporary.hasMatch(name) &&
+      !_boundedBoardWriteTemporary.hasMatch(name)) {
+    return name;
+  }
+  return name.replaceFirst(_trailingTemporarySuffixes, '');
+}
+
 /// Writes [contents] to [file] owner-only, preserving arbitrary cache bytes.
 Future<void> writeCacheBytes(File file, List<int> contents) async {
   if (!cachePermissionsApply) {
@@ -3270,18 +3289,15 @@ Future<void> writeCacheBytes(File file, List<int> contents) async {
   final timestamp = DateTime.now().microsecondsSinceEpoch;
   final random = Random().nextInt(1 << 31);
   final suffix = '.$timestamp.$random.tmp';
-  final targetName = p.basename(file.path);
-  // Migrating an archive or abandoned write must use the same account's
-  // index prefix, even when the destination already has a suffix.
-  final sibling = targetName.indexOf('.json.');
-  final prefix = sibling >= 0 && _legacyImageIndex.hasMatch(targetName)
-      ? targetName.substring(0, sibling + '.json'.length)
-      : targetName;
+  final prefix = _cacheWritePrefix(p.basename(file.path));
   final temporaryName = '$prefix$suffix';
   final boundedTemporaryName =
       utf8.encode(temporaryName).length <= _maxCacheFilenameBytes
       ? temporaryName
-      : _accountScopedTemporaryName(file, suffix);
+      : _accountScopedTemporaryName(
+          File(p.join(file.parent.path, prefix)),
+          suffix,
+        );
   final temporary = File(p.join(p.dirname(file.path), boundedTemporaryName));
   var temporaryCreated = false;
   try {

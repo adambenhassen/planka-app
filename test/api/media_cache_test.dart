@@ -402,6 +402,25 @@ class _RecordingFileService extends FileService {
   }
 }
 
+class _SingleSlotFileService extends FileService {
+  _SingleSlotFileService() {
+    concurrentFetches = 1;
+  }
+
+  final first = _FilePhase();
+  final urls = <String>[];
+
+  @override
+  Future<FileServiceResponse> get(
+    String url, {
+    Map<String, String>? headers,
+  }) async {
+    urls.add(url);
+    if (urls.length == 1) await first.pause();
+    return _TestFileServiceResponse();
+  }
+}
+
 class _TogglePathDirectory implements Directory {
   _TogglePathDirectory(this._path, this.shouldFailPath, this.error);
 
@@ -1234,6 +1253,14 @@ void main() {
     cacheFallbackDirectory = (_) async => fallback;
     final oldA = await indexA.copy(p.join(fallback.path, '$namespaceA.db'));
     final oldB = await indexB.copy(p.join(fallback.path, '$namespaceB.db'));
+    List<File> interruptedCopies(String namespace) => [
+      for (final root in [support, fallback])
+        for (final sidecar in ['', '-journal', '-wal', '-shm'])
+          File(p.join(root.path, '$namespace.db$sidecar.123.7.tmp'))
+            ..writeAsStringSync('unfinished SQLite copy'),
+    ];
+    final copiesA = interruptedCopies(namespaceA);
+    final copiesB = interruptedCopies(namespaceB);
     resetCachePermissionProcessStateForTesting();
 
     final lifecycle = AccountCacheLifecycle();
@@ -1249,6 +1276,8 @@ void main() {
     expect(indexB.existsSync(), isTrue);
     expect(oldA.existsSync(), isFalse);
     expect(oldB.existsSync(), isTrue);
+    expect(copiesA.map((file) => file.existsSync()), everyElement(isFalse));
+    expect(copiesB.map((file) => file.existsSync()), everyElement(isTrue));
     final repositoryA = CacheObjectProvider(path: indexA.path);
     expect(await repositoryA.open(), isTrue);
     expect(await repositoryA.getAllObjects(), isEmpty);
@@ -6089,6 +6118,55 @@ void main() {
       expect(messages, contains(contains('cache getFileStream failed')));
     },
   );
+
+  test('a denied queued image leaves the next download usable', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_queued_chmod');
+    addTearDown(() => root.delete(recursive: true));
+    _mockPathProvider(root, root);
+    const account = 'https://planka.example#queued-chmod';
+    const a = 'https://planka.example/media/a.png';
+    const b = 'https://planka.example/media/b.png';
+    const c = 'https://planka.example/media/c.png';
+    final service = _SingleSlotFileService();
+    final cache = AccountImageCacheManager(fileService: service);
+    addTearDown(cache.dispose);
+    final handle = cache.forAccount(account);
+    final image = await handle.putFile(
+      b,
+      Uint8List.fromList('offline'.codeUnits),
+    );
+    await Process.run('chmod', ['644', image.path]);
+    final chmod = chmodProcess;
+    addTearDown(() => chmodProcess = chmod);
+    chmodProcess = (executable, arguments) async {
+      if (arguments.contains(image.path)) {
+        return ProcessResult(0, 1, '', 'chmod denied');
+      }
+      return chmod(executable, arguments);
+    };
+
+    Future<Object> download(String url) => handle
+        .downloadFile(url)
+        .then<Object>((info) => info, onError: (Object error) => error);
+    final first = download(a);
+    await service.first.started.future.timeout(const Duration(seconds: 5));
+    final denied = download(b);
+    // Let each admission finish before freeing the only fetch slot.
+    await handle.getFileFromMemory('barrier-b');
+    final last = download(c);
+    await handle.getFileFromMemory('barrier-c');
+    final beforeRelease = service.urls.toList();
+    service.first.release.complete();
+
+    expect(await first, isA<FileInfo>());
+    expect(await denied, isA<CacheOperationException>());
+    expect(await last, isA<FileInfo>());
+    expect(beforeRelease, [a]);
+    expect(service.urls, [a, c]);
+    expect(image.readAsStringSync(), 'offline');
+  });
 
   test('a denied image chmod preserves the offline entry for retry', () async {
     if (!Platform.isLinux) return;
