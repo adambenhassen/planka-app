@@ -338,86 +338,190 @@ Future<void> _rememberCacheSupportRoot(
 }
 
 Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
+  // Upgrades may still have the older raw-path markers under ~/.cache.
+  final registries = <({Directory directory, bool legacy})>[];
   final registry = await _cacheSupportRootRegistryDirectory(create: false);
-  if (registry == null) return const [];
+  if (registry != null) registries.add((directory: registry, legacy: false));
+  final legacyRegistry = await _legacyCacheSupportRootRegistryForPurge();
+  if (legacyRegistry != null) {
+    registries.add((directory: legacyRegistry, legacy: true));
+  }
 
   final directories = <Directory>[];
-  await for (final entry in registry.list(followLinks: false)) {
-    final name = p.basename(entry.path);
-    if (!_cacheSupportRootMarkerName.hasMatch(name)) continue;
-    if (await FileSystemEntity.type(entry.path, followLinks: false) !=
-        FileSystemEntityType.file) {
-      throw CachePermissionFailure(
-        'Cache support root marker is not a regular file at '
-        '${redactDiagnostic(entry.path)}',
-      );
+  for (final entry in registries) {
+    await for (final marker in entry.directory.list(followLinks: false)) {
+      final name = p.basename(marker.path);
+      if (!_cacheSupportRootMarkerName.hasMatch(name)) continue;
+      if (await FileSystemEntity.type(marker.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw CachePermissionFailure(
+          'Cache support root marker is not a regular file at '
+          '${redactDiagnostic(marker.path)}',
+        );
+      }
+      final markerOwnership = await _entriesOwnedByCurrentUser([marker.path]);
+      if (markerOwnership == null || !markerOwnership.contains(marker.path)) {
+        throw CachePermissionFailure(
+          'Cache support root marker ownership could not be verified at '
+          '${redactDiagnostic(marker.path)}',
+        );
+      }
+      await restrictCacheFile(marker.path);
+      final contents = await File(marker.path).readAsString();
+      final expectedHash = sha256.convert(utf8.encode(contents)).toString();
+      if (name != '$_cacheSupportRootMarkerPrefix$expectedHash') {
+        throw CachePermissionFailure(
+          'Cache support root marker contents are invalid at '
+          '${redactDiagnostic(marker.path)}',
+        );
+      }
+
+      final String source;
+      final String path;
+      if (entry.legacy) {
+        source = p.normalize(contents);
+        path = source;
+      } else {
+        final decoded = jsonDecode(contents);
+        if (decoded is! Map<String, dynamic> ||
+            decoded['source'] is! String ||
+            decoded['resolved'] is! String) {
+          throw CachePermissionFailure(
+            'Cache support root marker contents are invalid at '
+            '${redactDiagnostic(marker.path)}',
+          );
+        }
+        source = p.normalize(decoded['source'] as String);
+        path = p.normalize(decoded['resolved'] as String);
+      }
+      if (!p.isAbsolute(source) ||
+          !p.isAbsolute(path) ||
+          !_isKnownApplicationSupportRoot(source)) {
+        throw CachePermissionFailure(
+          'Cache support root marker paths are invalid at '
+          '${redactDiagnostic(marker.path)}',
+        );
+      }
+      final pathType = await FileSystemEntity.type(path, followLinks: false);
+      if (pathType == FileSystemEntityType.notFound) continue;
+      if (pathType != FileSystemEntityType.directory) {
+        throw CachePermissionFailure(
+          'Recorded cache support target is not a directory at '
+          '${redactDiagnostic(path)}',
+        );
+      }
+      final resolved = p.normalize(await _resolveLinks(path));
+      if (resolved != path) {
+        throw CachePermissionFailure(
+          'Recorded cache support root resolves to a different path at '
+          '${redactDiagnostic(path)}',
+        );
+      }
+      if (await isSharedTemporaryLocation(path) ||
+          await _directoryIsWritableByOthers(path)) {
+        throw CachePermissionFailure(
+          'Recorded cache support target is no longer private at '
+          '${redactDiagnostic(path)}',
+        );
+      }
+      final supportOwnership = await _entriesOwnedByCurrentUser([path]);
+      if (supportOwnership == null || !supportOwnership.contains(path)) {
+        throw CachePermissionFailure(
+          'Recorded cache support target ownership could not be verified at '
+          '${redactDiagnostic(path)}',
+        );
+      }
+      _ownershipCheckedCacheSupportDirectories.add(path);
+      if (!entry.legacy) _recordedCacheSupportRootPaths.add(contents);
+      directories.add(Directory(path));
     }
-    final markerOwnership = await _entriesOwnedByCurrentUser([entry.path]);
-    if (markerOwnership == null || !markerOwnership.contains(entry.path)) {
-      throw CachePermissionFailure(
-        'Cache support root marker ownership could not be verified at '
-        '${redactDiagnostic(entry.path)}',
-      );
-    }
-    await restrictCacheFile(entry.path);
-    final contents = await File(entry.path).readAsString();
-    final expectedHash = sha256.convert(utf8.encode(contents)).toString();
-    final decoded = jsonDecode(contents);
-    if (decoded is! Map<String, dynamic> ||
-        decoded['source'] is! String ||
-        decoded['resolved'] is! String ||
-        name != '$_cacheSupportRootMarkerPrefix$expectedHash') {
-      throw CachePermissionFailure(
-        'Cache support root marker contents are invalid at '
-        '${redactDiagnostic(entry.path)}',
-      );
-    }
-    final source = p.normalize(decoded['source'] as String);
-    final path = p.normalize(decoded['resolved'] as String);
-    if (!p.isAbsolute(source) ||
-        !p.isAbsolute(path) ||
-        !_isKnownApplicationSupportRoot(source)) {
-      throw CachePermissionFailure(
-        'Cache support root marker paths are invalid at '
-        '${redactDiagnostic(entry.path)}',
-      );
-    }
-    final pathType = await FileSystemEntity.type(path, followLinks: false);
-    if (pathType == FileSystemEntityType.notFound) {
-      continue;
-    }
-    if (pathType != FileSystemEntityType.directory) {
-      throw CachePermissionFailure(
-        'Recorded cache support target is not a directory at '
-        '${redactDiagnostic(path)}',
-      );
-    }
-    final resolved = p.normalize(await _resolveLinks(path));
-    if (resolved != path) {
-      throw CachePermissionFailure(
-        'Recorded cache support root resolves to a different path at '
-        '${redactDiagnostic(path)}',
-      );
-    }
-    if (await isSharedTemporaryLocation(path) ||
-        await _directoryIsWritableByOthers(path)) {
-      throw CachePermissionFailure(
-        'Recorded cache support target is no longer private at '
-        '${redactDiagnostic(path)}',
-      );
-    }
-    final supportOwnership = await _entriesOwnedByCurrentUser([path]);
-    if (supportOwnership == null || !supportOwnership.contains(path)) {
-      throw CachePermissionFailure(
-        'Recorded cache support target ownership could not be verified at '
-        '${redactDiagnostic(path)}',
-      );
-    }
-    _ownershipCheckedCacheSupportDirectories.add(path);
-    _recordedCacheSupportRootPaths.add(contents);
-    directories.add(Directory(path));
   }
   return directories;
+}
+
+Future<Directory?> _legacyCacheSupportRootRegistryForPurge() async {
+  final home = homeDirectory();
+  if (home == null || home.isEmpty) return null;
+  if (!p.isAbsolute(home)) {
+    throw CachePermissionFailure('Home directory for cache roots is relative');
+  }
+
+  final cacheRootPath = p.join(home, '.cache');
+  final registryPath = p.join(cacheRootPath, _cacheSupportRootRegistryName);
+  final registryType = await FileSystemEntity.type(
+    registryPath,
+    followLinks: false,
+  );
+  if (registryType == FileSystemEntityType.notFound) return null;
+  if (registryType != FileSystemEntityType.directory) {
+    throw CachePermissionFailure(
+      'Legacy cache root registry is not a directory at '
+      '${redactDiagnostic(registryPath)}',
+    );
+  }
+
+  final resolvedCacheRoot = p.normalize(await _resolveLinks(cacheRootPath));
+  if (await FileSystemEntity.type(resolvedCacheRoot, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    throw CachePermissionFailure(
+      'Legacy cache root is not a directory at '
+      '${redactDiagnostic(cacheRootPath)}',
+    );
+  }
+  final resolvedDataRoot = p.normalize(
+    await _resolveLinks(p.join(home, '.local', 'share')),
+  );
+  if (p.equals(
+    p.join(resolvedCacheRoot, _cacheSupportRootRegistryName),
+    p.join(resolvedDataRoot, _cacheSupportRootRegistryName),
+  )) {
+    return null;
+  }
+  if (await isSharedTemporaryLocation(cacheRootPath) ||
+      await isSharedTemporaryLocation(resolvedCacheRoot) ||
+      await _directoryIsWritableByOthers(p.dirname(cacheRootPath)) ||
+      await _directoryIsWritableByOthers(resolvedCacheRoot)) {
+    throw CachePermissionFailure(
+      'Legacy cache root is shared or writable by other users at '
+      '${redactDiagnostic(cacheRootPath)}',
+    );
+  }
+  final cacheRootOwnership = await _entriesOwnedByCurrentUser([
+    resolvedCacheRoot,
+  ]);
+  if (cacheRootOwnership == null ||
+      !cacheRootOwnership.contains(resolvedCacheRoot)) {
+    throw CachePermissionFailure(
+      'Legacy cache root ownership could not be verified at '
+      '${redactDiagnostic(cacheRootPath)}',
+    );
+  }
+
+  final resolvedRegistryPath = p.normalize(await _resolveLinks(registryPath));
+  final expectedRegistryPath = p.join(
+    resolvedCacheRoot,
+    _cacheSupportRootRegistryName,
+  );
+  if (resolvedRegistryPath != expectedRegistryPath ||
+      await isSharedTemporaryLocation(resolvedRegistryPath) ||
+      await _directoryIsWritableByOthers(resolvedRegistryPath)) {
+    throw CachePermissionFailure(
+      'Legacy cache root registry is not private at '
+      '${redactDiagnostic(registryPath)}',
+    );
+  }
+  final registryOwnership = await _entriesOwnedByCurrentUser([
+    resolvedRegistryPath,
+  ]);
+  if (registryOwnership == null ||
+      !registryOwnership.contains(resolvedRegistryPath)) {
+    throw CachePermissionFailure(
+      'Legacy cache root registry ownership could not be verified at '
+      '${redactDiagnostic(registryPath)}',
+    );
+  }
+  await restrictCacheDirectory(resolvedRegistryPath);
+  return Directory(resolvedRegistryPath);
 }
 
 bool _isKnownApplicationSupportRoot(String path) {

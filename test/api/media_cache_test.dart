@@ -2965,6 +2965,172 @@ void main() {
   );
 
   test(
+    'Linux account removal reads a legacy support registry after an XDG switch',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_legacy_support_registry');
+      addTearDown(() => root.delete(recursive: true));
+      final home = Directory(p.join(root.path, 'home'))..createSync();
+      final cacheHome = Directory(p.join(home.path, '.cache'))..createSync();
+      final firstDataHome = Directory(p.join(root.path, 'first-xdg'))
+        ..createSync();
+      final secondDataHome = Directory(p.join(root.path, 'second-xdg'))
+        ..createSync();
+      final support = Directory(
+        p.join(firstDataHome.path, 'app.planka.planka_app'),
+      );
+      var activeSupport = support;
+      final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
+      final fallback = Directory(p.join(root.path, 'fallback'));
+
+      final realPlatform = cachePlatformName;
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => firstDataHome.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => activeSupport.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      const accountA = 'https://planka.example#legacy-support-A';
+      const accountB = 'https://planka.example#legacy-support-B';
+      const imageUrlA = 'https://planka.example/media/legacy-A.png';
+      const imageUrlB = 'https://planka.example/media/legacy-B.png';
+      const boardKeyA = '$accountA-projects';
+      const boardKeyB = '$accountB-projects';
+      final imageKeyA = plankaImageCacheKey(accountA, imageUrlA);
+      final imageKeyB = plankaImageCacheKey(accountB, imageUrlB);
+      final firstLifecycle = AccountCacheLifecycle();
+      final firstEnvelopes = EnvelopeCache(lifecycle: firstLifecycle);
+      await firstEnvelopes.put(
+        boardKeyA,
+        Envelope.parse({
+          'item': {'id': 'legacy-A', 'name': 'account A'},
+        }),
+      );
+      await firstEnvelopes.put(
+        boardKeyB,
+        Envelope.parse({
+          'item': {'id': 'legacy-B', 'name': 'account B'},
+        }),
+      );
+      final firstImages = AccountImageCacheManager(
+        lifecycle: firstLifecycle,
+        fileService: _RecordingFileService(),
+      );
+      final cachedImageA = await firstImages
+          .forAccount(accountA)
+          .getSingleFile(imageUrlA, key: imageKeyA);
+      final cachedImageB = await firstImages
+          .forAccount(accountB)
+          .getSingleFile(imageUrlB, key: imageKeyB);
+      await firstImages.dispose();
+
+      File boardFile(String account, String key) => File(
+        p.join(
+          support.path,
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(account))}',
+          '${sha256.convert(utf8.encode(key))}.json',
+        ),
+      );
+      expect(boardFile(accountA, boardKeyA).existsSync(), isTrue);
+      expect(boardFile(accountB, boardKeyB).existsSync(), isTrue);
+      expect(cachedImageA.existsSync(), isTrue);
+      expect(cachedImageB.existsSync(), isTrue);
+
+      final currentRegistry = Directory(
+        p.join(home.path, '.local', 'share', '.planka-cache-support-roots'),
+      );
+      expect(currentRegistry.existsSync(), isTrue);
+      await currentRegistry.delete(recursive: true);
+      final legacyRegistry = Directory(
+        p.join(cacheHome.path, '.planka-cache-support-roots'),
+      )..createSync();
+      await Process.run('chmod', ['700', legacyRegistry.path]);
+      final recordedSupportPath = p.normalize(support.path);
+      final legacyMarker = File(
+        p.join(
+          legacyRegistry.path,
+          'root-${sha256.convert(utf8.encode(recordedSupportPath))}',
+        ),
+      );
+      legacyMarker.writeAsStringSync(recordedSupportPath);
+      await Process.run('chmod', ['600', legacyMarker.path]);
+
+      linuxXdgDataHomePath = () => secondDataHome.path;
+      activeSupport = Directory(
+        p.join(secondDataHome.path, 'app.planka.planka_app'),
+      );
+      resetCachePermissionProcessStateForTesting();
+      expect((await prepareCacheSupportDirectory()).path, activeSupport.path);
+
+      await EnvelopeCache(lifecycle: AccountCacheLifecycle()).purgeAccount(
+        accountA,
+      );
+      final removingImages = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      await removingImages.purgeAccount(accountA);
+      await removingImages.dispose();
+
+      expect(boardFile(accountA, boardKeyA).existsSync(), isFalse);
+      expect(boardFile(accountB, boardKeyB).existsSync(), isTrue);
+      expect(cachedImageA.existsSync(), isFalse);
+      expect(cachedImageB.existsSync(), isTrue);
+
+      resetCachePermissionProcessStateForTesting();
+      linuxXdgDataHomePath = () => firstDataHome.path;
+      activeSupport = support;
+      final restoredEnvelopes = EnvelopeCache(
+        lifecycle: AccountCacheLifecycle(),
+      );
+      expect(await restoredEnvelopes.get(boardKeyA), isNull);
+      expect(
+        (await restoredEnvelopes.get(boardKeyB))?.item['name'],
+        'account B',
+      );
+      final restoredImages = AccountImageCacheManager(
+        lifecycle: AccountCacheLifecycle(),
+        fileService: _RecordingFileService(),
+      );
+      expect(
+        await restoredImages
+            .forAccount(accountA)
+            .getFileFromCache(imageKeyA, ignoreMemCache: true),
+        isNull,
+      );
+      final restoredImageB = await restoredImages
+          .forAccount(accountB)
+          .getFileFromCache(imageKeyB, ignoreMemCache: true);
+      expect(restoredImageB, isNotNull);
+      expect(await restoredImageB!.file.readAsString(), 'media');
+      await restoredImages.dispose();
+    },
+  );
+
+  test(
     'Linux account removal purges both caches when HOME is unset',
     () async {
       if (!Platform.isLinux) return;
