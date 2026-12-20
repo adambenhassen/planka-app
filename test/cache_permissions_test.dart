@@ -2302,6 +2302,16 @@ void main() {
       for (final name in siblings) {
         File(p.join(firstSupport.path, name)).writeAsStringSync('old index');
       }
+      final sourceIndex = File(p.join(firstSupport.path, index));
+      final copiedIndex = File(p.join(fallback.path, index));
+      final realDelete = legacySharedCacheEntryDelete;
+      addTearDown(() => legacySharedCacheEntryDelete = realDelete);
+      legacySharedCacheEntryDelete = (path) async {
+        if (path == sourceIndex.path) {
+          throw FileSystemException('source index busy', path);
+        }
+        await realDelete(path);
+      };
       resetCachePermissionProcessStateForTesting();
       await expectOffline(accountA);
       await cacheAccount(accountB);
@@ -2312,7 +2322,12 @@ void main() {
       activeSupport = Directory(
         p.join(secondDataHome.path, 'app.planka.planka_app'),
       );
+      legacySharedCacheEntryDelete = realDelete;
       resetCachePermissionProcessStateForTesting();
+      // The provider and the prepared location can name the same registry.
+      final alias = Link(p.join(home.path, 'fallback-link'))
+        ..createSync(fallback.path);
+      cacheFallbackDirectory = (_) async => Directory(alias.path);
       expect((await prepareCacheSupportDirectory()).path, fallback.path);
       await expectOffline(accountB);
       await purgeAccount(accountB);
@@ -2323,6 +2338,21 @@ void main() {
         isNull,
       );
       await expectOffline(accountA);
+      expect(sourceIndex.existsSync(), isTrue);
+      expect(copiedIndex.existsSync(), isTrue);
+      final pending = Directory(
+        p.join(fallback.path, '.planka-pending-cache-moves'),
+      );
+      final record = pending.listSync().whereType<File>().single;
+      expect(_mode(pending.path), 0x1C0);
+      expect(_mode(record.path), 0x180);
+      final contents = record.readAsStringSync();
+      record.writeAsStringSync('$contents ');
+      await expectLater(
+        cacheSupportDirectoriesForPurge(),
+        throwsA(isA<CachePermissionFailure>()),
+      );
+      record.writeAsStringSync(contents);
       for (final name in siblings) {
         expect(File(p.join(firstSupport.path, name)).existsSync(), isFalse);
         final migrated = File(p.join(fallback.path, name));
@@ -2330,6 +2360,7 @@ void main() {
         expect(_mode(migrated.path), 0x180);
       }
       await purgeAccount(accountA);
+      expect(record.existsSync(), isFalse);
       for (final base in [firstSupport, activeSupport, fallback]) {
         for (final name in siblings) {
           final file = File(p.join(base.path, name));

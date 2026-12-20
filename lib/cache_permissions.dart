@@ -206,6 +206,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
       resolvedSupport,
       resolvedFallback,
       moveIndexSiblings: true,
+      unregisteredSupport: supportIsShared ? null : support,
     );
   });
 }
@@ -250,6 +251,7 @@ Future<bool> _hasBoardOrImageCacheEntries(Directory directory) async {
 const _linuxApplicationId = 'app.planka.planka_app';
 const _sharedSupportMigrationMarker = '.shared-support-migration-complete';
 const _cacheSupportRootRegistryName = '.planka-cache-support-roots';
+const _pendingMovesName = '.planka-pending-cache-moves';
 const _cacheSupportRootMarkerPrefix = 'root-';
 final _cacheSupportRootMarkerName = RegExp(
   '^$_cacheSupportRootMarkerPrefix[0-9a-f]{64}\$',
@@ -317,38 +319,7 @@ Future<bool> _rememberCacheSupportRoot(
         'Cache support root registry is unavailable',
       );
     }
-    final marker = File(
-      p.join(
-        registry.path,
-        '$_cacheSupportRootMarkerPrefix${sha256.convert(utf8.encode(contents))}',
-      ),
-    );
-    final markerType = await FileSystemEntity.type(
-      marker.path,
-      followLinks: false,
-    );
-    if (markerType != FileSystemEntityType.notFound &&
-        markerType != FileSystemEntityType.file) {
-      throw CachePermissionFailure(
-        'Cache support root marker has an unexpected type at '
-        '${redactDiagnostic(marker.path)}',
-      );
-    }
-    if (markerType == FileSystemEntityType.file) {
-      final ownership = await _entriesOwnedByCurrentUser([marker.path]);
-      if (ownership == null || !ownership.contains(marker.path)) {
-        throw CachePermissionFailure(
-          'Cache support root marker ownership could not be verified at '
-          '${redactDiagnostic(marker.path)}',
-        );
-      }
-      await restrictCacheFile(marker.path);
-      if (await marker.readAsString() == contents) {
-        _recordedCacheSupportRootPaths.add(contents);
-        return true;
-      }
-    }
-    await writeCacheFile(marker, contents);
+    await _writeSupportRootRecord(registry, contents);
     _recordedCacheSupportRootPaths.add(contents);
     return true;
   } on Object catch (error, stackTrace) {
@@ -362,6 +333,41 @@ Future<bool> _rememberCacheSupportRoot(
   }
 }
 
+Future<File> _writeSupportRootRecord(Directory registry, String contents) async {
+  final marker = File(
+    p.join(
+      registry.path,
+      '$_cacheSupportRootMarkerPrefix${sha256.convert(utf8.encode(contents))}',
+    ),
+  );
+  final markerType = await FileSystemEntity.type(
+    marker.path,
+    followLinks: false,
+  );
+  if (markerType != FileSystemEntityType.notFound &&
+      markerType != FileSystemEntityType.file) {
+    throw CachePermissionFailure(
+      'Cache support root marker has an unexpected type at '
+      '${redactDiagnostic(marker.path)}',
+    );
+  }
+  if (markerType == FileSystemEntityType.file) {
+    final ownership = await _entriesOwnedByCurrentUser([marker.path]);
+    if (ownership == null || !ownership.contains(marker.path)) {
+      throw CachePermissionFailure(
+        'Cache support root marker ownership could not be verified at '
+        '${redactDiagnostic(marker.path)}',
+      );
+    }
+    await restrictCacheFile(marker.path);
+    if (await marker.readAsString() == contents) {
+      return marker;
+    }
+  }
+  await writeCacheFile(marker, contents);
+  return marker;
+}
+
 typedef _SupportRootRecord = ({
   File marker,
   String contents,
@@ -369,14 +375,20 @@ typedef _SupportRootRecord = ({
   bool legacy,
 });
 
-Stream<_SupportRootRecord> _cacheSupportRootRecords() async* {
+Stream<_SupportRootRecord> _cacheSupportRootRecords({
+  Directory? pendingRegistry,
+}) async* {
   // Upgrades may still have the older raw-path markers under ~/.cache.
   final registries = <({Directory directory, bool legacy})>[];
-  final registry = await _cacheSupportRootRegistryDirectory(create: false);
-  if (registry != null) registries.add((directory: registry, legacy: false));
-  final legacyRegistry = await _legacyCacheSupportRootRegistryForPurge();
-  if (legacyRegistry != null) {
-    registries.add((directory: legacyRegistry, legacy: true));
+  if (pendingRegistry != null) {
+    registries.add((directory: pendingRegistry, legacy: false));
+  } else {
+    final registry = await _cacheSupportRootRegistryDirectory(create: false);
+    if (registry != null) registries.add((directory: registry, legacy: false));
+    final legacyRegistry = await _legacyCacheSupportRootRegistryForPurge();
+    if (legacyRegistry != null) {
+      registries.add((directory: legacyRegistry, legacy: true));
+    }
   }
 
   for (final entry in registries) {
@@ -467,11 +479,17 @@ Future<void> _retireMigratedSupportRoot(Directory source) async {
   }
 }
 
-Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
+Future<List<Directory>> _recordedCacheSupportRootsForPurge({
+  Directory? pendingRegistry,
+  required List<_SupportRootRecord> pending,
+}) async {
   final directories = <Directory>[];
-  await for (final record in _cacheSupportRootRecords()) {
+  await for (final record in _cacheSupportRootRecords(
+    pendingRegistry: pendingRegistry,
+  )) {
     final path = record.path;
     final pathType = await FileSystemEntity.type(path, followLinks: false);
+    if (pendingRegistry != null) pending.add(record);
     if (pathType == FileSystemEntityType.notFound) continue;
     if (pathType != FileSystemEntityType.directory) {
       throw CachePermissionFailure(
@@ -501,7 +519,9 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
       );
     }
     _ownershipCheckedCacheSupportDirectories.add(path);
-    if (!record.legacy) _recordedCacheSupportRootPaths.add(record.contents);
+    if (pendingRegistry == null && !record.legacy) {
+      _recordedCacheSupportRootPaths.add(record.contents);
+    }
     directories.add(Directory(path));
   }
   return directories;
@@ -613,6 +633,18 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
   final dataRoot = Directory(
     await _resolveLinks(p.join(resolvedHome, '.local', 'share')),
   );
+  return _validatedRootRegistry(
+    dataRoot,
+    _cacheSupportRootRegistryName,
+    create: create,
+  );
+}
+
+Future<Directory?> _validatedRootRegistry(
+  Directory dataRoot,
+  String name, {
+  required bool create,
+}) async {
   var dataRootType = await FileSystemEntity.type(
     dataRoot.path,
     followLinks: false,
@@ -639,7 +671,7 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
   }
   if (!create &&
       await FileSystemEntity.type(
-            p.join(dataRoot.path, _cacheSupportRootRegistryName),
+            p.join(dataRoot.path, name),
             followLinks: false,
           ) ==
           FileSystemEntityType.notFound) {
@@ -661,9 +693,7 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
     );
   }
 
-  final registry = Directory(
-    p.join(dataRoot.path, _cacheSupportRootRegistryName),
-  );
+  final registry = Directory(p.join(dataRoot.path, name));
   var registryType = await FileSystemEntity.type(
     registry.path,
     followLinks: false,
@@ -1191,7 +1221,14 @@ File cacheBucketPreparationMarker(Directory bucket) => File(
 /// Resolves locations account removal must inspect without preparing them.
 /// Fallbacks are only validated when they exist, since purge has nothing to
 /// access there otherwise.
-Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
+Future<List<Directory>> cacheSupportDirectoriesForPurge() async =>
+    (await cacheSupportPurgeLocations()).directories;
+
+/// Linux media purge runs after board purge in the mutation queue. Only
+/// retire pending moves once all accounts' data has left the source.
+Future<({List<Directory> directories, Future<void> Function() retireEmptyMoves})>
+cacheSupportPurgeLocations() async {
+  final pending = <_SupportRootRecord>[];
   final support = await _applicationSupportDirectoryWithoutSharedCreation();
   final resolvedSupport = Directory(await _resolveLinks(support.path));
   final supportIsShared =
@@ -1211,7 +1248,9 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
     directories.add(directory);
   }
   if (cachePlatformName() == 'linux') {
-    directories.addAll(await _recordedCacheSupportRootsForPurge());
+    directories.addAll(
+      await _recordedCacheSupportRootsForPurge(pending: pending),
+    );
   }
   final fallbacks = <String>{
     ..._privateCacheSupportDirectories,
@@ -1219,12 +1258,33 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
         (homeDirectory()?.isNotEmpty ?? false))
       (await cacheFallbackDirectory(_linuxApplicationId)).path,
   };
+  final seenFallbacks = <String>{};
   for (final fallback in fallbacks) {
     if (await FileSystemEntity.type(fallback, followLinks: false) ==
         FileSystemEntityType.notFound) {
       continue;
     }
     final resolvedFallback = Directory(await _resolveLinks(fallback));
+    if (!seenFallbacks.add(resolvedFallback.path)) continue;
+    if (cachePlatformName() == 'linux' &&
+        await FileSystemEntity.type(
+          p.join(resolvedFallback.path, _pendingMovesName),
+          followLinks: false,
+        ) != FileSystemEntityType.notFound) {
+      final registry = await _validatedRootRegistry(
+        await _validatePrivateCacheSupportDirectory(resolvedFallback),
+        _pendingMovesName,
+        create: false,
+      );
+      if (registry != null) {
+        directories.addAll(
+          await _recordedCacheSupportRootsForPurge(
+            pendingRegistry: registry,
+            pending: pending,
+          ),
+        );
+      }
+    }
     if (await _isSharedOrWritableCacheDirectory(resolvedFallback.path)) {
       // Purge is read-only with respect to location preparation. Inspect an
       // existing unsafe fallback as shared storage and let the ownership checks
@@ -1237,9 +1297,21 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   }
 
   final seen = <String>{};
-  return directories
-      .where((directory) => seen.add(p.normalize(directory.path)))
-      .toList();
+  return (
+    directories: directories
+        .where((directory) => seen.add(p.normalize(directory.path)))
+        .toList(),
+    retireEmptyMoves: () async {
+      for (final record in pending) {
+        final source = Directory(record.path);
+        if (await FileSystemEntity.type(source.path, followLinks: false) ==
+                FileSystemEntityType.notFound ||
+            !await _hasBoardOrImageCacheEntries(source)) {
+          await record.marker.delete();
+        }
+      }
+    },
+  );
 }
 
 /// Existing XDG default paths may hold cache data from before XDG_DATA_HOME
@@ -1737,6 +1809,7 @@ Future<void> _migrateSharedSupportOnce(
   Directory from,
   Directory to, {
   required bool moveIndexSiblings,
+  Directory? unregisteredSupport,
 }) {
   final key = '$moveIndexSiblings\u0000${from.path}\u0000${to.path}';
   final existing = _sharedSupportMigrations[key];
@@ -1746,6 +1819,26 @@ Future<void> _migrateSharedSupportOnce(
     'shared-support-migration',
     () async {
       try {
+        // Record the source before moving anything. A restart can change XDG
+        // even between the last successful copy and its source deletion.
+        File? pendingMove;
+        if (unregisteredSupport != null &&
+            !p.equals(from.path, to.path) &&
+            await from.exists()) {
+          await _createRestrictedDirectory(to.path);
+          final registry = await _validatedRootRegistry(
+            to,
+            _pendingMovesName,
+            create: true,
+          );
+          pendingMove = await _writeSupportRootRecord(
+            registry!,
+            jsonEncode({
+              'source': p.normalize(unregisteredSupport.path),
+              'resolved': p.normalize(from.path),
+            }),
+          );
+        }
         await _removeSharedSupportMigrationMarker(to);
         final result = await _migrateSharedSupport(
           from,
@@ -1787,6 +1880,7 @@ Future<void> _migrateSharedSupportOnce(
         }
         await _writeSharedSupportMigrationMarker(to, from);
         try {
+          await pendingMove?.delete();
           await _retireMigratedSupportRoot(from);
         } catch (error, stackTrace) {
           // A registry failure must not block the migrated offline cache.

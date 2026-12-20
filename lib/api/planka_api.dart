@@ -885,8 +885,8 @@ class AccountImageCacheManager {
     Future<void> purgeLinuxNamespace() async {
       try {
         final namespace = _plankaImageCacheNamespace(accountId);
-        final directories = await cacheSupportDirectoriesForPurge();
-        for (final directory in directories) {
+        final locations = await cacheSupportPurgeLocations();
+        for (final directory in locations.directories) {
           final namespacePath = p.join(directory.path, namespace);
           for (final target in [
             namespacePath,
@@ -960,6 +960,7 @@ class AccountImageCacheManager {
             }
           }
         }
+        if (firstFailure == null) await locations.retireEmptyMoves();
       } catch (error, stackTrace) {
         logCacheFailure(
           'legacy image cache locations could not be resolved',
@@ -1288,8 +1289,8 @@ CacheInfoRepository Function(String index) indexStoreFactory = (index) {
 };
 
 @visibleForTesting
-Future<String> Function(File file) cacheIndexReadAsString = (file) =>
-    file.readAsString();
+Future<List<int>> Function(File file) cacheIndexReadBytes = (file) =>
+    file.readAsBytes();
 
 final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _OwnerOnlyJsonCacheInfoRepository(this._file);
@@ -1361,13 +1362,13 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
       _nextId = 1;
       return;
     }
-    final contents = await cacheIndexReadAsString(_file);
+    final bytes = await cacheIndexReadBytes(_file);
     final loadedObjects = <String, CacheObject>{};
     final loadedJson = <int, Map<String, dynamic>>{};
     var nextId = 1;
     final dynamic decoded;
     try {
-      decoded = jsonDecode(contents);
+      decoded = jsonDecode(utf8.decode(bytes));
       if (decoded is! List<dynamic>) {
         throw const FormatException('Cache index is not a JSON list');
       }
@@ -1467,27 +1468,22 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   Future<CacheObject?> get(String key) async => _cacheObjects[key];
 
   @override
-  Future<int> delete(int id) async {
-    CacheObject? target;
-    for (final object in _cacheObjects.values) {
-      if (object.id == id) {
-        target = object;
-        break;
-      }
-    }
-    if (target == null) return 0;
-    _cacheObjects.remove(target.key);
-    _jsonCache.remove(id);
-    _scheduleSave();
-    return 1;
-  }
+  Future<int> delete(int id) => deleteAll([id]);
 
   @override
   Future<int> deleteAll(Iterable<int> ids) async {
     var deleted = 0;
     for (final id in ids) {
-      deleted += await delete(id);
+      final row = _jsonCache[id];
+      if (row == null) continue;
+      // Older rows without an explicit key use the URL as CacheObject.key.
+      final key = row[CacheObject.columnKey] ?? row[CacheObject.columnUrl];
+      if (_cacheObjects[key]?.id != id) continue;
+      _cacheObjects.remove(key);
+      _jsonCache.remove(id);
+      deleted++;
     }
+    if (deleted > 0) _scheduleSave();
     return deleted;
   }
 

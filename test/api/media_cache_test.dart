@@ -1236,7 +1236,10 @@ void main() {
     final oldB = await indexB.copy(p.join(fallback.path, '$namespaceB.db'));
     resetCachePermissionProcessStateForTesting();
 
+    final lifecycle = AccountCacheLifecycle();
+    await EnvelopeCache(lifecycle: lifecycle).purgeAccount(accountA);
     final purge = AccountImageCacheManager(
+      lifecycle: lifecycle,
       fileService: _RecordingFileService(),
     );
     await purge.purgeAccount(accountA);
@@ -1832,6 +1835,29 @@ void main() {
     debugPrint(
       '100 image writes after warmup: ${stopwatch.elapsedMilliseconds} ms; '
       '$chmodCalls chmod subprocess calls',
+    );
+
+    final eviction = ownerOnlyCacheInfoRepositoryForTesting(namespaceName);
+    expect(await eviction.open(), isTrue);
+    final ids = List.generate(seededIndexEntries, (i) => seededIndexEntries - i);
+    var saveTimers = 0;
+    final removed = await runZoned(
+      () => eviction.deleteAll([...ids, ids.first, -1]),
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          saveTimers++;
+          return parent.createTimer(zone, duration, callback);
+        },
+      ),
+    );
+    expect(removed, seededIndexEntries);
+    expect(await eviction.getAllObjects(), hasLength(101));
+    await eviction.close();
+    expect(saveTimers, 1);
+    final remaining = jsonDecode(indexFile.readAsStringSync()) as List<dynamic>;
+    expect(
+      remaining.map((row) => row['_id']),
+      orderedEquals(List.generate(101, (i) => seededIndexEntries + i + 1)),
     );
   });
 
@@ -2659,15 +2685,15 @@ void main() {
 
     test('finishes before media purge after a failed open', () async {
       if (!Platform.isLinux) return;
-      final realRead = cacheIndexReadAsString;
-      addTearDown(() => cacheIndexReadAsString = realRead);
-      cacheIndexReadAsString = (_) async => throw FileSystemException('open');
+      final realRead = cacheIndexReadBytes;
+      addTearDown(() => cacheIndexReadBytes = realRead);
+      cacheIndexReadBytes = (_) async => throw FileSystemException('open');
       final live = images.forAccount(account);
       await expectLater(
         live.getFileFromCache(key, ignoreMemCache: true),
         throwsA(isA<CacheOperationException>()),
       );
-      cacheIndexReadAsString = realRead;
+      cacheIndexReadBytes = realRead;
       await target.delete();
       final opened = Completer<void>();
       final release = Completer<void>();
@@ -4847,16 +4873,16 @@ void main() {
       final originalIndex = index.readAsStringSync();
       expect(jsonDecode(originalIndex), hasLength(1));
 
-      final realRead = cacheIndexReadAsString;
-      addTearDown(() => cacheIndexReadAsString = realRead);
+      final realRead = cacheIndexReadBytes;
+      addTearDown(() => cacheIndexReadBytes = realRead);
       var reads = 0;
       var failReads = true;
-      cacheIndexReadAsString = (file) async {
+      cacheIndexReadBytes = (file) async {
         reads++;
         if (failReads) {
           throw FileSystemException('temporary index read failure', file.path);
         }
-        return file.readAsString();
+        return realRead(file);
       };
 
       final repository = ownerOnlyCacheInfoRepositoryForTesting(namespace);
@@ -4877,6 +4903,40 @@ void main() {
       expect(reads, greaterThanOrEqualTo(2));
     },
   );
+
+  test('invalid UTF-8 in a Linux index allows a download and cold hit', () async {
+    if (!Platform.isLinux) return;
+    final root = await createCacheTestRoot('media_index_invalid_utf8');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    _mockPathProvider(support, root);
+    const account = 'https://planka.example#index-utf8';
+    const url = 'https://planka.example/media/utf8.png';
+    final key = plankaImageCacheKey(account, url);
+    final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+    final index = File(p.join(support.path, '$namespace.json'))
+      ..writeAsBytesSync([0xff]);
+    final service = _RecordingFileService();
+    final cache = AccountImageCacheManager(fileService: service);
+    final fetched = await cache.forAccount(account).getSingleFile(url, key: key);
+    await cache.dispose();
+    expect(service.requests, 1);
+    final archived = support.listSync().whereType<File>().singleWhere(
+      (file) => file.path.startsWith('${index.path}.corrupt-'),
+    );
+    expect(archived.readAsBytesSync(), [0xff]);
+    expect(archived.statSync().mode & 0x1FF, 0x180);
+
+    final cold = AccountImageCacheManager(fileService: service);
+    final hit = await cold.forAccount(account).getFileFromCache(
+      key,
+      ignoreMemCache: true,
+    );
+    expect(hit?.file.path, fetched.path);
+    expect(await hit?.file.readAsString(), 'media');
+    expect(service.requests, 1);
+    await cold.dispose();
+  });
 
   test('malformed Linux index diagnostics redact cache contents', () async {
     if (!Platform.isLinux) return;

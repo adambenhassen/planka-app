@@ -551,7 +551,7 @@ class EnvelopeCache {
     Directory? directory;
     var legacyPurgeSucceeded = false;
     final purgeWithoutPreparingDirectory =
-        _override == null && cachePlatformName() == 'linux';
+        _override == null && cachePermissionsApply;
 
     void recordFailure(String message, Object error, StackTrace stackTrace) {
       logCacheFailure(message, error: error, stackTrace: stackTrace);
