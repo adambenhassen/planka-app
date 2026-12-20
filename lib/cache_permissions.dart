@@ -7,12 +7,46 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'cache_log.dart';
 import 'cache_purge.dart';
 import 'security_redaction.dart';
+
+final class ParsedCacheIndexEntry {
+  const ParsedCacheIndexEntry(this.json, this.cacheObject);
+
+  final Map<String, dynamic> json;
+  final CacheObject cacheObject;
+}
+
+/// Parses valid rows from a cache index and logs malformed rows individually.
+List<ParsedCacheIndexEntry> parseCacheIndexEntries(List<dynamic> entries) {
+  final parsed = <ParsedCacheIndexEntry>[];
+  for (var position = 0; position < entries.length; position++) {
+    try {
+      final element = entries[position];
+      if (element is! Map<String, dynamic>) {
+        throw const FormatException('Cache index entry is not an object');
+      }
+      final json = Map<String, dynamic>.from(element);
+      final cacheObject = CacheObject.fromMap(json);
+      if (cacheObject.id == null) {
+        throw const FormatException('Cache index entry has no id');
+      }
+      parsed.add(ParsedCacheIndexEntry(json, cacheObject));
+    } on Object catch (error, stackTrace) {
+      logCacheFailure(
+        'cache index entry $position could not be parsed',
+        error: redactDiagnostic(error),
+        stackTrace: stackTrace,
+      );
+    }
+  }
+  return parsed;
+}
 
 /// Owner-only permissions for the board and image caches.
 ///
@@ -87,6 +121,11 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   final supportTargetIsShared = await _isSharedOrWritableCacheDirectory(
     resolvedSupport.path,
   );
+  if (cachePlatformName() == 'linux' &&
+      !supportOriginIsShared &&
+      !supportTargetIsShared) {
+    await _rememberCacheSupportRoot(resolvedSupport);
+  }
   if (!supportOriginIsShared && !supportTargetIsShared) {
     // Keep using a private fallback from an earlier launch. If the XDG data
     // home has since become private, switching to its empty support directory
@@ -177,6 +216,11 @@ Future<bool> _fallbackHasBoardOrImageCacheEntries(Directory directory) async {
 
 const _linuxApplicationId = 'app.planka.planka_app';
 const _sharedSupportMigrationMarker = '.shared-support-migration-complete';
+const _cacheSupportRootRegistryName = '.planka-cache-support-roots';
+const _cacheSupportRootMarkerPrefix = 'root-';
+final _cacheSupportRootMarkerName = RegExp(
+  '^$_cacheSupportRootMarkerPrefix[0-9a-f]{64}$',
+);
 
 /// The data home path used by path_provider_linux. Tests replace this to model
 /// XDG_DATA_HOME without changing the process environment.
@@ -208,6 +252,192 @@ Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
     if (await Directory(candidate).exists()) return Directory(candidate);
   }
   return Directory(candidates.first);
+}
+
+Future<void> _rememberCacheSupportRoot(Directory support) async {
+  try {
+    final path = p.normalize(await _resolveLinks(support.path));
+    if (!p.isAbsolute(path) || !_isKnownApplicationSupportRoot(path)) return;
+    if (_recordedCacheSupportRootPaths.contains(path)) return;
+    final registry = await _cacheSupportRootRegistryDirectory(create: true);
+    if (registry == null) return;
+    final marker = File(
+      p.join(
+        registry.path,
+        '$_cacheSupportRootMarkerPrefix${sha256.convert(utf8.encode(path))}',
+      ),
+    );
+    final markerType = await FileSystemEntity.type(
+      marker.path,
+      followLinks: false,
+    );
+    if (markerType != FileSystemEntityType.notFound &&
+        markerType != FileSystemEntityType.file) {
+      throw CachePermissionFailure(
+        'Cache support root marker has an unexpected type at '
+        '${redactDiagnostic(marker.path)}',
+      );
+    }
+    if (markerType == FileSystemEntityType.file) {
+      final ownership = await _entriesOwnedByCurrentUser([marker.path]);
+      if (ownership == null || !ownership.contains(marker.path)) {
+        throw CachePermissionFailure(
+          'Cache support root marker ownership could not be verified at '
+          '${redactDiagnostic(marker.path)}',
+        );
+      }
+      await restrictCacheFile(marker.path);
+      if (await marker.readAsString() == path) {
+        _recordedCacheSupportRootPaths.add(path);
+        return;
+      }
+    }
+    await writeCacheFile(marker, path);
+    _recordedCacheSupportRootPaths.add(path);
+  } catch (error, stackTrace) {
+    logCacheFailure(
+      'cache support root could not be recorded '
+      'path=${redactDiagnostic(support.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
+  final registry = await _cacheSupportRootRegistryDirectory(create: false);
+  if (registry == null) return const [];
+
+  final directories = <Directory>[];
+  await for (final entry in registry.list(followLinks: false)) {
+    final name = p.basename(entry.path);
+    if (!_cacheSupportRootMarkerName.hasMatch(name)) continue;
+    if (await FileSystemEntity.type(entry.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw CachePermissionFailure(
+        'Cache support root marker is not a regular file at '
+        '${redactDiagnostic(entry.path)}',
+      );
+    }
+    final markerOwnership = await _entriesOwnedByCurrentUser([entry.path]);
+    if (markerOwnership == null || !markerOwnership.contains(entry.path)) {
+      throw CachePermissionFailure(
+        'Cache support root marker ownership could not be verified at '
+        '${redactDiagnostic(entry.path)}',
+      );
+    }
+    await restrictCacheFile(entry.path);
+    final path = p.normalize(await File(entry.path).readAsString());
+    final expectedHash = sha256.convert(utf8.encode(path)).toString();
+    if (!p.isAbsolute(path) ||
+        !_isKnownApplicationSupportRoot(path) ||
+        name != '$_cacheSupportRootMarkerPrefix$expectedHash') {
+      throw CachePermissionFailure(
+        'Cache support root marker contents are invalid at '
+        '${redactDiagnostic(entry.path)}',
+      );
+    }
+    if (await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      continue;
+    }
+    final resolved = p.normalize(await _resolveLinks(path));
+    if (resolved != path) {
+      throw CachePermissionFailure(
+        'Recorded cache support root resolves to a different path at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    _ownershipCheckedCacheSupportDirectories.add(path);
+    directories.add(Directory(path));
+  }
+  return directories;
+}
+
+bool _isKnownApplicationSupportRoot(String path) {
+  final appNames = <String>{_linuxApplicationId};
+  final executableName = p.basenameWithoutExtension(
+    Platform.resolvedExecutable,
+  );
+  if (executableName.isNotEmpty) appNames.add(executableName);
+  return appNames.contains(p.basename(path));
+}
+
+Future<Directory?> _cacheSupportRootRegistryDirectory({
+  required bool create,
+}) async {
+  final home = homeDirectory();
+  if (home == null || home.isEmpty) return null;
+  if (!p.isAbsolute(home)) {
+    throw CachePermissionFailure('Home directory for cache roots is relative');
+  }
+  final resolvedHome = await _resolveLinks(home);
+  final cacheRoot = Directory(p.join(resolvedHome, '.cache'));
+  var cacheRootType = await FileSystemEntity.type(
+    cacheRoot.path,
+    followLinks: false,
+  );
+  if (cacheRootType == FileSystemEntityType.notFound) {
+    if (!create) return null;
+    await cacheRoot.create(recursive: true);
+    await restrictCacheDirectory(cacheRoot.path);
+    cacheRootType = await FileSystemEntity.type(
+      cacheRoot.path,
+      followLinks: false,
+    );
+  }
+  if (cacheRootType != FileSystemEntityType.directory) {
+    throw CachePermissionFailure(
+      'Cache root parent is not a directory at '
+      '${redactDiagnostic(cacheRoot.path)}',
+    );
+  }
+  final cacheRootOwnership = await _entriesOwnedByCurrentUser([cacheRoot.path]);
+  if (cacheRootOwnership == null ||
+      !cacheRootOwnership.contains(cacheRoot.path)) {
+    throw CachePermissionFailure(
+      'Cache root parent ownership could not be verified at '
+      '${redactDiagnostic(cacheRoot.path)}',
+    );
+  }
+
+  final registry = Directory(
+    p.join(cacheRoot.path, _cacheSupportRootRegistryName),
+  );
+  var registryType = await FileSystemEntity.type(
+    registry.path,
+    followLinks: false,
+  );
+  if (registryType == FileSystemEntityType.notFound) {
+    if (!create) return null;
+    await registry.create();
+    await restrictCacheDirectory(registry.path);
+    registryType = await FileSystemEntity.type(
+      registry.path,
+      followLinks: false,
+    );
+  }
+  if (registryType != FileSystemEntityType.directory) {
+    throw CachePermissionFailure(
+      'Cache root registry is not a directory at '
+      '${redactDiagnostic(registry.path)}',
+    );
+  }
+  if (await _directoryIsWritableByOthers(registry.path)) {
+    throw CachePermissionFailure(
+      'Cache root registry is writable by other users at '
+      '${redactDiagnostic(registry.path)}',
+    );
+  }
+  final registryOwnership = await _entriesOwnedByCurrentUser([registry.path]);
+  if (registryOwnership == null || !registryOwnership.contains(registry.path)) {
+    throw CachePermissionFailure(
+      'Cache root registry ownership could not be verified at '
+      '${redactDiagnostic(registry.path)}',
+    );
+  }
+  await restrictCacheDirectory(registry.path);
+  return registry;
 }
 
 /// The prepared application support directory every cache lives under.
@@ -277,6 +507,21 @@ Future<void> prepareDesktopCachePermissionsAtLaunch() async {
         stackTrace: stackTrace,
       );
     }
+    try {
+      locations.addAll(
+        (await _existingDefaultLinuxApplicationSupportDirectories()).map(
+          (directory) => directory.path,
+        ),
+      );
+    } catch (error, stackTrace) {
+      logCacheFailure(
+        'default application support cache locations could not be resolved '
+        'at startup',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+    final sweptLocations = <String>{};
     for (final path in locations) {
       try {
         if (await FileSystemEntity.type(path, followLinks: false) ==
@@ -284,6 +529,7 @@ Future<void> prepareDesktopCachePermissionsAtLaunch() async {
           continue;
         }
         final resolvedPath = await _resolveLinks(path);
+        if (!sweptLocations.add(p.normalize(resolvedPath))) continue;
         if (preparedSupport != null &&
             p.equals(
               p.normalize(resolvedPath),
@@ -684,6 +930,9 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
     _ownershipCheckedCacheSupportDirectories.add(directory.path);
     directories.add(directory);
   }
+  if (cachePlatformName() == 'linux') {
+    directories.addAll(await _recordedCacheSupportRootsForPurge());
+  }
   final fallbacks = <String>{
     ..._privateCacheSupportDirectories,
     if (cachePlatformName() == 'linux' &&
@@ -803,6 +1052,7 @@ List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
 
 final _ownershipCheckedCacheSupportDirectories = <String>{};
 final _privateCacheSupportDirectories = <String>{};
+final _recordedCacheSupportRootPaths = <String>{};
 final _privatePrimaryGroupChecks = <String, Future<bool>>{};
 final _cacheTreeSweepOperations = <String, Future<void>>{};
 final _completedCacheTreeSweeps = <String>{};
@@ -811,6 +1061,7 @@ final _completedCacheTreeSweeps = <String>{};
 void resetCachePermissionProcessStateForTesting() {
   _ownershipCheckedCacheSupportDirectories.clear();
   _privateCacheSupportDirectories.clear();
+  _recordedCacheSupportRootPaths.clear();
   _privatePrimaryGroupChecks.clear();
   _sharedSupportMigrations.clear();
   _cacheTreeSweepOperations.clear();
@@ -1718,13 +1969,11 @@ Future<bool> _reconcileSharedImageIndexes(File source, File target) async {
   }
 
   final entriesByKey = <String, Map<String, dynamic>>{};
-  for (final entry in [...sourceEntries, ...targetEntries]) {
-    if (entry is! Map<String, dynamic>) return false;
-    final key = entry['key'];
-    if (key is! String || key.isEmpty || entry['_id'] is! int) {
-      return false;
-    }
-    entriesByKey[key] = Map<String, dynamic>.from(entry);
+  for (final entry in [
+    ...parseCacheIndexEntries(sourceEntries),
+    ...parseCacheIndexEntries(targetEntries),
+  ]) {
+    entriesByKey[entry.cacheObject.key] = entry.json;
   }
   final entries = entriesByKey.values.toList();
   for (var index = 0; index < entries.length; index++) {

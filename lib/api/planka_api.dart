@@ -1353,32 +1353,11 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
       _nextId = 1;
       return;
     }
-    for (var position = 0; position < decoded.length; position++) {
-      final element = decoded[position];
-      if (element is! Map<String, dynamic>) {
-        logCacheFailure(
-          'cache index entry $position could not be parsed',
-          error: const FormatException('Cache index entry is not an object'),
-          stackTrace: StackTrace.current,
-        );
-        continue;
-      }
-      try {
-        final object = CacheObject.fromMap(element);
-        final id = object.id;
-        if (id == null) {
-          throw const FormatException('Cache index entry has no id');
-        }
-        loadedJson[id] = element;
-        loadedObjects[object.key] = object;
-        if (id >= nextId) nextId = id + 1;
-      } on Object catch (error, stackTrace) {
-        logCacheFailure(
-          'cache index entry $position could not be parsed',
-          error: redactDiagnostic(error),
-          stackTrace: stackTrace,
-        );
-      }
+    for (final entry in parseCacheIndexEntries(decoded)) {
+      final id = entry.cacheObject.id!;
+      loadedJson[id] = entry.json;
+      loadedObjects[entry.cacheObject.key] = entry.cacheObject;
+      if (id >= nextId) nextId = id + 1;
     }
     _cacheObjects
       ..clear()

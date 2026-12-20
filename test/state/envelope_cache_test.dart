@@ -33,17 +33,20 @@ void main() {
   final pathFixtures = Directory(
     p.join(Directory.current.path, '.dart_tool', 'envelope-cache-paths-$pid'),
   );
+  final originalHomeDirectory = homeDirectory;
   final originalXdgDataHomePath = linuxXdgDataHomePath;
   final originalFallbackDirectory = cacheFallbackDirectory;
 
   setUpAll(() {
     pathFixtures.createSync(recursive: true);
+    homeDirectory = () => pathFixtures.path;
     linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
     cacheFallbackDirectory = (appName) async =>
         Directory(p.join(pathFixtures.path, 'fallback', appName));
   });
 
   tearDownAll(() {
+    homeDirectory = originalHomeDirectory;
     linuxXdgDataHomePath = originalXdgDataHomePath;
     cacheFallbackDirectory = originalFallbackDirectory;
     if (pathFixtures.existsSync()) pathFixtures.deleteSync(recursive: true);

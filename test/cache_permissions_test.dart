@@ -38,9 +38,11 @@ void main() {
     pathFixtures = Directory(
       p.join(Directory.current.path, '.dart_tool', 'cache-paths-$pid'),
     )..createSync(recursive: true);
+    final realHomeDirectory = homeDirectory;
     final realXdgDataHomePath = linuxXdgDataHomePath;
     final realSharedRoots = cacheSharedTemporaryRoots;
     final realFallbackDirectory = cacheFallbackDirectory;
+    homeDirectory = () => pathFixtures.path;
     linuxXdgDataHomePath = () => p.join(pathFixtures.path, 'xdg-data-home');
     cacheSharedTemporaryRoots = () => [
       '/tmp',
@@ -50,6 +52,7 @@ void main() {
     cacheFallbackDirectory = (appName) async =>
         Directory(p.join(pathFixtures.path, 'fallback', appName));
     addTearDown(() {
+      homeDirectory = realHomeDirectory;
       linuxXdgDataHomePath = realXdgDataHomePath;
       cacheSharedTemporaryRoots = realSharedRoots;
       cacheFallbackDirectory = realFallbackDirectory;
@@ -350,6 +353,90 @@ void main() {
       }
       expect(_mode(temporaryImages.path), 0x1C0);
       expect(_mode(temporaryImage.path), 0x180);
+    },
+  );
+
+  test(
+    'a signed-out Linux upgrade secures the existing default support path',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(p.join(pathFixtures.path, 'changed-xdg-home'))
+        ..createSync(recursive: true);
+      final defaultSupport = Directory(
+        p.join(home.path, '.local', 'share', 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      final activeDataHome = Directory(
+        p.join(pathFixtures.path, 'changed-xdg-data'),
+      )..createSync(recursive: true);
+      final activeSupport = Directory(
+        p.join(activeDataHome.path, 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'changed-xdg-temporary'),
+      )..createSync(recursive: true);
+
+      final boardDirectory = Directory(
+        p.join(defaultSupport.path, 'envelope_cache', 'account-default'),
+      )..createSync(recursive: true);
+      final board = File(p.join(boardDirectory.path, 'board.json'))
+        ..writeAsStringSync('{"board":"legacy default"}');
+      const imageHash =
+          'abababababababababababababababababababababababababababababababab';
+      final images = Directory(
+        p.join(defaultSupport.path, 'planka-images-$imageHash'),
+      )..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('legacy image');
+      final index = File(
+        p.join(defaultSupport.path, 'planka-images-$imageHash.json'),
+      )..writeAsStringSync('[]');
+      await Process.run('chmod', ['755', boardDirectory.parent.path]);
+      await Process.run('chmod', ['755', boardDirectory.path]);
+      await Process.run('chmod', ['644', board.path]);
+      await Process.run('chmod', ['755', images.path]);
+      await Process.run('chmod', ['644', image.path]);
+      await Process.run('chmod', ['644', index.path]);
+
+      final realPlatform = cachePlatformName;
+      final realHomeDirectory = homeDirectory;
+      final realXdgDataHomePath = linuxXdgDataHomePath;
+      final realFallbackDirectory = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        homeDirectory = realHomeDirectory;
+        linuxXdgDataHomePath = realXdgDataHomePath;
+        cacheFallbackDirectory = realFallbackDirectory;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      homeDirectory = () => home.path;
+      linuxXdgDataHomePath = () => activeDataHome.path;
+      cacheFallbackDirectory = (appName) async =>
+          Directory(p.join(home.path, '.cache', appName));
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => activeSupport.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await prepareDesktopCachePermissionsAtLaunch();
+
+      expect(_mode(defaultSupport.path), 0x1C0);
+      expect(_mode(boardDirectory.parent.path), 0x1C0);
+      expect(_mode(boardDirectory.path), 0x1C0);
+      expect(_mode(board.path), 0x180);
+      expect(_mode(images.path), 0x1C0);
+      expect(_mode(image.path), 0x180);
+      expect(_mode(index.path), 0x180);
+      expect(activeSupport.existsSync(), isTrue);
     },
   );
 
