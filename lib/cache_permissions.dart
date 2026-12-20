@@ -133,7 +133,16 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
   if (cachePlatformName() == 'linux' &&
       !supportOriginIsShared &&
       !supportTargetIsShared) {
-    await _rememberCacheSupportRoot(support, resolvedSupport);
+    final tracked = await _rememberCacheSupportRoot(support, resolvedSupport);
+    // Keep an existing offline cache readable when registration fails. Start
+    // new caches in the fallback that purge can find even after an XDG change.
+    if (!tracked &&
+        (!await resolvedSupport.exists() ||
+            !await _hasBoardOrImageCacheEntries(resolvedSupport))) {
+      return CacheSupportLocation._withoutPreparation(
+        await resolvePrivateCacheSupportDirectory(),
+      );
+    }
   }
   if (!supportOriginIsShared && !supportTargetIsShared) {
     // A cold macOS purge opens a manager to enumerate and verify one account.
@@ -160,13 +169,13 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
           );
           // Keep the private support location active when the fallback has
           // no board or image cache entries, even if it holds other app data.
-          if (!await _fallbackHasBoardOrImageCacheEntries(fallback)) {
+          if (!await _hasBoardOrImageCacheEntries(fallback)) {
             return CacheSupportLocation._withoutPreparation(resolvedSupport);
           }
           rethrow;
         }
         if (cachePlatformName() == 'macos' &&
-            !await _fallbackHasBoardOrImageCacheEntries(validatedFallback)) {
+            !await _hasBoardOrImageCacheEntries(validatedFallback)) {
           return CacheSupportLocation._withoutPreparation(resolvedSupport);
         }
         if (await _hasSuccessfulSharedSupportMigration(
@@ -205,7 +214,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
   });
 }
 
-Future<bool> _fallbackHasBoardOrImageCacheEntries(Directory directory) async {
+Future<bool> _hasBoardOrImageCacheEntries(Directory directory) async {
   try {
     final path = await _resolveLinks(directory.path);
     if (await FileSystemEntity.type(path, followLinks: false) !=
@@ -233,7 +242,7 @@ Future<bool> _fallbackHasBoardOrImageCacheEntries(Directory directory) async {
     return false;
   } catch (error, stackTrace) {
     logCacheFailure(
-      'cache fallback entries could not be inspected '
+      'cache entries could not be inspected '
       'root=${redactDiagnostic(directory.path)}',
       error: error,
       stackTrace: stackTrace,
@@ -282,7 +291,9 @@ Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
   return Directory(candidates.first);
 }
 
-Future<void> _rememberCacheSupportRoot(
+/// Returns false when a required registration failed. Purge independently
+/// validates the registry before trusting any of its records.
+Future<bool> _rememberCacheSupportRoot(
   Directory sourceSupport,
   Directory resolvedSupport,
 ) async {
@@ -292,18 +303,18 @@ Future<void> _rememberCacheSupportRoot(
     if (!p.isAbsolute(source) ||
         !p.isAbsolute(resolved) ||
         !_isKnownApplicationSupportRoot(source)) {
-      return;
+      return true;
     }
     final home = homeDirectory();
     if (home == null || home.isEmpty) {
       final dataHome = linuxXdgDataHomePath();
-      if (dataHome == null || dataHome.isEmpty) return;
+      if (dataHome == null || dataHome.isEmpty) return true;
       throw CachePermissionFailure(
         'A home directory is required to record custom cache support roots',
       );
     }
     final contents = jsonEncode({'source': source, 'resolved': resolved});
-    if (_recordedCacheSupportRootPaths.contains(contents)) return;
+    if (_recordedCacheSupportRootPaths.contains(contents)) return true;
     final registry = await _cacheSupportRootRegistryDirectory(create: true);
     if (registry == null) {
       throw CachePermissionFailure(
@@ -338,19 +349,12 @@ Future<void> _rememberCacheSupportRoot(
       await restrictCacheFile(marker.path);
       if (await marker.readAsString() == contents) {
         _recordedCacheSupportRootPaths.add(contents);
-        return;
+        return true;
       }
     }
     await writeCacheFile(marker, contents);
     _recordedCacheSupportRootPaths.add(contents);
-  } on CachePermissionFailure catch (error, stackTrace) {
-    logCacheFailure(
-      'cache support root could not be recorded '
-      'path=${redactDiagnostic(sourceSupport.path)}',
-      error: error,
-      stackTrace: stackTrace,
-    );
-    rethrow;
+    return true;
   } on Object catch (error, stackTrace) {
     logCacheFailure(
       'cache support root could not be recorded '
@@ -358,10 +362,7 @@ Future<void> _rememberCacheSupportRoot(
       error: error,
       stackTrace: stackTrace,
     );
-    throw CachePermissionFailure(
-      'Cache support root registry could not be updated',
-      cause: RedactedCacheCause(error, stackTrace),
-    );
+    return false;
   }
 }
 

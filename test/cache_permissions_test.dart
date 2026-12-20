@@ -1930,6 +1930,88 @@ void main() {
   );
 
   test(
+    'offline board and image survive an unowned registry parent',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final support = Directory(
+        p.join(linuxXdgDataHomePath()!, 'app.planka.planka_app'),
+      )..createSync(recursive: true);
+      final dataRoot = p.join(pathFixtures.path, '.local', 'share');
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => support.path,
+          'getTemporaryDirectory' => root.path,
+          _ => null,
+        };
+      });
+      final realOwnership = cacheOwnershipProcess;
+      final realDebugPrint = debugPrint;
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        cacheOwnershipProcess = realOwnership;
+        debugPrint = realDebugPrint;
+        resetCachePermissionProcessStateForTesting();
+      });
+      resetCachePermissionProcessStateForTesting();
+      const account = 'https://planka.example#registry';
+      const boardKey = '$account-projects';
+      const url = 'https://planka.example/media/registry.png';
+      final imageKey = plankaImageCacheKey(account, url);
+      final lifecycle = AccountCacheLifecycle();
+      await EnvelopeCache(lifecycle: lifecycle).put(
+        boardKey,
+        Envelope.parse({
+          'item': {'id': 'board-1', 'name': 'offline board'},
+        }),
+      );
+      final seed = AccountImageCacheManager(lifecycle: lifecycle);
+      await seed
+          .forAccount(account)
+          .putFile(url, Uint8List.fromList([42]), key: imageKey);
+      await seed.dispose();
+      final registry = Directory(
+        p.join(dataRoot, '.planka-cache-support-roots'),
+      );
+      expect(registry.listSync(), hasLength(1));
+
+      resetCachePermissionProcessStateForTesting();
+      final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
+      final foreignUid = uid == '0' ? '1' : '0';
+      cacheOwnershipProcess = (executable, arguments) async {
+        if (executable == 'stat' && arguments.contains(dataRoot)) {
+          return ProcessResult(0, 0, '$foreignUid\n', '');
+        }
+        return realOwnership(executable, arguments);
+      };
+      final messages = <String>[];
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      final restarted = AccountCacheLifecycle();
+      final board = await EnvelopeCache(lifecycle: restarted).get(boardKey);
+      final images = AccountImageCacheManager(lifecycle: restarted);
+      addTearDown(images.dispose);
+      final image = await images
+          .forAccount(account)
+          .getFileFromCache(imageKey, ignoreMemCache: true);
+      expect(board?.item['name'], 'offline board');
+      expect(await image?.file.readAsBytes(), [42]);
+      expect(
+        messages,
+        contains(startsWith('cache support root could not be recorded')),
+      );
+      await expectLater(
+        cacheSupportDirectoriesForPurge(),
+        throwsA(isA<CachePermissionFailure>()),
+      );
+    },
+  );
+
+  test(
     'purging rejects a recorded support root under a writable registry parent',
     () async {
       if (!Platform.isLinux) return;
@@ -2148,9 +2230,15 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-      await expectLater(
-        prepareCacheSupportDirectory(),
-        throwsA(isA<CachePermissionFailure>()),
+      final fallback = await cacheFallbackDirectory('app.planka.planka_app');
+      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+      const account = 'https://planka.example#untracked';
+      const key = '$account-projects';
+      await EnvelopeCache(lifecycle: AccountCacheLifecycle()).put(
+        key,
+        Envelope.parse({
+          'item': {'id': 'board-1', 'name': 'offline'},
+        }),
       );
       expect(firstSupport.existsSync(), isFalse);
 
@@ -2159,9 +2247,13 @@ void main() {
         p.join(secondDataHome.path, 'app.planka.planka_app'),
       );
       resetCachePermissionProcessStateForTesting();
-      await expectLater(
-        prepareCacheSupportDirectory(),
-        throwsA(isA<CachePermissionFailure>()),
+      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+      final cold = EnvelopeCache(lifecycle: AccountCacheLifecycle());
+      expect((await cold.get(key))?.item['name'], 'offline');
+      await cold.purgeAccount(account);
+      expect(
+        await EnvelopeCache(lifecycle: AccountCacheLifecycle()).get(key),
+        isNull,
       );
       expect(firstSupport.existsSync(), isFalse);
       expect(activeSupport.existsSync(), isFalse);
