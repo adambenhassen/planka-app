@@ -1924,6 +1924,49 @@ void main() {
     },
   );
 
+  test('Linux purge during index creation needs no snapshot write', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_creating_purge');
+    addTearDown(() => root.delete(recursive: true));
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    const account = 'https://planka.example#creating-index';
+    final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+    final index = File(p.join(support.path, '$namespace.json'))
+      ..writeAsStringSync('[]');
+    final started = Completer<void>();
+    final release = Completer<void>();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'getApplicationSupportDirectory') return root.path;
+      if (!started.isCompleted) started.complete();
+      await release.future;
+      return support.path;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final cache = AccountImageCacheManager();
+    addTearDown(cache.dispose);
+    addTearDown(() {
+      if (!release.isCompleted) release.complete();
+    });
+    cache.forAccount(account);
+    await started.future.timeout(const Duration(seconds: 5));
+    final removal = cache.purgeAccount(account);
+    await Future<void>.delayed(Duration.zero);
+    final observer = cacheSupportMutationStartObserver;
+    addTearDown(() => cacheSupportMutationStartObserver = observer);
+    cacheSupportMutationStartObserver = (operation) {
+      if (operation == 'image-index-save') {
+        throw FileSystemException('No space left on device');
+      }
+    };
+    release.complete();
+    await removal;
+    expect(index.existsSync(), isFalse);
+  });
+
   test(
     'Linux purge discards a pending index save without rewriting it',
     () async {
@@ -1972,6 +2015,71 @@ void main() {
       expect(rewrites, isEmpty);
     },
   );
+
+  for (final overCapacity in [false, true]) {
+    final reason = overCapacity ? 'over capacity' : 'stale';
+    test(
+      'Linux timed cleanup removes $reason files and keeps fresh images',
+      () async {
+        if (!Platform.isLinux) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final root = await createCacheTestRoot('media_timed_cleanup');
+        addTearDown(() => root.delete(recursive: true));
+        final support = Directory(p.join(root.path, 'support'))..createSync();
+        _mockPathProvider(support, root);
+        const account = 'https://planka.example#timed-cleanup';
+        final namespace =
+            'planka-images-${sha256.convert(utf8.encode(account))}';
+        final directory = Directory(p.join(support.path, namespace))
+          ..createSync();
+        final index = File(p.join(support.path, '$namespace.json'));
+        final now = DateTime.now();
+        final count = overCapacity ? 201 : 2;
+        final victim = '${p.basename(root.path)}.png';
+        final unrelated = File(victim)..createSync(exclusive: true);
+        addTearDown(() {
+          if (unrelated.existsSync()) unrelated.deleteSync();
+        });
+        final rows = List.generate(count, (i) {
+          final url = 'https://planka.example/media/$i.png';
+          final image = File(p.join(directory.path, i == 0 ? victim : '$i.png'))
+            ..writeAsStringSync('image $i');
+          return CacheObject(
+            url,
+            id: i + 1,
+            key: plankaImageCacheKey(account, url),
+            relativePath: p.basename(image.path),
+            validTill: now.add(const Duration(days: 1)),
+            touched: i == 0
+                ? now.subtract(Duration(days: overCapacity ? 1 : 31))
+                : now,
+          ).toMap(setTouchedToNow: false);
+        });
+        index.writeAsStringSync(jsonEncode(rows));
+        final cache = AccountImageCacheManager();
+        addTearDown(cache.dispose);
+        final handle = cache.forAccount(account);
+        final clock = FakeAsync();
+        final fresh = await _withCacheTimers(
+          clock,
+          () => handle.getFileFromCache(rows.last['key'] as String),
+        );
+        expect(fresh, isNotNull);
+        clock.elapse(const Duration(seconds: 10));
+        await Future<void>.delayed(Duration.zero);
+        await cache.dispose();
+
+        final remaining = jsonDecode(index.readAsStringSync()) as List<dynamic>;
+        expect(
+          remaining.map((row) => row['key']),
+          rows.skip(1).map((row) => row['key']),
+        );
+        expect(File(p.join(directory.path, victim)).existsSync(), isFalse);
+        expect(unrelated.existsSync(), isTrue);
+        expect(await fresh!.file.readAsString(), 'image ${count - 1}');
+      },
+    );
+  }
 
   test(
     'a retired Linux manager cannot recreate its purged index during cleanup',
@@ -2635,6 +2743,32 @@ void main() {
       images = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
       addTearDown(images.dispose);
     });
+
+    test(
+      'cold Linux purge leaves both copies of another account board intact',
+      () async {
+        if (!Platform.isLinux) return;
+        const other = 'https://planka.example#other';
+        final board = p.join(
+          'envelope_cache',
+          'account-${sha256.convert(utf8.encode(other))}',
+          '${sha256.convert(utf8.encode('$other-projects'))}.json',
+        );
+        final original = File(p.join(source.parent.path, board))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{"item":{"name":"original"}}');
+        final fallback = File(p.join(target.parent.path, board))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{"item":{"name":"fallback"}}');
+        cacheSharedSupportMigrationReadBytes = readBytes;
+
+        await images.purgeAccount(account);
+
+        expect(source.existsSync(), isFalse);
+        expect(original.readAsStringSync(), '{"item":{"name":"original"}}');
+        expect(fallback.readAsStringSync(), '{"item":{"name":"fallback"}}');
+      },
+    );
 
     test('recovers a failed PNG copy after an offline miss and close', () async {
       if (!Platform.isLinux) return;

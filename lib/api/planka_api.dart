@@ -684,8 +684,7 @@ class AccountImageCacheManager {
     return handle;
   }
 
-  /// Removes every media entry in one account namespace and verifies that a
-  /// fresh manager over the same on-disk namespace is empty before returning.
+  /// Removes one account's media and verifies its on-disk namespace is empty.
   Future<void> purgeAccount(String accountId) async {
     if (accountId.isEmpty) {
       throw ArgumentError.value(accountId, 'accountId');
@@ -717,10 +716,11 @@ class AccountImageCacheManager {
         firstFailureStack ?? StackTrace.current,
       );
     }
-    BaseCacheManager manager;
+    var manager = _managers.remove(accountId);
+    _handles.remove(accountId);
     try {
-      manager = _managers.remove(accountId) ?? _createManager(accountId);
-      _handles.remove(accountId);
+      // Opening a cold Linux index would migrate other accounts' caches.
+      // The direct namespace purge below needs only the account id.
       if (purgeDefaultLinuxNamespace) {
         if (manager case CacheManager concrete) {
           final repository = concrete.config.repo;
@@ -728,6 +728,8 @@ class AccountImageCacheManager {
             repository.retireWrites();
           }
         }
+      } else {
+        manager ??= _createManager(accountId);
       }
     } catch (e, s) {
       throw CachePurgeException.withCause(CacheName.media, e, s);
@@ -740,7 +742,7 @@ class AccountImageCacheManager {
     // Linux namespaces and indexes are per-account. Remove those account-owned
     // paths directly instead of letting an unrelated rejected index entry
     // block removal after the namespace itself is gone.
-    final targets = purgeDefaultLinuxNamespace
+    final targets = purgeDefaultLinuxNamespace || manager == null
         ? null
         : await _mediaFiles(manager, (e, s) {
             firstFailure ??= e;
@@ -777,7 +779,9 @@ class AccountImageCacheManager {
       firstFailureStack ??= s;
     });
     try {
-      if (firstFailure == null && !purgeDefaultLinuxNamespace) {
+      if (firstFailure == null &&
+          !purgeDefaultLinuxNamespace &&
+          manager != null) {
         await manager.emptyCache();
         await _waitForPending(manager, (e, s) {
           firstFailure ??= e;
@@ -791,7 +795,7 @@ class AccountImageCacheManager {
     }
 
     try {
-      await manager.dispose();
+      await manager?.dispose();
     } catch (e, s) {
       firstFailure ??= e;
       firstFailureStack ??= s;
@@ -1163,7 +1167,7 @@ class AccountImageCacheManager {
   }
 
   Future<void> _waitForPending(
-    BaseCacheManager manager,
+    BaseCacheManager? manager,
     void Function(Object, StackTrace) onFailure,
   ) async {
     if (manager case CacheManager concrete) {
@@ -1296,6 +1300,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   _OwnerOnlyJsonCacheInfoRepository(this._file);
 
   final File _file;
+  _CacheDeleteNamespace? _images;
   final Map<String, CacheObject> _cacheObjects = {};
   final Map<int, Map<String, dynamic>> _jsonCache = {};
   var _openConnections = 0;
@@ -1467,23 +1472,69 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   @override
   Future<CacheObject?> get(String key) async => _cacheObjects[key];
 
+  // CacheStore calls delete for a lookup whose file is already missing.
   @override
-  Future<int> delete(int id) => deleteAll([id]);
+  Future<int> delete(int id) => _deleteRows([id]);
 
   @override
-  Future<int> deleteAll(Iterable<int> ids) async {
+  Future<int> deleteAll(Iterable<int> ids) {
+    final images = _images;
+    if (ids.isEmpty) return Future.value(0);
+    if (images == null) return _deleteRows(ids);
+    // Order file removal with migration, snapshots and account removal.
+    return serializeCacheSupportMutation('image-index-evict', () {
+      return _deleteRows(ids, images);
+    });
+  }
+
+  Future<int> _deleteRows(
+    Iterable<int> ids, [
+    _CacheDeleteNamespace? images,
+  ]) async {
     var deleted = 0;
+    // A migrated index can contain multiple keys for the same file.
+    final references = <String, int>{};
+    if (images != null) {
+      for (final object in _cacheObjects.values) {
+        references.update(object.relativePath, (n) => n + 1, ifAbsent: () => 1);
+      }
+    }
     for (final id in ids) {
       final row = _jsonCache[id];
       if (row == null) continue;
       // Older rows without an explicit key use the URL as CacheObject.key.
       final key = row[CacheObject.columnKey] ?? row[CacheObject.columnUrl];
-      if (_cacheObjects[key]?.id != id) continue;
+      final object = _cacheObjects[key];
+      if (object == null || object.id != id) continue;
+      if (images != null) {
+        final name = object.relativePath;
+        final count = references[name];
+        if (count == null) continue; // Replaced during a previous unlink.
+        if (count == 1) {
+          try {
+            if (p.basename(name) != name || name == '.' || name == '..') {
+              throw ArgumentError.value(name, 'relativePath');
+            }
+            await images.childFileForDeletion(name).delete();
+          } on PathNotFoundException {
+            // A missing file still needs its index row removed.
+          } catch (error, stackTrace) {
+            logCacheFailure(
+              'image eviction failed',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            continue;
+          }
+          if (!identical(_cacheObjects[key], object)) continue;
+        }
+        references[name] = count - 1;
+      }
       _cacheObjects.remove(key);
       _jsonCache.remove(id);
       deleted++;
     }
-    if (deleted > 0) _scheduleSave();
+    if (deleted > 0 && _openConnections > 0) _scheduleSave();
     return deleted;
   }
 
@@ -1491,12 +1542,17 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   Future<List<CacheObject>> getAllObjects() async =>
       _cacheObjects.values.toList();
 
+  // CacheStore removes the memory entries and passes their ids to deleteAll.
+  // Give it no local filename to unlink relative to the working directory.
+  CacheObject _forCleanup(CacheObject object) =>
+      _images == null ? object : object.copyWith(relativePath: '');
+
   @override
   Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async {
     final sorted = _cacheObjects.values.toList()
       ..sort((left, right) => left.touched!.compareTo(right.touched!));
     if (sorted.length <= capacity) return [];
-    return sorted.sublist(0, sorted.length - capacity);
+    return sorted.take(sorted.length - capacity).map(_forCleanup).toList();
   }
 
   @override
@@ -1504,6 +1560,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     final oldest = DateTime.now().subtract(maxAge);
     return _cacheObjects.values
         .where((object) => object.touched!.isBefore(oldest))
+        .map(_forCleanup)
         .toList();
   }
 
@@ -1712,6 +1769,13 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   final String _namespace;
   final Future<Directory> Function() _resolveSupport;
   _IndexStoreState _storeState = const _IndexStoreAbsent();
+  bool _writesRetired = false;
+
+  void retireWrites() {
+    _writesRetired = true;
+    final store = _readyStore?.repository;
+    if (store is _OwnerOnlyJsonCacheInfoRepository) store.retireWrites();
+  }
 
   _IndexStoreReady? get _readyStore {
     final state = _storeState;
@@ -1761,6 +1825,9 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       });
     }
     final store = indexStoreFactory(index);
+    if (_writesRetired && store is _OwnerOnlyJsonCacheInfoRepository) {
+      store.retireWrites();
+    }
     final ready = _IndexStoreReady(index, store, _IndexOpenState());
     _storeState = ready;
     return ready;
@@ -1816,8 +1883,12 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   /// the cache awaits this: the library never settles a lookup whose
   /// repository failed to open, so the failure has to surface here instead. A
   /// failure is not kept, so the next request tries again.
-  Future<void> ensureReady() async {
+  Future<void> ensureReady(_CacheNamespace? namespace) async {
     final ready = await _store;
+    final store = ready.repository;
+    if (store is _OwnerOnlyJsonCacheInfoRepository && namespace != null) {
+      store._images = namespace.forDeletion();
+    }
     final openState = ready.openState;
     final existing = openState._ready;
     if (existing != null) return existing;
@@ -2023,8 +2094,7 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
     _writesRetired = true;
     final delegate = _delegate;
     if (delegate is _OwnerOnlyCacheInfoRepository) {
-      final store = delegate._readyStore?.repository;
-      if (store is _OwnerOnlyJsonCacheInfoRepository) store.retireWrites();
+      delegate.retireWrites();
     }
   }
 
@@ -2032,10 +2102,10 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
 
   /// See [_OwnerOnlyCacheInfoRepository.ensureReady]. Repositories without an
   /// owner-only index have nothing to check.
-  Future<void> ensureReady() async {
+  Future<void> ensureReady(_CacheNamespace? namespace) async {
     final delegate = _delegate;
     if (delegate is _OwnerOnlyCacheInfoRepository) {
-      await delegate.ensureReady();
+      await delegate.ensureReady(namespace);
     }
   }
 
@@ -2362,12 +2432,12 @@ class _AccountCacheHandle implements BaseCacheManager {
   Future<void> _admit(BaseCacheManager manager) async {
     if (manager case CacheManager concrete) {
       final fileSystem = _rawFileSystem(concrete.config.fileSystem);
-      if (fileSystem case _AccountDirectoryFileSystem directory) {
-        await directory.prepare();
-      }
+      final namespace = fileSystem is _AccountDirectoryFileSystem
+          ? await fileSystem.prepare()
+          : null;
       final repository = concrete.config.repo;
       if (repository is _TrackedCacheInfoRepository) {
-        await repository.ensureReady();
+        await repository.ensureReady(namespace);
       }
     }
   }
