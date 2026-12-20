@@ -1273,7 +1273,7 @@ void main() {
           'shared-primary-group-home',
           'token=group-private-canary',
         ),
-      )..createSync();
+      )..createSync(recursive: true);
       await Process.run('chmod', ['775', home.path]);
       final dataHome = Directory(p.join(home.path, '.local', 'share'))
         ..createSync(recursive: true);

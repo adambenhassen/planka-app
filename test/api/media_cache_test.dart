@@ -3282,7 +3282,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheLocation: _cacheLocationFor(root),
+        cacheLocation: _cacheLocationFor(support),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -3321,7 +3321,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheLocation: _cacheLocationFor(root),
+        cacheLocation: _cacheLocationFor(support),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -3428,7 +3428,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheLocation: _cacheLocationFor(root),
+        cacheLocation: _cacheLocationFor(support),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);

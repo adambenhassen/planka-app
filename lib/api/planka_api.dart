@@ -1058,7 +1058,7 @@ class AccountImageCacheManager {
         namespace,
         repo: _OwnerOnlyCacheInfoRepository(
           namespace,
-          resolveSupport: location.resolve,
+          resolveSupport: cacheLocation == null ? null : location.resolve,
         ),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
