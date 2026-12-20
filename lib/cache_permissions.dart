@@ -219,7 +219,7 @@ const _sharedSupportMigrationMarker = '.shared-support-migration-complete';
 const _cacheSupportRootRegistryName = '.planka-cache-support-roots';
 const _cacheSupportRootMarkerPrefix = 'root-';
 final _cacheSupportRootMarkerName = RegExp(
-  '^$_cacheSupportRootMarkerPrefix[0-9a-f]{64}$',
+  '^$_cacheSupportRootMarkerPrefix[0-9a-f]{64}\$',
 );
 
 /// The data home path used by path_provider_linux. Tests replace this to model
