@@ -1458,12 +1458,19 @@ void main() {
           'cache-long-key-$pid',
         ),
       )..createSync(recursive: true);
-      final shared = Directory(p.join(privateRoot.path, 'shared-support'))
-        ..createSync();
+      final sharedTemporaryRoot = Directory(
+        p.join(privateRoot.path, 'shared-temporary'),
+      )..createSync();
+      final shared = Directory(
+        p.join(sharedTemporaryRoot.path, 'shared-support'),
+      )..createSync();
       addTearDown(() => privateRoot.delete(recursive: true));
       final realSharedRoots = cacheSharedTemporaryRoots;
       addTearDown(() => cacheSharedTemporaryRoots = realSharedRoots);
-      cacheSharedTemporaryRoots = () => [...realSharedRoots(), shared.path];
+      cacheSharedTemporaryRoots = () => [
+        ...realSharedRoots(),
+        sharedTemporaryRoot.path,
+      ];
       const account = 'https://planka.example#longlegacy';
       final suffix =
           '-board-${List.filled(180 - account.length - 7, 'x').join()}';
