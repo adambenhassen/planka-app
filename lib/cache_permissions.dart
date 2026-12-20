@@ -423,6 +423,13 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
       followLinks: false,
     );
   }
+  if (registryType == FileSystemEntityType.directory &&
+      await _directoryIsWritableByOthers(cacheRoot.path)) {
+    throw CachePermissionFailure(
+      'Cache root parent is writable by other users at '
+      '${redactDiagnostic(cacheRoot.path)}',
+    );
+  }
   if (registryType != FileSystemEntityType.directory) {
     throw CachePermissionFailure(
       'Cache root registry is not a directory at '

@@ -1811,6 +1811,89 @@ void main() {
     },
   );
 
+  test(
+    'purging rejects a recorded support root under writable .cache',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(
+        p.join(pathFixtures.path, 'recorded-root-writable-cache-home'),
+      )..createSync();
+      final cacheHome = Directory(p.join(home.path, '.cache'))
+        ..createSync();
+      final dataHome = Directory(
+        p.join(pathFixtures.path, 'recorded-root-private-xdg'),
+      )..createSync();
+      final replacementDataHome = Directory(
+        p.join(pathFixtures.path, 'recorded-root-replacement-xdg'),
+      )..createSync();
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+      var activeSupport = support;
+      final temporary = Directory(
+        p.join(pathFixtures.path, 'recorded-root-temporary'),
+      )..createSync();
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
+        resetCachePermissionProcessStateForTesting();
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = defaultFallbackDirectory;
+      cachePrimaryGroupProcess = (executable, arguments) async =>
+          ProcessResult(
+            0,
+            0,
+            executable == 'id' ? 'primary-group\n' : 'other-group\n',
+            '',
+          );
+      resetCachePermissionProcessStateForTesting();
+
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => activeSupport.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      expect((await prepareCacheSupportDirectory()).path, support.path);
+      final registry = Directory(
+        p.join(cacheHome.path, '.planka-cache-support-roots'),
+      );
+      expect(registry.existsSync(), isTrue);
+      expect(registry.listSync(), isNotEmpty);
+
+      await Process.run('chmod', ['775', cacheHome.path]);
+      linuxXdgDataHomePath = () => replacementDataHome.path;
+      activeSupport = Directory(
+        p.join(replacementDataHome.path, 'app.planka.planka_app'),
+      );
+      resetCachePermissionProcessStateForTesting();
+
+      await expectLater(
+        cacheSupportDirectoriesForPurge(),
+        throwsA(isA<CachePermissionFailure>()),
+      );
+    },
+  );
+
   test('group-writable support uses the default fallback', () async {
     if (!Platform.isLinux) return;
     final home = Directory(p.join(pathFixtures.path, 'group-writable-home'))
