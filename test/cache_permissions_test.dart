@@ -2167,7 +2167,7 @@ void main() {
   );
 
   test(
-    'untracked XDG support preserves A offline and purges B after a switch',
+    'untracked XDG support keeps offline data purgeable after a switch',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2283,8 +2283,25 @@ void main() {
         expect(File('${namespace.path}.json').existsSync(), present);
       }
 
+      Future<void> purgeAccount(String account) async {
+        final lifecycle = AccountCacheLifecycle();
+        await EnvelopeCache(lifecycle: lifecycle).purgeAccount(account);
+        final images = AccountImageCacheManager(lifecycle: lifecycle);
+        await images.purgeAccount(account);
+        await images.dispose();
+        for (final base in [firstSupport, activeSupport, fallback]) {
+          expectCache(base, account, false);
+        }
+      }
+
       await cacheAccount(accountA, seedRoot: firstSupport);
       expectCache(firstSupport, accountA, true);
+      final index =
+          'planka-images-${sha256.convert(utf8.encode(accountA))}.json';
+      final siblings = ['$index.corrupt-123455', '$index.123456.7.tmp'];
+      for (final name in siblings) {
+        File(p.join(firstSupport.path, name)).writeAsStringSync('old index');
+      }
       resetCachePermissionProcessStateForTesting();
       await expectOffline(accountA);
       await cacheAccount(accountB);
@@ -2298,14 +2315,7 @@ void main() {
       resetCachePermissionProcessStateForTesting();
       expect((await prepareCacheSupportDirectory()).path, fallback.path);
       await expectOffline(accountB);
-      final lifecycle = AccountCacheLifecycle();
-      await EnvelopeCache(lifecycle: lifecycle).purgeAccount(accountB);
-      final images = AccountImageCacheManager(lifecycle: lifecycle);
-      await images.purgeAccount(accountB);
-      await images.dispose();
-      for (final base in [firstSupport, activeSupport, fallback]) {
-        expectCache(base, accountB, false);
-      }
+      await purgeAccount(accountB);
       expect(
         await EnvelopeCache(
           lifecycle: AccountCacheLifecycle(),
@@ -2313,6 +2323,19 @@ void main() {
         isNull,
       );
       await expectOffline(accountA);
+      for (final name in siblings) {
+        expect(File(p.join(firstSupport.path, name)).existsSync(), isFalse);
+        final migrated = File(p.join(fallback.path, name));
+        expect(migrated.readAsStringSync(), 'old index');
+        expect(_mode(migrated.path), 0x180);
+      }
+      await purgeAccount(accountA);
+      for (final base in [firstSupport, activeSupport, fallback]) {
+        for (final name in siblings) {
+          final file = File(p.join(base.path, name));
+          expect(file.existsSync(), isFalse, reason: file.path);
+        }
+      }
       expect(activeSupport.existsSync(), isFalse);
     },
   );

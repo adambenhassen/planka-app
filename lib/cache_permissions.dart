@@ -181,7 +181,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
           () => _migrateSharedSupportOnce(
             resolvedSupport,
             validatedFallback,
-            sourceIsShared: false,
+            moveIndexSiblings: false,
           ),
         );
       }
@@ -205,7 +205,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
     await _migrateSharedSupportOnce(
       resolvedSupport,
       resolvedFallback,
-      sourceIsShared: supportIsShared,
+      moveIndexSiblings: true,
     );
   });
 }
@@ -1736,9 +1736,9 @@ final class _SharedSupportMigrationResult {
 Future<void> _migrateSharedSupportOnce(
   Directory from,
   Directory to, {
-  required bool sourceIsShared,
+  required bool moveIndexSiblings,
 }) {
-  final key = '$sourceIsShared\u0000${from.path}\u0000${to.path}';
+  final key = '$moveIndexSiblings\u0000${from.path}\u0000${to.path}';
   final existing = _sharedSupportMigrations[key];
   if (existing != null) return existing;
   late final Future<void> migration;
@@ -1750,7 +1750,7 @@ Future<void> _migrateSharedSupportOnce(
         final result = await _migrateSharedSupport(
           from,
           to,
-          sourceIsShared: sourceIsShared,
+          moveIndexSiblings: moveIndexSiblings,
         );
         if (!result.boardsComplete) {
           logCacheFailure(
@@ -1892,7 +1892,7 @@ String _sharedSupportMigrationMarkerContentsFor(Directory source) =>
 Future<_SharedSupportMigrationResult> _migrateSharedSupport(
   Directory from,
   Directory to, {
-  required bool sourceIsShared,
+  required bool moveIndexSiblings,
 }) async {
   var sourceRoot = from.path;
   try {
@@ -1971,9 +1971,9 @@ Future<_SharedSupportMigrationResult> _migrateSharedSupport(
           followLinks: false,
         );
         if (_isLegacyImageCacheEntry(name, entryType)) {
-          // Archives and abandoned writes are never read. Leave private
-          // copies for account-specific purge, but clear a shared source.
-          if (!sourceIsShared && name.contains('.json.')) continue;
+          // Only a private root that purge can rediscover may keep archives
+          // and abandoned writes after the active index moves.
+          if (!moveIndexSiblings && name.contains('.json.')) continue;
           try {
             if (entryType == FileSystemEntityType.link) {
               await legacySharedCacheEntryDelete(entry.path);
