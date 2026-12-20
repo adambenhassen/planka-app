@@ -928,59 +928,81 @@ void main() {
     },
   );
 
-  for (final format in ['current', 'legacy']) {
-    test(
-      'failed $format envelope deletion is surfaced and blocks stale fallback',
-      () async {
-        if (Platform.isWindows) return;
-        const account = 'https://planka.example#delete-failure';
-        const otherAccount = 'https://planka.example#other-delete-failure';
-        final key = '$account-projects';
-        final otherKey = '$otherAccount-projects';
-        await cache.put(key, env('current-stale'));
-        await cache.put(otherKey, env('other'));
+  test(
+    'a failed current envelope deletion blocks stale fallback',
+    () async {
+      if (Platform.isWindows) return;
+      const account = 'https://planka.example#delete-failure';
+      const otherAccount = 'https://planka.example#other-delete-failure';
+      final key = '$account-projects';
+      final otherKey = '$otherAccount-projects';
+      await cache.put(key, env('current-stale'));
+      await cache.put(otherKey, env('other'));
 
-        final accountHash = sha256.convert(utf8.encode(account));
-        final keyHash = sha256.convert(utf8.encode(key));
-        final current = File(
-          '${dir.path}/envelope_cache/account-$accountHash/$keyHash.json',
+      final accountHash = sha256.convert(utf8.encode(account));
+      final keyHash = sha256.convert(utf8.encode(key));
+      final current = File(
+        '${dir.path}/envelope_cache/account-$accountHash/$keyHash.json',
+      );
+      await chmod('0555', current.parent.path);
+
+      try {
+        await expectLater(
+          cache.delete(key),
+          throwsA(isA<CachePurgeException>()),
         );
-        final legacy = File(
-          '${dir.path}/envelope_cache/${base64Url.encode(utf8.encode(key))}.json',
-        );
-        if (format == 'legacy') {
-          await current.delete();
-          await legacy.create(recursive: true);
-          await legacy.writeAsString(jsonEncode(env('legacy-stale').raw));
-          await chmod('0555', '${dir.path}/envelope_cache');
-        } else {
-          await chmod('0555', current.parent.path);
-        }
-
-        try {
-          await expectLater(
-            cache.delete(key),
-            throwsA(isA<CachePurgeException>()),
-          );
-          expect(await cache.get(key), isNull);
-          final cold = EnvelopeCache(directory: dir);
-          expect(await cold.get(key), isNull);
-          expect((await cold.get(otherKey))!.item['name'], 'other');
-        } finally {
-          await chmod(
-            '0755',
-            format == 'legacy'
-                ? '${dir.path}/envelope_cache'
-                : current.parent.path,
-          );
-        }
-
-        await cache.delete(key);
         expect(await cache.get(key), isNull);
+        final cold = EnvelopeCache(directory: dir);
+        expect(await cold.get(key), isNull);
+        expect((await cold.get(otherKey))!.item['name'], 'other');
+      } finally {
+        await chmod('0755', current.parent.path);
+      }
+
+      await cache.delete(key);
+      expect(await cache.get(key), isNull);
+    },
+  );
+
+  test(
+    'legacy envelope deletion restricts the root and removes stale data',
+    () async {
+      if (Platform.isWindows) return;
+      const account = 'https://planka.example#legacy-delete';
+      const otherAccount = 'https://planka.example#other-legacy-delete';
+      final key = '$account-projects';
+      final otherKey = '$otherAccount-projects';
+      await cache.put(key, env('current-stale'));
+      await cache.put(otherKey, env('other'));
+
+      final accountHash = sha256.convert(utf8.encode(account));
+      final keyHash = sha256.convert(utf8.encode(key));
+      final current = File(
+        '${dir.path}/envelope_cache/account-$accountHash/$keyHash.json',
+      );
+      final legacy = File(
+        '${dir.path}/envelope_cache/${base64Url.encode(utf8.encode(key))}.json',
+      );
+      await current.delete();
+      await legacy.writeAsString(jsonEncode(env('legacy-stale').raw));
+      await chmod('0555', '${dir.path}/envelope_cache');
+
+      try {
+        await cache.delete(key);
+        expect(
+          FileStat.statSync('${dir.path}/envelope_cache').mode & 0x1FF,
+          0x1C0,
+        );
+        expect(await cache.get(key), isNull);
+        final cold = EnvelopeCache(directory: dir);
+        expect(await cold.get(key), isNull);
+        expect((await cold.get(otherKey))!.item['name'], 'other');
         expect(await legacy.exists(), isFalse);
-      },
-    );
-  }
+      } finally {
+        await chmod('0755', '${dir.path}/envelope_cache');
+      }
+    },
+  );
 
   test(
     'combined delete and invalidation failures fail closed live and cold',
@@ -1381,7 +1403,7 @@ void main() {
     },
   );
 
-  test('a failed shared migration stays failed for the process', () async {
+  test('a failed shared migration is retried on the next read', () async {
       if (!(Platform.isLinux || Platform.isMacOS)) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       const account = 'https://planka.example#failed-migration-memo';
@@ -1451,7 +1473,7 @@ void main() {
 
       final callsAfterFailure = ownershipCalls;
       expect(await reader.get('$key-retry'), isNull);
-      expect(ownershipCalls, callsAfterFailure);
+      expect(ownershipCalls, greaterThan(callsAfterFailure));
       expect(
         File(
           p.join(
@@ -1561,7 +1583,7 @@ void main() {
 
     final callsAfterFailure = ownershipCalls;
     expect(await firstRead.get(key), isNull);
-    expect(ownershipCalls, callsAfterFailure);
+    expect(ownershipCalls, greaterThan(callsAfterFailure));
     expect(board.existsSync(), isTrue);
     expect(pending.existsSync(), isTrue);
     expect(fallbackBoard.existsSync(), isTrue);

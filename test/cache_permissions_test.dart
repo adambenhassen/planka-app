@@ -3317,7 +3317,7 @@ void main() {
 
     for (final failedCommand in ['id', 'stat']) {
       test(
-        'a failed $failedCommand ownership check stays failed for the process',
+        'a failed $failedCommand ownership check is retried on next prepare',
         () async {
           if (!posix) return;
           final source = Directory(
@@ -3391,7 +3391,7 @@ void main() {
             throwsA(isA<CachePermissionException>()),
           );
 
-          expect(ownershipCalls, callsAfterFailure);
+          expect(ownershipCalls, greaterThan(callsAfterFailure));
           expect(bucket.existsSync(), isTrue);
           expect(
             File(

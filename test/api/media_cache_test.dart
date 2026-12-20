@@ -4689,7 +4689,7 @@ void main() {
   });
 
   test(
-    'disposing an unused image manager does not retry a failed support migration',
+    'disposing an unused image manager retries a failed support migration',
     () async {
       if (!Platform.isLinux) return;
       final root = await createCacheTestRoot('media_dispose_absent_store');
@@ -4771,7 +4771,7 @@ void main() {
       cache.forAccount('https://planka.example#unused-manager');
       await cache.dispose();
 
-      expect(ownershipChecks, checksAfterFailure);
+      expect(ownershipChecks, greaterThan(checksAfterFailure));
     },
   );
 
