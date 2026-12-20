@@ -160,6 +160,20 @@ jobs:
           mkdir -p smoke
           tar -xzf planka-linux-x64.tar.gz -C smoke
           xvfb-run -a bash dev/smoke_linux.sh smoke/planka-linux-x64/planka_app
+      # Install the D-Bus service only after the no-keyring smoke run.
+      - name: Check Linux account migration to Secret Service
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring libsecret-tools jq
+          app=smoke/planka-linux-x64/planka_app
+          # Only the unchanged file after account loading counts as a negative control.
+          status=0
+          xvfb-run -a bash dev/check_linux_keyring.sh "$app" --no-keyring || status=$?
+          if [[ $status != 42 ]]; then
+            echo "expected the seeded file to remain without Secret Service (exit $status)"
+            exit 1
+          fi
+          echo "ok: migration check rejected file storage without Secret Service"
+          xvfb-run -a bash dev/check_linux_keyring.sh "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: planka-linux-x64
