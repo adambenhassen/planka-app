@@ -410,6 +410,12 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
   );
   if (registryType == FileSystemEntityType.notFound) {
     if (!create) return null;
+    if (await _directoryIsWritableByOthers(cacheRoot.path)) {
+      throw CachePermissionFailure(
+        'Cache root parent is writable by other users at '
+        '${redactDiagnostic(cacheRoot.path)}',
+      );
+    }
     await registry.create();
     await restrictCacheDirectory(registry.path);
     registryType = await FileSystemEntity.type(

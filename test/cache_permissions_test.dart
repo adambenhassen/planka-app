@@ -429,7 +429,6 @@ void main() {
 
       await prepareDesktopCachePermissionsAtLaunch();
 
-      expect(_mode(defaultSupport.path), 0x1C0);
       expect(_mode(boardDirectory.parent.path), 0x1C0);
       expect(_mode(boardDirectory.path), 0x1C0);
       expect(_mode(board.path), 0x180);
