@@ -481,8 +481,7 @@ void main() {
       final home = Directory(p.join(root.path, 'home'))..createSync();
       final fallback = Directory(
         p.join(home.path, '.cache', 'app.planka.planka_app'),
-      )..createSync(recursive: true);
-      await Process.run('chmod', ['700', fallback.path]);
+      );
 
       final accountA = Account(
         serverUrl: 'https://fallback-removal.example',
@@ -509,40 +508,6 @@ void main() {
           'planka-images-${sha256.convert(utf8.encode(account.id))}',
         ),
       );
-      final seedLifecycle = AccountCacheLifecycle();
-      final seedBoards = EnvelopeCache(
-        directory: support,
-        lifecycle: seedLifecycle,
-      );
-      for (final account in [accountA, accountB]) {
-        await seedBoards.put(
-          '${account.id}-projects',
-          Envelope.parse({
-            'item': {
-              'id': 'board-${account.userId}',
-              'name': 'cached board ${account.userId}',
-            },
-          }),
-        );
-      }
-      final seedImages = AccountImageCacheManager(
-        cacheLocation: _cacheLocationFor(support),
-        createRepository: _cacheRepositoryAt(support),
-        lifecycle: seedLifecycle,
-      );
-      for (final account in [accountA, accountB]) {
-        final url = 'https://fallback-removal.example/${account.userId}.png';
-        await seedImages
-            .forAccount(account.id)
-            .putFile(
-          url,
-          Uint8List.fromList(account.userId.codeUnits),
-          key: plankaImageCacheKey(account.id, url),
-        );
-      }
-      await seedImages.dispose();
-      await Process.run('chmod', ['775', dataHome.path]);
-
       final realPlatform = cachePlatformName;
       final realDataHome = linuxXdgDataHomePath;
       final realHome = homeDirectory;
@@ -580,6 +545,45 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+      final seedLifecycle = AccountCacheLifecycle();
+      final seedBoards = EnvelopeCache(
+        lifecycle: seedLifecycle,
+      );
+      for (final account in [accountA, accountB]) {
+        await seedBoards.put(
+          '${account.id}-projects',
+          Envelope.parse({
+            'item': {
+              'id': 'board-${account.userId}',
+              'name': 'cached board ${account.userId}',
+            },
+          }),
+        );
+      }
+      final seedImages = AccountImageCacheManager(
+        lifecycle: seedLifecycle,
+      );
+      for (final account in [accountA, accountB]) {
+        final url = 'https://fallback-removal.example/${account.userId}.png';
+        await seedImages
+            .forAccount(account.id)
+            .putFile(
+          url,
+          Uint8List.fromList(account.userId.codeUnits),
+          key: plankaImageCacheKey(account.id, url),
+        );
+      }
+      await seedImages.dispose();
+      final registry = Directory(
+        p.join(home.path, '.local', 'share', '.planka-cache-support-roots'),
+      );
+      expect(registry.listSync(), hasLength(1));
+      await Process.run('chmod', ['775', dataHome.path]);
+      resetCachePermissionProcessStateForTesting();
+      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+      expect(registry.listSync(), isEmpty);
+      resetCachePermissionProcessStateForTesting();
+
       final store = AccountStore(FakeStorage());
       await store.save([accountA, accountB]);
       final lifecycle = AccountCacheLifecycle();
@@ -613,6 +617,7 @@ void main() {
         isTrue,
       );
 
+      resetCachePermissionProcessStateForTesting();
       final relaunchedBoards = EnvelopeCache(lifecycle: lifecycle);
       final offlineBoard = await relaunchedBoards.get(
         '${accountB.id}-projects',

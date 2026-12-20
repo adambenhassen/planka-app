@@ -175,7 +175,7 @@ class EnvelopeCache {
       }
     }
     // Secure the shared root directly, but leave the legacy tree walk to the
-    // startup sweep. The account bucket below is fully restricted before use.
+    // startup sweep. Restrict only the bucket and files used by this request.
     await restrictCacheDirectory(root.path);
     if (!await _realDirectoryExists(root)) {
       throw FileSystemException(
@@ -208,13 +208,9 @@ class EnvelopeCache {
     _preparedBuckets.removeWhere((path) => p.basename(path) == accountBucket);
   }
 
-  /// Creates an account bucket owner-only. A bucket that this call creates is
-  /// removed again when its restriction fails, so the next write creates it
-  /// and retries the chmod. Otherwise a bucket left at the default mode would
-  /// look finished to every later write and every later launch, because an
-  /// existing bucket is not restricted again. Only first-time creation is
-  /// serialized, so no other write can use a bucket that is about to be
-  /// removed; a bucket already prepared here is not queued behind others.
+  /// Serializes first use so no caller can use a newly created bucket while
+  /// a failed permission check is removing it. Existing buckets are checked
+  /// directly on first use, including those left by failed cleanup.
   Future<void> _createRestrictedDirectory(Directory directory) async {
     if (_preparedBuckets.contains(directory.path)) {
       if (await _realDirectoryExists(directory)) return;
@@ -225,13 +221,8 @@ class EnvelopeCache {
     final creation = _directoryCreations.then((_) async {
       final marker = _bucketMarker(directory);
       if (await _realDirectoryExists(directory)) {
-        // A marked bucket was restricted when it was prepared, so it is not
-        // walked again. An unmarked one may hold entries that a failed
-        // restriction left at the default mode, so its tree is restricted.
-        if (cachePermissionsApply && !await marker.exists()) {
-          await restrictCacheTree(directory.path);
-          await writeCacheFile(marker, '');
-        }
+        // Only startup can certify an existing bucket as fully swept.
+        await restrictCacheDirectory(directory.path);
         if (!await _realDirectoryExists(directory)) {
           throw FileSystemException(
             'Envelope cache account bucket is missing',
@@ -890,6 +881,7 @@ class EnvelopeCache {
         source = await _legacyFile(key);
         if (!await source.exists()) return null;
       }
+      await restrictCacheFile(source.path);
       final Object? decoded;
       try {
         decoded = jsonDecode(redactDiagnostic(await source.readAsString()));
@@ -923,8 +915,9 @@ class EnvelopeCache {
   /// at that path is treated as fail-closed too, because a blocked marker
   /// write must never make stale content readable again.
   Future<bool> _markerExists(File marker) async {
-    return await FileSystemEntity.type(marker.path, followLinks: false) !=
-        FileSystemEntityType.notFound;
+    final type = await FileSystemEntity.type(marker.path, followLinks: false);
+    if (type == FileSystemEntityType.file) await restrictCacheFile(marker.path);
+    return type != FileSystemEntityType.notFound;
   }
 
   Future<Directory> _directory() async {

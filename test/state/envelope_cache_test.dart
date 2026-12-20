@@ -278,18 +278,19 @@ void main() {
   test(
     'an existing world-readable envelope is restricted on first use',
     () async {
-    if (Platform.isWindows) return;
-    final bucket = Directory('${dir.path}/envelope_cache/unscoped')
-      ..createSync(recursive: true);
-      final legacy = File('${bucket.path}/legacy.json')
-        ..writeAsStringSync('{}');
-    await chmod('755', bucket.path);
-    await chmod('644', legacy.path);
+      if (Platform.isWindows) return;
+      final bucket = Directory('${dir.path}/envelope_cache/unscoped')
+        ..createSync(recursive: true);
+      final digest = sha256.convert(utf8.encode('k'));
+      final legacy = File('${bucket.path}/$digest.json')
+        ..writeAsStringSync(jsonEncode(env('hello').raw));
+      await chmod('755', bucket.path);
+      await chmod('644', legacy.path);
 
-    await cache.put('k', env('hello'));
+      expect((await cache.get('k'))?.item['name'], 'hello');
 
-    expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
-    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+      expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+      expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
     },
   );
 
@@ -343,6 +344,7 @@ void main() {
       await relaunched.put('$account-board', env('after launch'));
 
       expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+      await restrictCacheTreeOnce(root);
       expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
     },
   );
@@ -474,6 +476,7 @@ void main() {
 
       expect((await cache.get('$account-board'))!.item['name'], 'second');
       expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
+      await restrictCacheTreeOnce(bucket.parent);
       expect(FileStat.statSync('${bucket.path}/late.json').mode & 0x1FF, 0x180);
     },
   );
@@ -526,21 +529,36 @@ void main() {
     final bucket = Directory(
       '${root.path}/account-${sha256.convert(utf8.encode(account))}',
     )..createSync(recursive: true);
-    File('${bucket.path}/legacy.json').writeAsStringSync('{}');
+    final legacy = File('${bucket.path}/legacy.json')..writeAsStringSync('{}');
+    await chmod('644', legacy.path);
+    final boards = <String, File>{};
+    for (var i = 0; i < 5; i++) {
+      final key = '$account-board-$i';
+      final digest = sha256.convert(utf8.encode(key));
+      final file = File('${bucket.path}/$digest.json')
+        ..writeAsStringSync(jsonEncode(env('board-$i').raw));
+      await chmod('644', file.path);
+      boards[key] = file;
+    }
     final fresh = EnvelopeCache(
       directory: dir,
       lifecycle: AccountCacheLifecycle(),
     );
 
-    await Future.wait([
-      for (var i = 0; i < 5; i++) fresh.get('$account-board-$i'),
-    ]);
+    final results = await Future.wait(boards.keys.map(fresh.get));
 
-    // Whatever the number of restrict calls, the outcome is what matters: the
-    // legacy entry and the bucket end owner-only, and the bucket is marked.
+    expect(results, everyElement(isNotNull));
     expect(FileStat.statSync(bucket.path).mode & 0x1FF, 0x1C0);
     expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
-    expect(FileStat.statSync('${bucket.path}/legacy.json').mode & 0x1FF, 0x180);
+    for (final board in boards.values) {
+      expect(FileStat.statSync(board.path).mode & 0x1FF, 0x180);
+    }
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x1A4);
+    expect(cacheBucketPreparationMarker(bucket).existsSync(), isFalse);
+
+    await restrictCacheTreeOnce(root);
+    expect(FileStat.statSync(legacy.path).mode & 0x1FF, 0x180);
+    expect(cacheBucketPreparationMarker(bucket).existsSync(), isTrue);
   });
 
   test(
@@ -554,10 +572,12 @@ void main() {
       final accountBucket = Directory(
         '${root.path}/account-${sha256.convert(utf8.encode(account))}',
       )..createSync();
-      final unrelatedBucket = Directory('${root.path}/unrelated-account')
-        ..createSync();
-      final unrelated = File('${unrelatedBucket.path}/legacy.json')
+      final board = File(
+        '${accountBucket.path}/${sha256.convert(utf8.encode(key))}.json',
+      )..writeAsStringSync(jsonEncode(env('offline').raw));
+      final unrelated = File('${accountBucket.path}/legacy.json')
         ..writeAsStringSync('{}');
+      await chmod('644', board.path);
       await chmod('644', unrelated.path);
 
       final entered = Completer<void>();
@@ -585,12 +605,18 @@ void main() {
           (_) => false,
         ),
       ]);
+      final markedBeforeSweep = cacheBucketPreparationMarker(accountBucket)
+          .existsSync();
+      final boardMode = FileStat.statSync(board.path).mode & 0x1FF;
       release.complete();
       released = true;
       await sweep;
 
       expect(completedBeforeSweep, isTrue);
-      expect(await read, isNull);
+      expect((await read)?.item['name'], 'offline');
+      expect(boardMode, 0x180);
+      expect(markedBeforeSweep, isFalse);
+      expect(cacheBucketPreparationMarker(accountBucket).existsSync(), isTrue);
       expect(FileStat.statSync(root.path).mode & 0x1FF, 0x1C0);
       expect(FileStat.statSync(accountBucket.path).mode & 0x1FF, 0x1C0);
     },

@@ -344,7 +344,14 @@ Future<void> _rememberCacheSupportRoot(
   }
 }
 
-Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
+typedef _SupportRootRecord = ({
+  File marker,
+  String contents,
+  String path,
+  bool legacy,
+});
+
+Stream<_SupportRootRecord> _cacheSupportRootRecords() async* {
   // Upgrades may still have the older raw-path markers under ~/.cache.
   final registries = <({Directory directory, bool legacy})>[];
   final registry = await _cacheSupportRootRegistryDirectory(create: false);
@@ -354,7 +361,6 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
     registries.add((directory: legacyRegistry, legacy: true));
   }
 
-  final directories = <Directory>[];
   for (final entry in registries) {
     await for (final marker in entry.directory.list(followLinks: false)) {
       final name = p.basename(marker.path);
@@ -409,39 +415,76 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
           '${redactDiagnostic(marker.path)}',
         );
       }
-      final pathType = await FileSystemEntity.type(path, followLinks: false);
-      if (pathType == FileSystemEntityType.notFound) continue;
-      if (pathType != FileSystemEntityType.directory) {
-        throw CachePermissionFailure(
-          'Recorded cache support target is not a directory at '
-          '${redactDiagnostic(path)}',
-        );
-      }
-      final resolved = p.normalize(await _resolveLinks(path));
-      if (resolved != path) {
-        throw CachePermissionFailure(
-          'Recorded cache support root resolves to a different path at '
-          '${redactDiagnostic(path)}',
-        );
-      }
-      if (await isSharedTemporaryLocation(path) ||
-          await _directoryIsWritableByOthers(path)) {
-        throw CachePermissionFailure(
-          'Recorded cache support target is no longer private at '
-          '${redactDiagnostic(path)}',
-        );
-      }
-      final supportOwnership = await _entriesOwnedByCurrentUser([path]);
-      if (supportOwnership == null || !supportOwnership.contains(path)) {
-        throw CachePermissionFailure(
-          'Recorded cache support target ownership could not be verified at '
-          '${redactDiagnostic(path)}',
-        );
-      }
-      _ownershipCheckedCacheSupportDirectories.add(path);
-      if (!entry.legacy) _recordedCacheSupportRootPaths.add(contents);
-      directories.add(Directory(path));
+      yield (
+        marker: File(marker.path),
+        contents: contents,
+        path: path,
+        legacy: entry.legacy,
+      );
     }
+  }
+}
+
+/// A completed migration no longer needs its shared source for future purges.
+/// Keep the record on any uncertainty, including leftover index side files.
+Future<void> _retireMigratedSupportRoot(Directory source) async {
+  if (cachePlatformName() != 'linux' ||
+      !await source.exists() ||
+      !await _isSharedOrWritableCacheDirectory(source.path)) {
+    return;
+  }
+  await for (final record in _cacheSupportRootRecords()) {
+    if (record.path != source.path) continue;
+    if (await _resolveLinks(record.path) != record.path) return;
+    final owned = await _entriesOwnedByCurrentUser([record.path]);
+    if (owned == null || !owned.contains(record.path)) return;
+    await for (final entry in source.list(followLinks: false)) {
+      final name = p.basename(entry.path);
+      if (_boardCacheRoots.contains(name) || name.startsWith('planka-images-')) {
+        return;
+      }
+    }
+    await record.marker.delete();
+    _recordedCacheSupportRootPaths.remove(record.contents);
+  }
+}
+
+Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
+  final directories = <Directory>[];
+  await for (final record in _cacheSupportRootRecords()) {
+    final path = record.path;
+    final pathType = await FileSystemEntity.type(path, followLinks: false);
+    if (pathType == FileSystemEntityType.notFound) continue;
+    if (pathType != FileSystemEntityType.directory) {
+      throw CachePermissionFailure(
+        'Recorded cache support target is not a directory at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    final resolved = p.normalize(await _resolveLinks(path));
+    if (resolved != path) {
+      throw CachePermissionFailure(
+        'Recorded cache support root resolves to a different path at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    if (await isSharedTemporaryLocation(path) ||
+        await _directoryIsWritableByOthers(path)) {
+      throw CachePermissionFailure(
+        'Recorded cache support target is no longer private at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    final supportOwnership = await _entriesOwnedByCurrentUser([path]);
+    if (supportOwnership == null || !supportOwnership.contains(path)) {
+      throw CachePermissionFailure(
+        'Recorded cache support target ownership could not be verified at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    _ownershipCheckedCacheSupportDirectories.add(path);
+    if (!record.legacy) _recordedCacheSupportRootPaths.add(record.contents);
+    directories.add(Directory(path));
   }
   return directories;
 }
@@ -1154,7 +1197,7 @@ Future<List<Directory>> cacheSupportDirectoriesForPurge() async {
   }
   final fallbacks = <String>{
     ..._privateCacheSupportDirectories,
-    if (cachePlatformName() == 'linux' &&
+    if ((cachePlatformName() == 'linux' || cachePlatformName() == 'macos') &&
         (homeDirectory()?.isNotEmpty ?? false))
       (await cacheFallbackDirectory(_linuxApplicationId)).path,
   };
@@ -1638,7 +1681,9 @@ Future<String> resolveCacheLocationPath(String path) => _resolveLinks(path);
 final _sharedSupportMigrations = <String, Future<void>>{};
 Future<void> _cacheSupportMutationTail = Future<void>.value();
 
-Future<T> _serializeCacheSupportMutation<T>(
+/// Orders migration, index snapshots and removal. Resolve support locations
+/// before entering this queue, since preparing a location may itself migrate.
+Future<T> serializeCacheSupportMutation<T>(
   String operationName,
   Future<T> Function() action,
 ) {
@@ -1675,7 +1720,7 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   final existing = _sharedSupportMigrations[key];
   if (existing != null) return existing;
   late final Future<void> migration;
-  migration = _serializeCacheSupportMutation(
+  migration = serializeCacheSupportMutation(
     'shared-support-migration',
     () async {
       try {
@@ -1715,6 +1760,17 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
           return;
         }
         await _writeSharedSupportMigrationMarker(to, from);
+        try {
+          await _retireMigratedSupportRoot(from);
+        } catch (error, stackTrace) {
+          // A registry failure must not block the migrated offline cache.
+          // Purge still validates every remaining record and fails closed.
+          logCacheFailure(
+            'migrated cache support record could not be retired',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
       } catch (_) {
         if (identical(_sharedSupportMigrations[key], migration)) {
           _sharedSupportMigrations.remove(key);
@@ -2158,6 +2214,31 @@ Future<bool> _moveBoardRoot(
   return true;
 }
 
+typedef ImageIndexImport = void Function(List<ParsedCacheIndexEntry>);
+final _openImageIndexes = <String, Set<ImageIndexImport>>{};
+
+/// Subscribe while opening the JSON index inside the support mutation queue.
+/// A retry can recover rows after the repository loaded an empty fallback.
+VoidCallback watchImageIndexImports(
+  String path,
+  ImageIndexImport importRows,
+) {
+  final listeners = _openImageIndexes.putIfAbsent(path, () => {});
+  listeners.add(importRows);
+  return () {
+    listeners.remove(importRows);
+    if (listeners.isEmpty) _openImageIndexes.remove(path);
+  };
+}
+
+void _publishImageIndexRows(String path, List<ParsedCacheIndexEntry> rows) {
+  final listeners = _openImageIndexes[path];
+  if (listeners == null) return;
+  for (final importRows in listeners) {
+    importRows(rows);
+  }
+}
+
 Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
   final owned = await _entriesOwnedByCurrentUser([sourcePath]);
   if (owned == null || !owned.contains(sourcePath)) {
@@ -2218,6 +2299,12 @@ Future<bool> _moveSharedImageCacheFile(String sourcePath, Directory to) async {
     );
     return false;
   }
+  // Publish recovered rows before removing their last source copy. Saves
+  // queued during migration will take their snapshots after this import.
+  if (!reconciled && _openImageIndexes.containsKey(target.path)) {
+    final rows = jsonDecode(await target.readAsString()) as List<dynamic>;
+    _publishImageIndexRows(target.path, parseCacheIndexEntries(rows));
+  }
   try {
     await legacySharedCacheEntryDelete(sourcePath);
   } catch (error, stackTrace) {
@@ -2263,9 +2350,10 @@ Future<bool> _reconcileSharedImageIndexes(File source, File target) async {
     return false;
   }
 
+  final imported = parseCacheIndexEntries(sourceEntries);
   final entriesByKey = <String, Map<String, dynamic>>{};
   for (final entry in [
-    ...parseCacheIndexEntries(sourceEntries),
+    ...imported,
     ...parseCacheIndexEntries(targetEntries),
   ]) {
     entriesByKey[entry.cacheObject.key] = entry.json;
@@ -2276,7 +2364,9 @@ Future<bool> _reconcileSharedImageIndexes(File source, File target) async {
   }
   final reconciled = jsonEncode(entries);
   await writeCacheFile(target, reconciled);
-  return await target.readAsString() == reconciled;
+  if (await target.readAsString() != reconciled) return false;
+  _publishImageIndexRows(target.path, imported);
+  return true;
 }
 
 void _logSharedBoardRootRejection(
@@ -2307,7 +2397,7 @@ Future<bool> _sameFileBytes(File left, File right) async {
 /// private fallback. Account removal calls this before normal directory
 /// preparation, so a failed earlier migration cannot leave revived data.
 Future<void> purgeLegacyBoardCache(String accountId) =>
-    _serializeCacheSupportMutation('legacy-board-purge', () {
+    serializeCacheSupportMutation('legacy-board-purge', () {
       return _purgeLegacyBoardCache(accountId);
     });
 

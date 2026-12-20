@@ -899,14 +899,17 @@ void main() {
     const channel = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var support = p.join(pathFixtures.path, 'shared-root', 'support');
     messenger.setMockMethodCallHandler(channel, (call) async {
       return call.method == 'getApplicationSupportDirectory'
-          ? p.join(pathFixtures.path, 'shared-root', 'support')
+          ? support
           : null;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-    await resolvePrivateCacheSupportDirectory();
+    expect((await prepareCacheSupportDirectory()).path, fallback.path);
+    resetCachePermissionProcessStateForTesting();
+    support = p.join(pathFixtures.path, 'normal-support');
     final directories = await cacheSupportDirectoriesForPurge();
 
     expect(

@@ -885,7 +885,7 @@ class AccountImageCacheManager {
       }
     }
 
-    if (purgeDefaultLinuxNamespace) {
+    Future<void> purgeLinuxNamespace() async {
       try {
         final namespace = _plankaImageCacheNamespace(accountId);
         final directories = await cacheSupportDirectoriesForPurge();
@@ -972,6 +972,14 @@ class AccountImageCacheManager {
         firstFailure ??= error;
         firstFailureStack ??= stackTrace;
       }
+    }
+
+    // Drain the manager first. Its last open or save may need the same queue.
+    if (purgeDefaultLinuxNamespace) {
+      await serializeCacheSupportMutation(
+        'linux-media-purge',
+        purgeLinuxNamespace,
+      );
     }
 
     if (firstFailure != null) {
@@ -1285,6 +1293,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   Completer<bool>? _opening;
   Timer? _saveTimer;
   Future<void> _saveTail = Future<void>.value();
+  void Function()? _stopImports;
   bool _retired = false;
 
   void retireWrites() {
@@ -1309,7 +1318,10 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
       attempt.future.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
     );
     try {
-      await _readFile();
+      await serializeCacheSupportMutation('image-index-open', () async {
+        await _readFile();
+        _stopImports = watchImageIndexImports(_file.path, _importRows);
+      });
       attempt.complete(true);
       return true;
     } catch (error, stackTrace) {
@@ -1318,6 +1330,18 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
       rethrow;
     } finally {
       if (identical(_opening, attempt)) _opening = null;
+    }
+  }
+
+  void _importRows(List<ParsedCacheIndexEntry> rows) {
+    if (_retired) return;
+    for (final entry in rows) {
+      final object = entry.cacheObject;
+      // Preserve live keys and IDs, including edits still awaiting a save.
+      if (_cacheObjects.containsKey(object.key)) continue;
+      final id = _nextId++;
+      _cacheObjects[object.key] = object.copyWith(id: id);
+      _jsonCache[id] = {...entry.json, '_id': id};
     }
   }
 
@@ -1485,13 +1509,20 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     if (_retired) {
       // Removal must drain even a snapshot already writing when the account
       // was retired, without publishing another snapshot on close.
+      _stopImports?.call();
+      _stopImports = null;
       await deleteDataFile();
       return _openConnections == 0;
     }
     if (_openConnections > 0) return false;
     _saveTimer?.cancel();
     _saveTimer = null;
-    await _saveSnapshot();
+    try {
+      await _saveSnapshot();
+    } finally {
+      _stopImports?.call();
+      _stopImports = null;
+    }
     return true;
   }
 
@@ -1511,7 +1542,9 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     _cacheObjects.clear();
     _jsonCache.clear();
     _nextId = 1;
-    await deleteOwnedLegacyCacheEntry(_file.path, allowDirectory: false);
+    await serializeCacheSupportMutation('image-index-delete', () {
+      return deleteOwnedLegacyCacheEntry(_file.path, allowDirectory: false);
+    });
   }
 
   void _scheduleSave() {
@@ -1532,18 +1565,9 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   }
 
   Future<void> _saveSnapshot() {
-    final contents = jsonEncode(
-      _jsonCache.values.map((object) => object).toList(),
-    );
-    final save = _saveTail
-        .catchError((Object error, StackTrace stackTrace) {
-          logCacheFailure(
-            'previous cache index persistence failed',
-            error: error,
-            stackTrace: stackTrace,
-          );
-        })
-        .then<void>((_) => writeCacheFile(_file, contents));
+    final save = serializeCacheSupportMutation('image-index-save', () {
+      return writeCacheFile(_file, jsonEncode(_jsonCache.values.toList()));
+    });
     _saveTail = save;
     return save;
   }
@@ -1725,8 +1749,11 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
     );
     await restrictCacheIndex(index);
-    if (!Platform.isMacOS && !await File(index).exists()) {
-      await writeCacheFile(File(index), '[]');
+    if (!Platform.isMacOS) {
+      await serializeCacheSupportMutation('image-index-create', () async {
+        final file = File(index);
+        if (!await file.exists()) await writeCacheFile(file, '[]');
+      });
     }
     final store = indexStoreFactory(index);
     final ready = _IndexStoreReady(index, store, _IndexOpenState());

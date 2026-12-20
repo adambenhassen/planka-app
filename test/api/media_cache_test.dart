@@ -1208,6 +1208,14 @@ void main() {
     expect(indexA.existsSync(), isTrue);
     expect(indexB.existsSync(), isTrue);
 
+    final fallback = Directory(p.join(root.path, 'fallback'))..createSync();
+    final realFallback = cacheFallbackDirectory;
+    addTearDown(() => cacheFallbackDirectory = realFallback);
+    cacheFallbackDirectory = (_) async => fallback;
+    final oldA = await indexA.copy(p.join(fallback.path, '$namespaceA.db'));
+    final oldB = await indexB.copy(p.join(fallback.path, '$namespaceB.db'));
+    resetCachePermissionProcessStateForTesting();
+
     final purge = AccountImageCacheManager(
       fileService: _RecordingFileService(),
     );
@@ -1216,6 +1224,8 @@ void main() {
 
     expect(indexA.existsSync(), isFalse);
     expect(indexB.existsSync(), isTrue);
+    expect(oldA.existsSync(), isFalse);
+    expect(oldB.existsSync(), isTrue);
     final repositoryA = CacheObjectProvider(path: indexA.path);
     expect(await repositoryA.open(), isTrue);
     expect(await repositoryA.getAllObjects(), isEmpty);
@@ -2531,6 +2541,122 @@ void main() {
       await restartedImages.dispose();
     },
   );
+
+  group('Linux image migration retry', () {
+    const account = 'https://planka.example#retry-index';
+    const url = 'https://planka.example/media/retry.png';
+    late File source;
+    late File target;
+    late String key;
+    late AccountImageCacheManager images;
+    late Future<List<int>> Function(File) readBytes;
+
+    setUp(() async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_retry_index');
+      addTearDown(() => root.delete(recursive: true));
+      final xdg = Directory(p.join(root.path, 'shared'))..createSync();
+      await Process.run('chmod', ['777', xdg.path]);
+      final support = Directory(p.join(xdg.path, 'app.planka.planka_app'))
+        ..createSync();
+      final fallback = Directory(p.join(root.path, 'fallback'));
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      readBytes = cacheSharedSupportMigrationReadBytes;
+      addTearDown(() {
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        cacheSharedSupportMigrationReadBytes = readBytes;
+        resetCachePermissionProcessStateForTesting();
+      });
+      linuxXdgDataHomePath = () => xdg.path;
+      cacheFallbackDirectory = (_) async => fallback;
+      resetCachePermissionProcessStateForTesting();
+      _mockPathProvider(support, root);
+
+      final name = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      source = File(p.join(support.path, '$name.json'));
+      target = File(p.join(fallback.path, '$name.json'));
+      final image = File(p.join(support.path, name, 'retry.png'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('offline');
+      key = await _indexCachedImage(source, image, account, url);
+      cacheSharedSupportMigrationReadBytes = (file) async {
+        if (file.path == source.path) throw FileSystemException('copy failed');
+        return readBytes(file);
+      };
+      images = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+      addTearDown(images.dispose);
+    });
+
+    test('preserves recovered rows across a live index close', () async {
+      if (!Platform.isLinux) return;
+      final live = images.forAccount(account);
+      expect(await live.getFileFromCache(key, ignoreMemCache: true), isNull);
+      expect(jsonDecode(target.readAsStringSync()), isEmpty);
+      expect(source.existsSync(), isTrue);
+
+      cacheSharedSupportMigrationReadBytes = readBytes;
+      await prepareCacheSupportDirectory();
+      expect(source.existsSync(), isFalse);
+      final recovered = await live.getFileFromCache(key, ignoreMemCache: true);
+      await images.dispose();
+
+      final cold = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+      addTearDown(cold.dispose);
+      final offline = await cold
+          .forAccount(account)
+          .getFileFromCache(key, ignoreMemCache: true);
+      expect(await offline?.file.readAsString(), 'offline');
+      expect(await recovered?.file.readAsString(), 'offline');
+    });
+
+    test('finishes before media purge after a failed open', () async {
+      if (!Platform.isLinux) return;
+      final realRead = cacheIndexReadAsString;
+      addTearDown(() => cacheIndexReadAsString = realRead);
+      cacheIndexReadAsString = (_) async => throw FileSystemException('open');
+      final live = images.forAccount(account);
+      await expectLater(
+        live.getFileFromCache(key, ignoreMemCache: true),
+        throwsA(isA<CacheOperationException>()),
+      );
+      cacheIndexReadAsString = realRead;
+      await target.delete();
+      final opened = Completer<void>();
+      final release = Completer<void>();
+      final starts = <String>[];
+      final observer = cacheSupportMutationStartObserver;
+      cacheSupportMutationStartObserver = starts.add;
+      addTearDown(() {
+        cacheSupportMutationStartObserver = observer;
+        if (!release.isCompleted) release.complete();
+      });
+      cacheSharedSupportMigrationReadBytes = (file) async {
+        if (file.path != source.path) return readBytes(file);
+        final handle = await file.open();
+        try {
+          opened.complete();
+          await release.future;
+          return await handle.read(await handle.length());
+        } finally {
+          await handle.close();
+        }
+      };
+      final retry = prepareCacheSupportDirectory();
+      await opened.future.timeout(const Duration(seconds: 5));
+      final removal = images.purgeAccount(account);
+      await Future<void>.delayed(Duration.zero);
+      expect(starts, ['shared-support-migration']);
+      release.complete();
+      await retry;
+      await removal;
+      expect(starts, ['shared-support-migration', 'linux-media-purge']);
+      expect(source.existsSync(), isFalse);
+      expect(target.existsSync(), isFalse);
+    });
+  });
 
   test(
     'Linux migration completion is scoped to the source support directory',
