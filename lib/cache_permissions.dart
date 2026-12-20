@@ -124,7 +124,7 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   if (cachePlatformName() == 'linux' &&
       !supportOriginIsShared &&
       !supportTargetIsShared) {
-    await _rememberCacheSupportRoot(resolvedSupport);
+    await _rememberCacheSupportRoot(support, resolvedSupport);
   }
   if (!supportOriginIsShared && !supportTargetIsShared) {
     // Keep using a private fallback from an earlier launch. If the XDG data
@@ -254,17 +254,38 @@ Future<Directory> _applicationSupportDirectoryWithoutSharedCreation() async {
   return Directory(candidates.first);
 }
 
-Future<void> _rememberCacheSupportRoot(Directory support) async {
+Future<void> _rememberCacheSupportRoot(
+  Directory sourceSupport,
+  Directory resolvedSupport,
+) async {
   try {
-    final path = p.normalize(await _resolveLinks(support.path));
-    if (!p.isAbsolute(path) || !_isKnownApplicationSupportRoot(path)) return;
-    if (_recordedCacheSupportRootPaths.contains(path)) return;
+    final source = p.normalize(sourceSupport.path);
+    final resolved = p.normalize(await _resolveLinks(resolvedSupport.path));
+    if (!p.isAbsolute(source) ||
+        !p.isAbsolute(resolved) ||
+        !_isKnownApplicationSupportRoot(source)) {
+      return;
+    }
+    final home = homeDirectory();
+    if (home == null || home.isEmpty) {
+      final dataHome = linuxXdgDataHomePath();
+      if (dataHome == null || dataHome.isEmpty) return;
+      throw CachePermissionFailure(
+        'A home directory is required to record custom cache support roots',
+      );
+    }
+    final contents = jsonEncode({'source': source, 'resolved': resolved});
+    if (_recordedCacheSupportRootPaths.contains(contents)) return;
     final registry = await _cacheSupportRootRegistryDirectory(create: true);
-    if (registry == null) return;
+    if (registry == null) {
+      throw CachePermissionFailure(
+        'Cache support root registry is unavailable',
+      );
+    }
     final marker = File(
       p.join(
         registry.path,
-        '$_cacheSupportRootMarkerPrefix${sha256.convert(utf8.encode(path))}',
+        '$_cacheSupportRootMarkerPrefix${sha256.convert(utf8.encode(contents))}',
       ),
     );
     final markerType = await FileSystemEntity.type(
@@ -287,19 +308,31 @@ Future<void> _rememberCacheSupportRoot(Directory support) async {
         );
       }
       await restrictCacheFile(marker.path);
-      if (await marker.readAsString() == path) {
-        _recordedCacheSupportRootPaths.add(path);
+      if (await marker.readAsString() == contents) {
+        _recordedCacheSupportRootPaths.add(contents);
         return;
       }
     }
-    await writeCacheFile(marker, path);
-    _recordedCacheSupportRootPaths.add(path);
-  } catch (error, stackTrace) {
+    await writeCacheFile(marker, contents);
+    _recordedCacheSupportRootPaths.add(contents);
+  } on CachePermissionFailure catch (error, stackTrace) {
     logCacheFailure(
       'cache support root could not be recorded '
-      'path=${redactDiagnostic(support.path)}',
+      'path=${redactDiagnostic(sourceSupport.path)}',
       error: error,
       stackTrace: stackTrace,
+    );
+    rethrow;
+  } on Object catch (error, stackTrace) {
+    logCacheFailure(
+      'cache support root could not be recorded '
+      'path=${redactDiagnostic(sourceSupport.path)}',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    throw CachePermissionFailure(
+      'Cache support root registry could not be updated',
+      cause: RedactedCacheCause(error, stackTrace),
     );
   }
 }
@@ -327,19 +360,37 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
       );
     }
     await restrictCacheFile(entry.path);
-    final path = p.normalize(await File(entry.path).readAsString());
-    final expectedHash = sha256.convert(utf8.encode(path)).toString();
-    if (!p.isAbsolute(path) ||
-        !_isKnownApplicationSupportRoot(path) ||
+    final contents = await File(entry.path).readAsString();
+    final expectedHash = sha256.convert(utf8.encode(contents)).toString();
+    final decoded = jsonDecode(contents);
+    if (decoded is! Map<String, dynamic> ||
+        decoded['source'] is! String ||
+        decoded['resolved'] is! String ||
         name != '$_cacheSupportRootMarkerPrefix$expectedHash') {
       throw CachePermissionFailure(
         'Cache support root marker contents are invalid at '
         '${redactDiagnostic(entry.path)}',
       );
     }
-    if (await FileSystemEntity.type(path, followLinks: false) !=
-        FileSystemEntityType.directory) {
+    final source = p.normalize(decoded['source'] as String);
+    final path = p.normalize(decoded['resolved'] as String);
+    if (!p.isAbsolute(source) ||
+        !p.isAbsolute(path) ||
+        !_isKnownApplicationSupportRoot(source)) {
+      throw CachePermissionFailure(
+        'Cache support root marker paths are invalid at '
+        '${redactDiagnostic(entry.path)}',
+      );
+    }
+    final pathType = await FileSystemEntity.type(path, followLinks: false);
+    if (pathType == FileSystemEntityType.notFound) {
       continue;
+    }
+    if (pathType != FileSystemEntityType.directory) {
+      throw CachePermissionFailure(
+        'Recorded cache support target is not a directory at '
+        '${redactDiagnostic(path)}',
+      );
     }
     final resolved = p.normalize(await _resolveLinks(path));
     if (resolved != path) {
@@ -348,7 +399,22 @@ Future<List<Directory>> _recordedCacheSupportRootsForPurge() async {
         '${redactDiagnostic(path)}',
       );
     }
+    if (await isSharedTemporaryLocation(path) ||
+        await _directoryIsWritableByOthers(path)) {
+      throw CachePermissionFailure(
+        'Recorded cache support target is no longer private at '
+        '${redactDiagnostic(path)}',
+      );
+    }
+    final supportOwnership = await _entriesOwnedByCurrentUser([path]);
+    if (supportOwnership == null || !supportOwnership.contains(path)) {
+      throw CachePermissionFailure(
+        'Recorded cache support target ownership could not be verified at '
+        '${redactDiagnostic(path)}',
+      );
+    }
     _ownershipCheckedCacheSupportDirectories.add(path);
+    _recordedCacheSupportRootPaths.add(contents);
     directories.add(Directory(path));
   }
   return directories;
@@ -372,37 +438,49 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
     throw CachePermissionFailure('Home directory for cache roots is relative');
   }
   final resolvedHome = await _resolveLinks(home);
-  final cacheRoot = Directory(p.join(resolvedHome, '.cache'));
-  var cacheRootType = await FileSystemEntity.type(
-    cacheRoot.path,
+  final dataRoot = Directory(
+    await _resolveLinks(p.join(resolvedHome, '.local', 'share')),
+  );
+  var dataRootType = await FileSystemEntity.type(
+    dataRoot.path,
     followLinks: false,
   );
-  if (cacheRootType == FileSystemEntityType.notFound) {
+  if (dataRootType == FileSystemEntityType.notFound) {
     if (!create) return null;
-    await cacheRoot.create(recursive: true);
-    await restrictCacheDirectory(cacheRoot.path);
-    cacheRootType = await FileSystemEntity.type(
-      cacheRoot.path,
+    if (await _isSharedOrWritableCacheDirectory(dataRoot.path)) {
+      throw CachePermissionFailure(
+        'Cache root storage parent is writable by other users at '
+        '${redactDiagnostic(p.dirname(dataRoot.path))}',
+      );
+    }
+    await dataRoot.create(recursive: true);
+    dataRootType = await FileSystemEntity.type(
+      dataRoot.path,
       followLinks: false,
     );
   }
-  if (cacheRootType != FileSystemEntityType.directory) {
+  if (dataRootType != FileSystemEntityType.directory) {
     throw CachePermissionFailure(
-      'Cache root parent is not a directory at '
-      '${redactDiagnostic(cacheRoot.path)}',
+      'Cache root storage is not a directory at '
+      '${redactDiagnostic(dataRoot.path)}',
     );
   }
-  final cacheRootOwnership = await _entriesOwnedByCurrentUser([cacheRoot.path]);
-  if (cacheRootOwnership == null ||
-      !cacheRootOwnership.contains(cacheRoot.path)) {
+  if (await _directoryIsWritableByOthers(dataRoot.path)) {
     throw CachePermissionFailure(
-      'Cache root parent ownership could not be verified at '
-      '${redactDiagnostic(cacheRoot.path)}',
+      'Cache root storage is writable by other users at '
+      '${redactDiagnostic(dataRoot.path)}',
+    );
+  }
+  final dataRootOwnership = await _entriesOwnedByCurrentUser([dataRoot.path]);
+  if (dataRootOwnership == null || !dataRootOwnership.contains(dataRoot.path)) {
+    throw CachePermissionFailure(
+      'Cache root storage ownership could not be verified at '
+      '${redactDiagnostic(dataRoot.path)}',
     );
   }
 
   final registry = Directory(
-    p.join(cacheRoot.path, _cacheSupportRootRegistryName),
+    p.join(dataRoot.path, _cacheSupportRootRegistryName),
   );
   var registryType = await FileSystemEntity.type(
     registry.path,
@@ -410,10 +488,10 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
   );
   if (registryType == FileSystemEntityType.notFound) {
     if (!create) return null;
-    if (await _directoryIsWritableByOthers(cacheRoot.path)) {
+    if (await _directoryIsWritableByOthers(dataRoot.path)) {
       throw CachePermissionFailure(
-        'Cache root parent is writable by other users at '
-        '${redactDiagnostic(cacheRoot.path)}',
+        'Cache root storage is writable by other users at '
+        '${redactDiagnostic(dataRoot.path)}',
       );
     }
     await registry.create();
@@ -424,10 +502,10 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
     );
   }
   if (registryType == FileSystemEntityType.directory &&
-      await _directoryIsWritableByOthers(cacheRoot.path)) {
+      await _directoryIsWritableByOthers(dataRoot.path)) {
     throw CachePermissionFailure(
-      'Cache root parent is writable by other users at '
-      '${redactDiagnostic(cacheRoot.path)}',
+      'Cache root storage is writable by other users at '
+      '${redactDiagnostic(dataRoot.path)}',
     );
   }
   if (registryType != FileSystemEntityType.directory) {

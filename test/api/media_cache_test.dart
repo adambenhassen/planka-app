@@ -2597,13 +2597,17 @@ void main() {
   );
 
   test(
-    'Linux account removal purges its earlier default support caches',
+    'Linux account removal purges default support with a private .cache link',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final root = await createCacheTestRoot('media_default_support_purge');
       addTearDown(() => root.delete(recursive: true));
       final home = Directory(p.join(root.path, 'home'))..createSync();
+      final cacheTarget = Directory(p.join(root.path, 'cache-target'))
+        ..createSync();
+      await Process.run('chmod', ['700', cacheTarget.path]);
+      Link(p.join(home.path, '.cache')).createSync(cacheTarget.path);
       final dataHome = Directory(
         p.join(home.path, '.local', 'share'),
       )..createSync(recursive: true);
@@ -2770,46 +2774,66 @@ void main() {
   );
 
   test(
-    'Linux account removal purges its earlier custom XDG support caches',
+    'Linux account removal purges linked custom XDG support after switching roots',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final root = await createCacheTestRoot('media_custom_support_purge');
       addTearDown(() => root.delete(recursive: true));
       final home = Directory(p.join(root.path, 'home'))..createSync();
+      final cacheHome = Directory(p.join(home.path, '.cache'))..createSync();
+      await Process.run('chmod', ['775', cacheHome.path]);
       final dataHome = Directory(p.join(root.path, 'custom-xdg'))..createSync();
-      final sharedDataHome = Directory(
-        p.join(root.path, 'shared-xdg'),
+      final replacementDataHome = Directory(
+        p.join(root.path, 'replacement-xdg'),
       )..createSync();
       final support = Directory(
         p.join(dataHome.path, 'app.planka.planka_app'),
       );
+      final supportTarget = Directory(p.join(root.path, 'support-target'))
+        ..createSync();
+      await Process.run('chmod', ['700', supportTarget.path]);
+      Link(support.path).createSync(supportTarget.path);
+      var activeSupport = support;
       final temporary = Directory(p.join(root.path, 'temporary'))..createSync();
       final fallback = Directory(p.join(root.path, 'fallback'));
 
       final realPlatform = cachePlatformName;
       final realHome = homeDirectory;
       final realXdg = linuxXdgDataHomePath;
-      final realSharedRoots = cacheSharedTemporaryRoots;
       final realFallback = cacheFallbackDirectory;
+      final realGroupProcess = cachePrimaryGroupProcess;
       addTearDown(() {
         cachePlatformName = realPlatform;
         homeDirectory = realHome;
         linuxXdgDataHomePath = realXdg;
-        cacheSharedTemporaryRoots = realSharedRoots;
         cacheFallbackDirectory = realFallback;
+        cachePrimaryGroupProcess = realGroupProcess;
         resetCachePermissionProcessStateForTesting();
       });
       cachePlatformName = () => 'linux';
       homeDirectory = () => home.path;
       linuxXdgDataHomePath = () => dataHome.path;
-      cacheSharedTemporaryRoots = () => [
-        ...realSharedRoots(),
-        sharedDataHome.path,
-      ];
       cacheFallbackDirectory = (_) async => fallback;
+      cachePrimaryGroupProcess = (executable, arguments) async =>
+          ProcessResult(
+            0,
+            0,
+            executable == 'id' ? 'primary-group\n' : 'other-group\n',
+            '',
+          );
       resetCachePermissionProcessStateForTesting();
-      _mockPathProvider(support, temporary);
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'getApplicationSupportDirectory' => activeSupport.path,
+          'getTemporaryDirectory' => temporary.path,
+          _ => null,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
       const accountA = 'https://planka.example#custom-support-A';
       const accountB = 'https://planka.example#custom-support-B';
@@ -2847,7 +2871,7 @@ void main() {
 
       File boardFile(String account, String key) => File(
         p.join(
-          support.path,
+          supportTarget.path,
           'envelope_cache',
           'account-${sha256.convert(utf8.encode(account))}',
           '${sha256.convert(utf8.encode(key))}.json',
@@ -2856,9 +2880,12 @@ void main() {
       expect(boardFile(accountA, boardKeyA).existsSync(), isTrue);
       expect(boardFile(accountB, boardKeyB).existsSync(), isTrue);
 
-      linuxXdgDataHomePath = () => sharedDataHome.path;
+      linuxXdgDataHomePath = () => replacementDataHome.path;
+      activeSupport = Directory(
+        p.join(replacementDataHome.path, 'app.planka.planka_app'),
+      );
       resetCachePermissionProcessStateForTesting();
-      expect((await prepareCacheSupportDirectory()).path, fallback.path);
+      expect((await prepareCacheSupportDirectory()).path, activeSupport.path);
 
       final realOwnership = cacheOwnershipProcess;
       addTearDown(() => cacheOwnershipProcess = realOwnership);
@@ -2901,7 +2928,7 @@ void main() {
         ownershipCheckedPaths,
         contains(
           p.join(
-            support.path,
+            supportTarget.path,
             'planka-images-${sha256.convert(utf8.encode(accountA))}',
           ),
         ),
@@ -2962,7 +2989,7 @@ void main() {
       });
       cachePlatformName = () => 'linux';
       homeDirectory = () => null;
-      linuxXdgDataHomePath = () => dataHome.path;
+      linuxXdgDataHomePath = () => null;
       cacheFallbackDirectory = originalFallbackDirectory;
       resetCachePermissionProcessStateForTesting();
       _mockPathProvider(support, temporary);
