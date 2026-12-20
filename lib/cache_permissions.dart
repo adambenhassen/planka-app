@@ -134,13 +134,11 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     await _rememberCacheSupportRoot(support, resolvedSupport);
   }
   if (!supportOriginIsShared && !supportTargetIsShared) {
-    // Keep using a private fallback from an earlier launch. If the XDG data
-    // home has since become private, switching to its empty support directory
-    // would hide the boards and images already stored in the fallback.
-    if (cachePlatformName() == 'linux' &&
-        (homeDirectory()?.isNotEmpty ?? false)) {
+    // Returning to an empty support directory after a restart would hide
+    // boards and image indexes saved in the private fallback.
+    if (cachePermissionsApply && (homeDirectory()?.isNotEmpty ?? false)) {
       final fallback = await cacheFallbackDirectory(_linuxApplicationId);
-      if (await Directory(fallback.path).exists()) {
+      if (await fallback.exists()) {
         final Directory validatedFallback;
         try {
           validatedFallback = await _validatePrivateCacheSupportDirectory(
@@ -152,12 +150,16 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
             error: error,
             stackTrace: stackTrace,
           );
-          // Keep the private XDG support location active when the fallback has
+          // Keep the private support location active when the fallback has
           // no board or image cache entries, even if it holds other app data.
           if (!await _fallbackHasBoardOrImageCacheEntries(fallback)) {
             return CacheSupportLocation._withoutPreparation(resolvedSupport);
           }
           rethrow;
+        }
+        if (cachePlatformName() == 'macos' &&
+            !await _fallbackHasBoardOrImageCacheEntries(validatedFallback)) {
+          return CacheSupportLocation._withoutPreparation(resolvedSupport);
         }
         if (await _hasSuccessfulSharedSupportMigration(
           validatedFallback,
@@ -167,7 +169,11 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
         }
         return CacheSupportLocation._withPreparation(
           validatedFallback,
-          () => _migrateSharedSupportOnce(resolvedSupport, validatedFallback),
+          () => _migrateSharedSupportOnce(
+            resolvedSupport,
+            validatedFallback,
+            sourceIsShared: false,
+          ),
         );
       }
     }
@@ -180,7 +186,11 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
       'Cache support location is not private; using '
       '${redactDiagnostic(resolvedFallback.path)}',
     );
-    await _migrateSharedSupportOnce(resolvedSupport, resolvedFallback);
+    await _migrateSharedSupportOnce(
+      resolvedSupport,
+      resolvedFallback,
+      sourceIsShared: true,
+    );
   });
 }
 
@@ -1715,8 +1725,12 @@ final class _SharedSupportMigrationResult {
   final bool imagesComplete;
 }
 
-Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
-  final key = '${from.path}\u0000${to.path}';
+Future<void> _migrateSharedSupportOnce(
+  Directory from,
+  Directory to, {
+  required bool sourceIsShared,
+}) {
+  final key = '$sourceIsShared\u0000${from.path}\u0000${to.path}';
   final existing = _sharedSupportMigrations[key];
   if (existing != null) return existing;
   late final Future<void> migration;
@@ -1725,7 +1739,11 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
     () async {
       try {
         await _removeSharedSupportMigrationMarker(to);
-        final result = await _migrateSharedSupport(from, to);
+        final result = await _migrateSharedSupport(
+          from,
+          to,
+          sourceIsShared: sourceIsShared,
+        );
         if (!result.boardsComplete) {
           logCacheFailure(
             'shared cache migration incomplete '
@@ -1865,8 +1883,9 @@ String _sharedSupportMigrationMarkerContentsFor(Directory source) =>
 /// move must be restricted before use. Later preparations retry either failure.
 Future<_SharedSupportMigrationResult> _migrateSharedSupport(
   Directory from,
-  Directory to,
-) async {
+  Directory to, {
+  required bool sourceIsShared,
+}) async {
   var sourceRoot = from.path;
   try {
     final resolvedFrom = await _resolveLinks(from.path);
@@ -1930,27 +1949,40 @@ Future<_SharedSupportMigrationResult> _migrateSharedSupport(
         );
       }
     }
+    // Each image directory path is a prefix of its indexes, so sorting puts
+    // it first. A lookup can drop rows for files that failed to copy.
+    entries.sort((a, b) => a.path.compareTo(b.path));
+    final pendingImages = <String>{};
     for (final entry in entries) {
       final name = p.basename(entry.path);
       if (_markerBoardRoots.contains(name)) continue;
+      if (_legacyImageNamespace.hasMatch(name)) pendingImages.add(name);
       try {
         final entryType = await FileSystemEntity.type(
           entry.path,
           followLinks: false,
         );
         if (_isLegacyImageCacheEntry(name, entryType)) {
+          // Archives and abandoned writes are never read. Leave private
+          // copies for account-specific purge, but clear a shared source.
+          if (!sourceIsShared && name.contains('.json.')) continue;
           try {
             if (entryType == FileSystemEntityType.link) {
               await legacySharedCacheEntryDelete(entry.path);
-            } else {
-              final moved = entryType == FileSystemEntityType.directory
-                  ? await _moveBoardRoot(
-                      entry.path,
-                      to,
-                      verifyCopiedFiles: true,
-                    )
-                  : await _moveSharedImageCacheFile(entry.path, to);
-              if (!moved) imagesComplete = false;
+              pendingImages.remove(name);
+            } else if (entryType == FileSystemEntityType.directory) {
+              if (await _moveBoardRoot(
+                entry.path,
+                to,
+                verifyCopiedFiles: true,
+              )) {
+                pendingImages.remove(name);
+              } else {
+                imagesComplete = false;
+              }
+            } else if (pendingImages.contains(name.split('.').first) ||
+                !await _moveSharedImageCacheFile(entry.path, to)) {
+              imagesComplete = false;
             }
           } catch (error, stackTrace) {
             logCacheFailure(
@@ -2039,8 +2071,15 @@ final _legacyImageNamespace = RegExp(r'^planka-images-[0-9a-f]{64}$');
 final _legacyImageSidecar = RegExp(
   r'^planka-images-[0-9a-f]{64}\.db-(?:journal|wal|shm)$',
 );
+const _jsonIndexSibling =
+    r'(?:[0-9]+\.[0-9]+\.tmp|corrupt-[0-9]+(?:-[0-9]+)?)';
+
+RegExp imageIndexSiblingPattern(String namespace) =>
+    RegExp('^${RegExp.escape(namespace)}\\.json\\.$_jsonIndexSibling\$');
+
 final _legacyImageIndex = RegExp(
-  r'^planka-images-[0-9a-f]{64}(?:\.json|\.db(?:-(?:journal|wal|shm))?)$',
+  '^planka-images-[0-9a-f]{64}(?:\\.json(?:\\.$_jsonIndexSibling)?'
+  r'|\.db(?:-(?:journal|wal|shm))?)$',
 );
 final _legacyBoardWriteTemporary = RegExp(
   r'^([A-Za-z0-9_-]+={0,2})\.json\.[0-9]+\.[0-9]+\.tmp$',
@@ -2929,28 +2968,20 @@ int _openCacheFileWithFfi(String path, int flags, int mode) {
 int _cacheErrnoFromPosix() => _cacheErrnoLocation().value;
 
 int? _lastOpenCacheFileError;
-CacheFileOpenCall _openCacheFile = _openCacheFileWithFfi;
-CacheFileFchmodCall _fchmodCacheFile = _fchmodCacheFileNative;
-CacheFileCloseCall _closeCacheFile = _closeCacheFileNative;
-CacheFileErrnoCall _readCacheErrno = _cacheErrnoFromPosix;
+
+// Use Dart tear-offs so the native bindings are resolved in the worker.
+int _fchmodCacheFile(int descriptor, int mode) =>
+    _fchmodCacheFileNative(descriptor, mode);
+int _closeCacheFile(int descriptor) => _closeCacheFileNative(descriptor);
 
 @visibleForTesting
-CacheFileSyscallOverrides get cacheFileSyscallOverridesForTesting =>
-    CacheFileSyscallOverrides(
-      open: _openCacheFile,
+CacheFileSyscallOverrides cacheFileSyscallOverridesForTesting =
+    const CacheFileSyscallOverrides(
+      open: _openCacheFileWithFfi,
       fchmod: _fchmodCacheFile,
       close: _closeCacheFile,
-      errno: _readCacheErrno,
+      errno: _cacheErrnoFromPosix,
     );
-
-@visibleForTesting
-set cacheFileSyscallOverridesForTesting(CacheFileSyscallOverrides overrides) {
-  _lastOpenCacheFileError = null;
-  _openCacheFile = overrides.open;
-  _fchmodCacheFile = overrides.fchmod;
-  _closeCacheFile = overrides.close;
-  _readCacheErrno = overrides.errno;
-}
 
 const _linuxExclusiveCreateFlags = 0xC1; // O_WRONLY | O_CREAT | O_EXCL
 const _macosExclusiveCreateFlags = 0xA01; // O_WRONLY | O_CREAT | O_EXCL
@@ -2963,26 +2994,19 @@ Future<bool> createCacheFileOwnerOnly(String path) async {
   if (!cachePermissionsApply) {
     throw UnsupportedError('Owner-only file creation requires Linux or macOS');
   }
-  _lastOpenCacheFileError = null;
-  final descriptor = _openCacheFile(
-    path,
-    Platform.isMacOS ? _macosExclusiveCreateFlags : _linuxExclusiveCreateFlags,
-    _ownerFileMode,
+  final calls = cacheFileSyscallOverridesForTesting;
+  final (openError, fchmodError, closeError) = await Isolate.run(
+    () => _createOwnerOnlyFile(path, calls),
   );
-  if (descriptor < 0) {
-    final errorCode = _lastOpenCacheFileError ?? _readCacheErrno();
-    if (errorCode == _posixEexist) return false;
+  if (openError != null) {
+    if (openError == _posixEexist) return false;
     throw CacheFileCreationException(
       path: path,
       operation: 'open',
-      errorCode: errorCode,
+      errorCode: openError,
     );
   }
 
-  final fchmodResult = _fchmodCacheFile(descriptor, _ownerFileMode);
-  final fchmodError = fchmodResult == 0 ? null : _readCacheErrno();
-  final closeResult = _closeCacheFile(descriptor);
-  final closeError = closeResult == 0 ? null : _readCacheErrno();
   if (fchmodError != null || closeError != null) {
     await _deleteNewOwnerOnlyFile(File(path));
     if (fchmodError != null) {
@@ -3007,6 +3031,28 @@ Future<bool> createCacheFileOwnerOnly(String path) async {
     );
   }
   return true;
+}
+
+// Keep the descriptor and errno reads in one synchronous worker operation.
+// Only error codes cross isolates so cleanup and redaction use caller state.
+(int?, int?, int?) _createOwnerOnlyFile(
+  String path,
+  CacheFileSyscallOverrides calls,
+) {
+  _lastOpenCacheFileError = null;
+  final descriptor = calls.open(
+    path,
+    Platform.isMacOS ? _macosExclusiveCreateFlags : _linuxExclusiveCreateFlags,
+    _ownerFileMode,
+  );
+  if (descriptor < 0) {
+    return (_lastOpenCacheFileError ?? calls.errno(), null, null);
+  }
+  final fchmodError = calls.fchmod(descriptor, _ownerFileMode) == 0
+      ? null
+      : calls.errno();
+  final closeError = calls.close(descriptor) == 0 ? null : calls.errno();
+  return (null, fchmodError, closeError);
 }
 
 class _CacheFileSyscallFailure implements Exception {

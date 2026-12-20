@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -14,8 +15,19 @@ import 'package:planka_app/cache_lifecycle.dart';
 import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/state/envelope_cache.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
+
+void _useSqliteIndex() {
+  databaseFactory = databaseFactoryFfi;
+  if (Platform.isMacOS) return;
+  // Exercise the macOS SQLite store on a Linux test host too.
+  final realFactory = indexStoreFactory;
+  addTearDown(() => indexStoreFactory = realFactory);
+  indexStoreFactory = (path) =>
+      CacheObjectProvider(path: p.setExtension(path, '.db'));
+}
 
 void _forceTemporaryMode(int mode) {
   final realObserver = permissionCheckObserver;
@@ -64,14 +76,46 @@ void main() {
 
   tearDown(() => root.deleteSync(recursive: true));
 
+  test('the UI isolate responds while owner-only open is delayed', () async {
+    if (!posix) return;
+    final real = cacheFileSyscallOverridesForTesting;
+    addTearDown(() => cacheFileSyscallOverridesForTesting = real);
+    final requests = ReceivePort();
+    addTearDown(requests.close);
+    final port = requests.sendPort;
+    requests.listen((path) => File(path as String).createSync());
+    cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
+      open: (path, flags, mode) {
+        final reply = File('$path.reply');
+        port.send(reply.path);
+        final elapsed = Stopwatch()..start();
+        while (!reply.existsSync()) {
+          if (elapsed.elapsed > const Duration(seconds: 2)) {
+            throw StateError('UI isolate did not respond during open');
+          }
+          sleep(const Duration(milliseconds: 5));
+        }
+        return real.open(path, flags, mode);
+      },
+      fchmod: real.fchmod,
+      close: real.close,
+      errno: real.errno,
+    );
+    final path = p.join(root.path, 'delayed');
+    expect(await createCacheFileOwnerOnly(path), isTrue);
+    expect(_mode(path), 0x180);
+  });
+
   test('writeCacheFile creates the file owner-only before writing', () async {
     if (!posix) return;
     final realSyscalls = cacheFileSyscallOverridesForTesting;
     addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
-    final openModes = <int>[];
+    final opened = ReceivePort();
+    addTearDown(opened.close);
+    final port = opened.sendPort;
     cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
       open: (path, flags, mode) {
-        if (p.basename(path).endsWith('.tmp')) openModes.add(mode);
+        if (p.basename(path).endsWith('.tmp')) port.send(mode);
         return realSyscalls.open(path, flags, mode);
       },
       fchmod: realSyscalls.fchmod,
@@ -91,7 +135,7 @@ void main() {
     final file = File(p.join(root.path, 'entry.json'));
     await writeCacheFile(file, '{"ok":true}');
 
-    expect(openModes, [0x180]); // 0600 passed to open.
+    expect(await opened.first, 0x180); // 0600 passed to open.
     expect(sizesBeforeRestriction, [0]);
     expect(modesBeforeRestriction, [0x180]); // 0600 at creation time.
     expect(file.readAsStringSync(), '{"ok":true}');
@@ -106,19 +150,14 @@ void main() {
         ..writeAsStringSync('keep');
       final realSyscalls = cacheFileSyscallOverridesForTesting;
       addTearDown(() => cacheFileSyscallOverridesForTesting = realSyscalls);
-      var fchmodCalls = 0;
       cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
         open: (_, _, _) => -1,
-        fchmod: (_, _) {
-          fchmodCalls++;
-          return 0;
-        },
+        fchmod: (_, _) => throw StateError('fchmod after failed open'),
         close: realSyscalls.close,
         errno: () => 17, // EEXIST on Linux and macOS.
       );
 
       expect(await createCacheFileOwnerOnly(file.path), isFalse);
-      expect(fchmodCalls, 0);
 
       cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
         open: (_, _, _) => -1,
@@ -858,7 +897,29 @@ void main() {
     },
   );
 
-  test('purge includes a previously resolved macOS private fallback', () async {
+  test('delayed cache cleanup skips a closed SQLite index', () async {
+    if (!posix) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    _useSqliteIndex();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final support = Directory(p.join(pathFixtures.path, 'sqlite'))..createSync();
+    messenger.setMockMethodCallHandler(channel, (_) async => support.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final index = ownerOnlyCacheInfoRepositoryForTesting('late-cleanup');
+    expect(await index.open(), isTrue);
+    await index.close();
+
+    // CacheStore's cleanup timer can outlive the manager that scheduled it.
+    expect(await index.getObjectsOverCapacity(1), isEmpty);
+    expect(await index.getOldObjects(Duration.zero), isEmpty);
+    expect(await index.deleteAll([]), 0);
+    expect(await index.deleteAll([1]), 0);
+  });
+
+  test('macOS restart reads and purges the private fallback', () async {
+    if (!posix) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     final realPlatform = cachePlatformName;
     final realFallback = cacheFallbackDirectory;
@@ -871,15 +932,13 @@ void main() {
       ..createSync(recursive: true);
     cacheFallbackDirectory = (appName) async => fallback;
     const account = 'https://planka.example#macos-fallback-purge';
-    final boardEntry = File(
+    final boardBucket = Directory(
       p.join(
         fallback.path,
         'envelope_cache',
         'account-${sha256.convert(utf8.encode(account))}',
-        'board.json',
       ),
-    )..createSync(recursive: true);
-    boardEntry.writeAsStringSync('{"board":"remove me"}');
+    );
     final realOwnership = cacheOwnershipProcess;
     addTearDown(() => cacheOwnershipProcess = realOwnership);
     final uid = (await Process.run('id', ['-u'])).stdout.toString().trim();
@@ -901,6 +960,7 @@ void main() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     var support = p.join(pathFixtures.path, 'shared-root', 'support');
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getTemporaryDirectory') return root.path;
       return call.method == 'getApplicationSupportDirectory'
           ? support
           : null;
@@ -908,8 +968,28 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
     expect((await prepareCacheSupportDirectory()).path, fallback.path);
+    const boardKey = '$account-projects';
+    await EnvelopeCache(lifecycle: AccountCacheLifecycle()).put(
+      boardKey,
+      Envelope.parse({
+        'item': {'id': 'offline-board', 'name': 'offline'},
+      }),
+    );
+    expect(boardBucket.existsSync(), isTrue);
+    _useSqliteIndex();
+    const url = 'https://planka.example/media/offline.png';
+    final key = plankaImageCacheKey(account, url);
+    final seed = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+    await seed
+        .forAccount(account)
+        .putFile(url, Uint8List.fromList([42]), key: key);
+    await seed.dispose();
+    final database = 'planka-images-${sha256.convert(utf8.encode(account))}.db';
+    expect(File(p.join(fallback.path, database)).existsSync(), isTrue);
+
     resetCachePermissionProcessStateForTesting();
     support = p.join(pathFixtures.path, 'normal-support');
+    Directory(support).createSync();
     final directories = await cacheSupportDirectoriesForPurge();
 
     expect(
@@ -917,9 +997,22 @@ void main() {
       contains(p.normalize(fallback.path)),
     );
 
+    resetCachePermissionProcessStateForTesting();
+    final board = await EnvelopeCache(
+      lifecycle: AccountCacheLifecycle(),
+    ).get(boardKey);
+    final cold = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+    addTearDown(cold.dispose);
+    final image = await cold
+        .forAccount(account)
+        .getFileFromCache(key, ignoreMemCache: true);
+    expect(board?.item['name'], 'offline');
+    expect(await image?.file.readAsBytes(), [42]);
+    expect(File(p.join(support, database)).existsSync(), isFalse);
+
     await purgeLegacyBoardCache(account);
 
-    expect(boardEntry.existsSync(), isFalse);
+    expect(boardBucket.existsSync(), isFalse);
   });
 
   test(

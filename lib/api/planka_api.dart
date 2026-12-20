@@ -401,10 +401,7 @@ Future<List<FileSystemEntity>> _linuxIndexPurgeSiblings(
       FileSystemEntityType.directory) {
     return const [];
   }
-  final pattern = RegExp(
-    '^${RegExp.escape(namespace)}\\.json\\.'
-    '(?:[0-9]+\\.[0-9]+\\.tmp|corrupt-[0-9]+(?:-[0-9]+)?)\$',
-  );
+  final pattern = imageIndexSiblingPattern(namespace);
   final siblings = <FileSystemEntity>[];
   await for (final entry in directory.list(followLinks: false)) {
     if (pattern.hasMatch(p.basename(entry.path))) {
@@ -1940,7 +1937,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
 
   @override
   Future<int> deleteAll(Iterable<int> ids) async =>
-      (await _store).repository.deleteAll(ids);
+      await _cleanupRepository?.deleteAll(ids) ?? 0;
 
   @override
   Future<int> update(
@@ -1955,13 +1952,24 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   Future<List<CacheObject>> getAllObjects() async =>
       (await _store).repository.getAllObjects();
 
+  // CacheStore's delayed cleanup can fire after disposal. It must not
+  // query a closed SQLite connection or recreate a discarded store.
+  CacheInfoRepository? get _cleanupRepository {
+    final ready = _readyStore;
+    if (ready == null ||
+        !ready.openState._closeConnections.any((c) => !c.closing)) {
+      return null;
+    }
+    return ready.repository;
+  }
+
   @override
   Future<List<CacheObject>> getObjectsOverCapacity(int capacity) async =>
-      (await _store).repository.getObjectsOverCapacity(capacity);
+      await _cleanupRepository?.getObjectsOverCapacity(capacity) ?? const [];
 
   @override
   Future<List<CacheObject>> getOldObjects(Duration maxAge) async =>
-      (await _store).repository.getOldObjects(maxAge);
+      await _cleanupRepository?.getOldObjects(maxAge) ?? const [];
 
   @override
   Future<bool> close() async {

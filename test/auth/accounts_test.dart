@@ -574,6 +574,14 @@ void main() {
         );
       }
       await seedImages.dispose();
+      final indexName = '${p.basename(imageNamespace(accountA).path)}.json';
+      final leftovers = [
+        '$indexName.corrupt-123455',
+        '$indexName.123456.7.tmp',
+      ];
+      for (final name in leftovers) {
+        File(p.join(support.path, name)).writeAsStringSync('old index');
+      }
       final registry = Directory(
         p.join(home.path, '.local', 'share', '.planka-cache-support-roots'),
       );
@@ -582,6 +590,12 @@ void main() {
       resetCachePermissionProcessStateForTesting();
       expect((await prepareCacheSupportDirectory()).path, fallback.path);
       expect(registry.listSync(), isEmpty);
+      for (final name in leftovers) {
+        expect(File(p.join(support.path, name)).existsSync(), isFalse);
+        final migrated = File(p.join(fallback.path, name));
+        expect(migrated.readAsStringSync(), 'old index');
+        expect(migrated.statSync().mode & 0x1FF, 0x180);
+      }
       resetCachePermissionProcessStateForTesting();
 
       final store = AccountStore(FakeStorage());
@@ -605,6 +619,9 @@ void main() {
 
       expect((await store.load()).map((account) => account.id), [accountB.id]);
       expect(boardBucket(accountA).existsSync(), isFalse);
+      for (final name in leftovers) {
+        expect(File(p.join(fallback.path, name)).existsSync(), isFalse);
+      }
       expect(imageNamespace(accountA).existsSync(), isFalse);
       expect(
         File('${imageNamespace(accountA).path}.json').existsSync(),

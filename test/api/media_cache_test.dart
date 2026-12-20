@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:io' as io;
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:fake_async/fake_async.dart';
@@ -2588,6 +2589,31 @@ void main() {
       };
       images = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
       addTearDown(images.dispose);
+    });
+
+    test('recovers a failed PNG copy after an offline miss and close', () async {
+      if (!Platform.isLinux) return;
+      cacheSharedSupportMigrationReadBytes = (file) async {
+        if (p.basename(file.path) == 'retry.png') {
+          throw FileSystemException('PNG copy failed');
+        }
+        return readBytes(file);
+      };
+      final live = images.forAccount(account);
+      expect(await live.getFileFromCache(key, ignoreMemCache: true), isNull);
+      await images.dispose();
+      expect(source.existsSync(), isTrue);
+      expect(FileStat.statSync(source.path).mode & 0x1FF, 0x180);
+
+      cacheSharedSupportMigrationReadBytes = readBytes;
+      await prepareCacheSupportDirectory();
+      expect(source.existsSync(), isFalse);
+      final cold = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());
+      addTearDown(cold.dispose);
+      final offline = await cold
+          .forAccount(account)
+          .getFileFromCache(key, ignoreMemCache: true);
+      expect(await offline?.file.readAsString(), 'offline');
     });
 
     test('preserves recovered rows across a live index close', () async {
@@ -5502,15 +5528,18 @@ void main() {
       addTearDown(
         () => cacheFileSyscallOverridesForTesting = realSyscalls,
       );
-      String? failedPath;
+      final failures = ReceivePort();
+      addTearDown(failures.close);
+      final port = failures.sendPort;
+      final namespacePath = namespace.path;
       int? failedDescriptor;
       cacheFileSyscallOverridesForTesting = CacheFileSyscallOverrides(
         open: (path, flags, mode) {
           final descriptor = realSyscalls.open(path, flags, mode);
           if (descriptor >= 0 &&
-              p.isWithin(namespace.path, path) &&
+              p.isWithin(namespacePath, path) &&
               !p.basename(path).startsWith('.')) {
-            failedPath = path;
+            port.send(path);
             failedDescriptor = descriptor;
             File(path).writeAsStringSync('pre-written cache bytes');
             Process.runSync('chmod', ['644', path]);
@@ -5535,8 +5564,8 @@ void main() {
         throwsA(isA<CacheOperationException>()),
       );
 
-      expect(failedPath, isNotNull);
-      expect(File(failedPath!).readAsStringSync(), 'pre-written cache bytes');
+      final failedPath = await failures.first as String;
+      expect(File(failedPath).readAsStringSync(), 'pre-written cache bytes');
       expect(
         messages.any(
           (message) => message.startsWith(
