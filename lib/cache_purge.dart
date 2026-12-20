@@ -67,25 +67,37 @@ class CachePurgeException implements Exception {
 /// redaction, because the backend exception may contain a URL, header, or
 /// credential. The redacted cause is logged where the failure is raised.
 class CacheOperationException implements Exception {
-  CacheOperationException._(this.operation, this.cause);
+  CacheOperationException._(this.operation, this.cause, this._detail);
 
   factory CacheOperationException.withCause(
     CacheOperation operation,
     Object error,
-    StackTrace stackTrace,
-  ) {
+    StackTrace stackTrace, {
+    String? detail,
+  }) {
     final cause = switch (error) {
       RedactedCacheCause() => error,
       CacheOperationException(:final cause) => cause,
       CachePurgeException(:final cause) => cause,
       _ => RedactedCacheCause(error, stackTrace),
     };
-    return CacheOperationException._(operation, cause);
+    final diagnostic = error is CacheOperationException
+        ? error._detail
+        : detail;
+    return CacheOperationException._(
+      operation,
+      cause,
+      diagnostic == null ? null : redactDiagnostic(diagnostic),
+    );
   }
 
   final CacheOperation operation;
   final RedactedCacheCause cause;
+  final String? _detail;
 
   @override
-  String toString() => 'CacheOperationException(${operation.name})';
+  String toString() {
+    final name = 'CacheOperationException(${operation.name})';
+    return _detail == null ? name : '$name: $_detail';
+  }
 }

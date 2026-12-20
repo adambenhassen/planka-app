@@ -888,10 +888,16 @@ Future<void> _restrictExistingOwnedCacheTree(Directory root) async {
     return;
   }
   final rootOwnership = await _entriesOwnedByCurrentUser([root.path]);
-  if (rootOwnership == null || !rootOwnership.contains(root.path)) {
+  if (rootOwnership == null) {
+    throw FileSystemException(
+      'Cache ownership could not be verified',
+      root.path,
+    );
+  }
+  if (!rootOwnership.contains(root.path)) {
     logCacheFailure(
-      'existing cache tree permission sweep skipped; ownership was not '
-      'verified root=${redactDiagnostic(root.path)}',
+      'existing cache tree permission sweep skipped; directory is not owned '
+      'by the current user root=${redactDiagnostic(root.path)}',
     );
     return;
   }
@@ -1246,14 +1252,14 @@ Future<Directory> _validatePrivateCacheSupportDirectory(
   if (await isSharedTemporaryLocation(resolved.path)) {
     throw CachePermissionFailure(
       'Cache fallback ${redactDiagnostic(resolved.path)} is in a shared '
-      'temporary directory',
+      'temporary directory. Move the fallback to a private directory.',
     );
   }
   if (cachePlatformName() == 'linux' &&
       await _directoryIsWritableByOthers(p.dirname(resolved.path))) {
     throw CachePermissionFailure(
       'Cache fallback parent ${redactDiagnostic(p.dirname(resolved.path))} '
-      'is writable by other users',
+      'is writable by other users. Restrict write access to the owner.',
     );
   }
   _privateCacheSupportDirectories.add(resolved.path);
@@ -1270,7 +1276,7 @@ List<String> get _sharedTemporaryRoots => cacheSharedTemporaryRoots();
 final _ownershipCheckedCacheSupportDirectories = <String>{};
 final _privateCacheSupportDirectories = <String>{};
 final _recordedCacheSupportRootPaths = <String>{};
-final _privatePrimaryGroupChecks = <String, Future<bool>>{};
+final _privatePrimaryGroupChecks = <String, Future<String?>>{};
 final _cacheTreeSweepOperations = <String, Future<void>>{};
 final _completedCacheTreeSweeps = <String>{};
 
@@ -1360,11 +1366,9 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
         );
         return true;
       }
-      if (!await _isPrivatePrimaryGroup(primaryGroup)) {
-        _logCacheDirectoryPrivacyRejection(
-          existing,
-          'group-writable ancestor is not proven private',
-        );
+      final reason = await _primaryGroupRejection(primaryGroup);
+      if (reason != null) {
+        _logCacheDirectoryPrivacyRejection(existing, reason);
         return true;
       }
     }
@@ -1383,22 +1387,24 @@ void _logCacheDirectoryPrivacyRejection(String path, String reason) {
 
 /// A matching primary group is safe only when NSS reports no other accounts
 /// with it as their primary group or as a supplementary group.
-Future<bool> _isPrivatePrimaryGroup(String groupName) =>
+Future<String?> _primaryGroupRejection(String groupName) =>
     _privatePrimaryGroupChecks.putIfAbsent(
       groupName,
       () => _verifyPrivatePrimaryGroup(groupName),
     );
 
-Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
-  if (!await _groupMembershipSourcesAreComplete()) return false;
+Future<String?> _verifyPrivatePrimaryGroup(String groupName) async {
+  if (!await _groupMembershipSourcesAreComplete()) {
+    return 'NSS group membership cannot be fully enumerated';
+  }
 
   final userIdResult = await _runPrimaryGroupQuery('id', ['-u']);
-  if (userIdResult == null) return false;
+  if (userIdResult == null) return 'current user ID lookup failed';
   final userId = int.tryParse((userIdResult.stdout as String).trim());
-  if (userId == null || userId < 0) return false;
+  if (userId == null || userId < 0) return 'current user ID is invalid';
 
   final groupsResult = await _runPrimaryGroupQuery('getent', ['group']);
-  if (groupsResult == null) return false;
+  if (groupsResult == null) return 'group enumeration failed';
   final groups = <List<String>>[];
   final primaryGroupIds = <int>{};
   final groupLines = const LineSplitter().convert(
@@ -1407,31 +1413,34 @@ Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
   for (final line in groupLines) {
     if (line.isEmpty) continue;
     final fields = line.split(':');
-    if (fields.length < 4 || fields[0].isEmpty) return false;
+    if (fields.length < 4 || fields[0].isEmpty) return 'malformed group record';
     final groupId = int.tryParse(fields[2]);
-    if (groupId == null || groupId < 0) return false;
+    if (groupId == null || groupId < 0) return 'invalid group ID';
     groups.add(fields);
     if (fields[0] == groupName) primaryGroupIds.add(groupId);
   }
-  if (primaryGroupIds.length != 1) return false;
+  if (primaryGroupIds.isEmpty) return 'primary group is missing';
+  if (primaryGroupIds.length > 1) return 'primary group has conflicting IDs';
   final primaryGroupId = primaryGroupIds.single;
 
   final usersResult = await _runPrimaryGroupQuery('getent', ['passwd']);
-  if (usersResult == null) return false;
+  if (usersResult == null) return 'account enumeration failed';
   final currentUserNames = <String>{};
   var currentUserHasPrimaryGroup = false;
   final userLines = const LineSplitter().convert(usersResult.stdout as String);
   for (final line in userLines) {
     if (line.isEmpty) continue;
     final fields = line.split(':');
-    if (fields.length < 4 || fields[0].isEmpty) return false;
+    if (fields.length < 4 || fields[0].isEmpty) {
+      return 'malformed account record';
+    }
     final accountId = int.tryParse(fields[2]);
     final accountGroupId = int.tryParse(fields[3]);
     if (accountId == null ||
         accountId < 0 ||
         accountGroupId == null ||
         accountGroupId < 0) {
-      return false;
+      return 'invalid user or group ID in account record';
     }
     if (accountId == userId) {
       currentUserNames.add(fields[0]);
@@ -1439,19 +1448,22 @@ Future<bool> _verifyPrivatePrimaryGroup(String groupName) async {
         currentUserHasPrimaryGroup = true;
       }
     } else if (accountGroupId == primaryGroupId) {
-      return false;
+      return 'another account uses the same primary group';
     }
   }
-  if (!currentUserHasPrimaryGroup || currentUserNames.isEmpty) return false;
+  if (currentUserNames.isEmpty) return 'current account is missing';
+  if (!currentUserHasPrimaryGroup) {
+    return 'current account primary group mismatch';
+  }
 
   for (final fields in groups) {
     if (int.parse(fields[2]) != primaryGroupId) continue;
     final members = fields[3].split(',').where((member) => member.isNotEmpty);
     if (members.any((member) => !currentUserNames.contains(member))) {
-      return false;
+      return 'another account is a supplementary group member';
     }
   }
-  return true;
+  return null;
 }
 
 /// NSS enumeration is complete only when account and group membership come
@@ -1690,6 +1702,15 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
             error: StateError('Shared image cache migration was incomplete'),
             stackTrace: StackTrace.current,
           );
+          // Keep offline boards available if the remaining images are safe.
+          // Leave the marker absent so a later preparation retries the move.
+          try {
+            await _restrictRemainingImages(from);
+          } catch (error, stackTrace) {
+            throw CacheSupportMigrationException(
+              cause: RedactedCacheCause(error, stackTrace),
+            );
+          }
           _sharedSupportMigrations.remove(key);
           return;
         }
@@ -1704,6 +1725,24 @@ Future<void> _migrateSharedSupportOnce(Directory from, Directory to) {
   );
   _sharedSupportMigrations[key] = migration;
   return migration;
+}
+
+Future<void> _restrictRemainingImages(Directory source) async {
+  await for (final entry in source.list(followLinks: false)) {
+    final name = p.basename(entry.path);
+    if (entry is Directory && _legacyImageNamespace.hasMatch(name)) {
+      await _restrictExistingOwnedCacheTree(entry);
+    } else if (entry is File && _legacyImageIndex.hasMatch(name)) {
+      final owned = await _entriesOwnedByCurrentUser([entry.path]);
+      if (owned == null) {
+        throw FileSystemException(
+          'Image index ownership could not be verified',
+          entry.path,
+        );
+      }
+      if (owned.contains(entry.path)) await restrictCacheFile(entry.path);
+    }
+  }
 }
 
 Future<bool> _hasSuccessfulSharedSupportMigration(
@@ -1766,9 +1805,8 @@ String _sharedSupportMigrationMarkerContentsFor(Directory source) =>
 /// marker files are verified before their source roots are removed. Verified
 /// current image cache entries move to the fallback; links are never followed.
 ///
-/// A board migration failure is logged and fails cache preparation closed for
-/// the process. The next launch retries it. Image migration failures are logged
-/// independently, so they do not block board-cache use and retry next launch.
+/// A board migration failure blocks this preparation. Images that could not
+/// move must be restricted before use. Later preparations retry either failure.
 Future<_SharedSupportMigrationResult> _migrateSharedSupport(
   Directory from,
   Directory to,

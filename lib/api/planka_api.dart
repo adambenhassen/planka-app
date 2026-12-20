@@ -1285,6 +1285,13 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   Completer<bool>? _opening;
   Timer? _saveTimer;
   Future<void> _saveTail = Future<void>.value();
+  bool _retired = false;
+
+  void retireWrites() {
+    _retired = true;
+    _saveTimer?.cancel();
+    _saveTimer = null;
+  }
 
   @override
   Future<bool> exists() => _file.exists();
@@ -1475,6 +1482,12 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
   Future<bool> close() async {
     if (_openConnections == 0) return false;
     _openConnections--;
+    if (_retired) {
+      // Removal must drain even a snapshot already writing when the account
+      // was retired, without publishing another snapshot on close.
+      await deleteDataFile();
+      return _openConnections == 0;
+    }
     if (_openConnections > 0) return false;
     _saveTimer?.cancel();
     _saveTimer = null;
@@ -1498,10 +1511,11 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
     _cacheObjects.clear();
     _jsonCache.clear();
     _nextId = 1;
-    if (await _file.exists()) await _file.delete();
+    await deleteOwnedLegacyCacheEntry(_file.path, allowDirectory: false);
   }
 
   void _scheduleSave() {
+    if (_retired) return;
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(seconds: 3), () {
       _saveTimer = null;
@@ -1831,11 +1845,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   @override
   Future<bool> exists() async => (await _store).repository.exists();
 
-  /// The library's initial open is shared with [ensureReady] when both race at
-  /// startup. Later opens each acquire a connection. Purge opens use
-  /// [openOrThrow], and every successful connection is released by one
-  /// [close]. A failure is reported as `false` here; [ensureReady] raises it
-  /// on the next request.
+  /// Purge needs its own connection and the cause of any failed open.
   Future<void> openOrThrow() async {
     try {
       await _connect(await _store);
@@ -1850,6 +1860,8 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     }
   }
 
+  /// The library's initial open is shared with [ensureReady]. Only expected
+  /// storage failures and refused connections are reported as `false`.
   @override
   Future<bool> open() async {
     try {
@@ -1861,6 +1873,15 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
       }
       return true;
     } catch (e, stackTrace) {
+      if (e is! FileSystemException &&
+          e is! CachePermissionException &&
+          e is! CacheOperationException) {
+        throw CacheOperationException.withCause(
+          CacheOperation.openCacheInfo,
+          e,
+          stackTrace,
+        );
+      }
       logCacheFailure(
         'cache index not opened',
         error: e,
@@ -1955,7 +1976,14 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
   final _TrackedCacheOperation _unowned = _TrackedCacheOperation();
   var _writesRetired = false;
 
-  void retireWrites() => _writesRetired = true;
+  void retireWrites() {
+    _writesRetired = true;
+    final delegate = _delegate;
+    if (delegate is _OwnerOnlyCacheInfoRepository) {
+      final store = delegate._readyStore?.repository;
+      if (store is _OwnerOnlyJsonCacheInfoRepository) store.retireWrites();
+    }
+  }
 
   _TrackedCacheOperation beginOperation() => _TrackedCacheOperation();
 
@@ -2031,7 +2059,23 @@ class _TrackedCacheInfoRepository extends CacheInfoRepository {
 
   @override
   Future<bool> open() =>
-      _writesRetired ? Future<bool>.value(false) : _track(_delegate.open());
+      _writesRetired ? Future<bool>.value(false) : _track(_openForManager());
+
+  // CacheStore starts open().then(...) without an error handler. Requests
+  // join the underlying open through ensureReady(), and purge uses
+  // openOrThrow(). A failed startup attempt must not poison later disposal.
+  Future<bool> _openForManager() async {
+    try {
+      return await _delegate.open();
+    } on CacheOperationException catch (error, stackTrace) {
+      logCacheFailure(
+        'cache index not opened',
+        error: error.cause,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
+  }
 
   /// [open] for a purge or verify. A failed open throws its cause rather than
   /// reporting false, so the purge names the real failure.
@@ -2186,6 +2230,7 @@ CacheOperationException _cacheOperationFailure(
     operation,
     error,
     stackTrace,
+    detail: error is CachePermissionException ? error.message : null,
   );
   logCacheFailure(
     'cache ${operation.name} failed',

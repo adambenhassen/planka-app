@@ -1226,6 +1226,26 @@ void main() {
       );
       expect(messages.join('\n'), isNot(contains('unsafe-fallback-secret')));
       expect(messages.join('\n'), contains('[REDACTED]'));
+
+      final boards = Directory(p.join(fallback.path, 'envelope_cache'))
+        ..createSync();
+      File(p.join(boards.path, 'legacy.json')).writeAsStringSync('{}');
+      final cache = AccountImageCacheManager();
+      addTearDown(cache.dispose);
+      await expectLater(
+        cache.forAccount('fallback').getFileFromCache('offline'),
+        throwsA(
+          isA<CacheOperationException>().having(
+            (error) => error.toString(),
+            'fallback diagnostic',
+            allOf(
+              contains('writable by other users'),
+              contains('[REDACTED]'),
+              isNot(contains('unsafe-fallback-secret')),
+            ),
+          ),
+        ),
+      );
     },
   );
 
@@ -1443,7 +1463,7 @@ void main() {
       expect(
         messages,
         contains(
-          contains('reason=group-writable ancestor is not proven private'),
+          contains('another account uses the same primary group'),
         ),
       );
       expect(messages.join('\n'), isNot(contains('group-private-canary')));
@@ -3310,7 +3330,8 @@ void main() {
         expect(resolved.path, fallback.path);
         expect(images.existsSync(), isTrue);
         expect(image.readAsStringSync(), 'keep');
-        expect(checkedPaths, [resolvedImagesPath]);
+        // The follow-up permission pass must also stop at the foreign root.
+        expect(checkedPaths.toSet(), {resolvedImagesPath});
         expect(
           messages.any(
             (message) =>
@@ -3343,6 +3364,7 @@ void main() {
         final imageIndex = File(
           p.join(supportSource.path, 'planka-images-$imageHash.json'),
         )..writeAsStringSync('[]');
+        await Process.run('chmod', ['644', imageIndex.path]);
         final realDelete = legacySharedCacheEntryDelete;
         addTearDown(() => legacySharedCacheEntryDelete = realDelete);
         legacySharedCacheEntryDelete = (path) async {
@@ -3382,6 +3404,7 @@ void main() {
 
         expect(offline?.item['name'], 'offline board');
         expect(imageIndex.existsSync(), isTrue);
+        expect(_mode(imageIndex.path), 0x180);
         final migratedImageIndex = File(
           p.join(fallback.path, p.basename(imageIndex.path)),
         );
@@ -3406,6 +3429,55 @@ void main() {
         );
         expect(imageIndex.existsSync(), isTrue);
         expect(migratedImageIndex.existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'an unsafe image left in shared storage blocks fallback until retry',
+      () async {
+        if (!posix) return;
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final source = Directory(p.join(shared.path, 'unsafe-image'))
+          ..createSync();
+        final fallback = Directory(p.join(privateRoot.path, 'image-retry'))
+          ..createSync();
+        final name = 'planka-images-${List.filled(64, 'd').join()}';
+        final images = Directory(p.join(source.path, name))..createSync();
+        final image = File(p.join(images.path, 'cover'))
+          ..writeAsStringSync('old');
+        await Process.run('chmod', ['644', image.path]);
+        final destination = Directory(p.join(fallback.path, name))
+          ..createSync();
+        File(p.join(destination.path, 'cover')).writeAsStringSync('new');
+        final realFallback = cacheFallbackDirectory;
+        final realChmod = chmodProcess;
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (_) async => source.path);
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          cacheFallbackDirectory = realFallback;
+          chmodProcess = realChmod;
+        });
+        cacheFallbackDirectory = (_) async => fallback;
+        final path = await image.resolveSymbolicLinks();
+        chmodProcess = (executable, arguments) async {
+          if (arguments.contains(path)) {
+            return ProcessResult(0, 1, '', 'denied');
+          }
+          return realChmod(executable, arguments);
+        };
+        final location = await resolveCacheSupportLocation();
+        await expectLater(
+          location.prepare(),
+          throwsA(isA<CacheSupportMigrationException>()),
+        );
+        chmodProcess = realChmod;
+        expect((await location.prepare()).path, fallback.path);
+        expect(_mode(images.path), 0x1C0);
+        expect(_mode(image.path), 0x180);
+        expect(image.readAsStringSync(), 'old');
       },
     );
 

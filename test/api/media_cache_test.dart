@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:io' as io;
 
 import 'package:crypto/crypto.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:file/file.dart' as file;
 import 'package:file/file.dart' as fs;
 import 'package:file/local.dart' as local;
@@ -222,6 +223,21 @@ void _useLegacyImageCacheRoots(List<Directory> roots) {
   addTearDown(() => legacyLinuxImageCacheRoots = realRoots);
   legacyLinuxImageCacheRoots = () => roots;
 }
+
+// Keep real filesystem futures and event-loop yields, but let tests advance
+// the cache manager's cleanup and index save timers explicitly.
+Future<T> _withCacheTimers<T>(FakeAsync clock, Future<T> Function() action) =>
+    runZoned(
+      action,
+      zoneSpecification: ZoneSpecification(
+        createTimer: (_, parent, zone, duration, callback) {
+          if (duration == Duration.zero) {
+            return parent.createTimer(zone, duration, callback);
+          }
+          return clock.run((_) => Timer(duration, zone.bindCallback(callback)));
+        },
+      ),
+    );
 
 void _forceModeAtPermissionCheck(
   bool Function(String path) matches,
@@ -549,8 +565,6 @@ class _DelayedFileServiceResponse implements FileServiceResponse {
 }
 
 class _RecordingLifecycle extends AccountCacheLifecycle {
-  _RecordingLifecycle({super.removalTimeout});
-
   final generationRejected = Completer<void>();
 
   @override
@@ -1518,9 +1532,7 @@ void main() {
             ),
             failure,
           );
-      final lifecycle = _RecordingLifecycle(
-        removalTimeout: const Duration(milliseconds: 20),
-      );
+      final lifecycle = _RecordingLifecycle();
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
         cacheLocation: _cacheLocationFor(root),
@@ -1537,16 +1549,17 @@ void main() {
       addTearDown(subscription.cancel);
 
       await service.started.future;
-      await expectLater(
-        cache.purgeAccount(account),
+      // Force only the blocked removal to time out. The retry needs the
+      // normal drain window while the released transport finishes its I/O.
+      final clock = FakeAsync();
+      final firstRemoval = expectLater(
+        _withCacheTimers(clock, () => cache.purgeAccount(account)),
         throwsA(isA<CachePurgeException>()),
       );
+      clock.elapse(lifecycle.removalTimeout);
+      await firstRemoval;
       service.release.complete();
-      // The second purge retries under the same 20 ms removal timeout, so it
-      // must wait until the released transport has closed and released its
-      // lease. A slow machine can otherwise time out the retry.
       await streamDone.future.timeout(const Duration(seconds: 10));
-      await Future<void>.delayed(Duration.zero);
       await lifecycle.generationRejected.future;
       await cache.purgeAccount(account);
 
@@ -1856,6 +1869,55 @@ void main() {
   );
 
   test(
+    'Linux purge discards a pending index save without rewriting it',
+    () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_pending_purge');
+      addTearDown(() => root.delete(recursive: true));
+      final support = Directory(p.join(root.path, 'support'))..createSync();
+      _mockPathProvider(support, root);
+      const account = 'https://planka.example#pending-index';
+      const url = 'https://planka.example/media/pending.png';
+      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
+      final index = File(p.join(support.path, '$namespace.json'));
+      final cache = AccountImageCacheManager();
+      addTearDown(cache.dispose);
+      final clock = FakeAsync();
+      final image = await _withCacheTimers(
+        clock,
+        () => cache
+            .forAccount(account)
+            .putFile(
+              url,
+              Uint8List.fromList([1, 2, 3]),
+              key: plankaImageCacheKey(account, url),
+            ),
+      );
+      final pendingTimers = clock.nonPeriodicTimerCount;
+      expect(pendingTimers, greaterThan(0));
+      expect(jsonDecode(index.readAsStringSync()), isEmpty);
+      final previous = permissionCheckObserver;
+      addTearDown(() => permissionCheckObserver = previous);
+      final rewrites = <String>[];
+      permissionCheckObserver = (path) {
+        if (path.startsWith('${index.path}.') && path.endsWith('.tmp')) {
+          rewrites.add(path);
+        }
+      };
+
+      await cache.purgeAccount(account);
+      expect(index.existsSync(), isFalse);
+      expect(clock.nonPeriodicTimerCount, lessThan(pendingTimers));
+      clock.flushTimers();
+      await Future<void>.delayed(Duration.zero);
+      expect(index.existsSync(), isFalse);
+      expect(image.existsSync(), isFalse);
+      expect(rewrites, isEmpty);
+    },
+  );
+
+  test(
     'a retired Linux manager cannot recreate its purged index during cleanup',
     () async {
       if (!Platform.isLinux) return;
@@ -1902,18 +1964,22 @@ void main() {
       final cache = AccountImageCacheManager(lifecycle: lifecycle);
       addTearDown(cache.dispose);
       final handle = cache.forAccount(account);
+      final clock = FakeAsync();
       expect(
-        await handle.getFileFromCache(freshKey, ignoreMemCache: true),
+        await _withCacheTimers(
+          clock,
+          () => handle.getFileFromCache(freshKey, ignoreMemCache: true),
+        ),
         isNotNull,
       );
 
       await cache.purgeAccount(account);
       expect(index.existsSync(), isFalse);
 
-      // CacheStore cleanup runs after ten seconds and its JSON persistence
-      // timer can write three seconds later.
-      await Future<void>.delayed(const Duration(seconds: 14));
-
+      expect(clock.nonPeriodicTimerCount, greaterThan(0));
+      clock.flushTimers();
+      await Future<void>.delayed(Duration.zero);
+      expect(clock.nonPeriodicTimerCount, 0);
       expect(index.existsSync(), isFalse);
     },
   );
@@ -4074,15 +4140,21 @@ void main() {
     final handle = cache.forAccount(account);
     final key = plankaImageCacheKey(account, imageUrl);
 
-    await handle.putFile(
-      imageUrl,
-      Uint8List.fromList('cached'.codeUnits),
-      key: key,
+    final clock = FakeAsync();
+    await _withCacheTimers(
+      clock,
+      () => handle.putFile(
+        imageUrl,
+        Uint8List.fromList('cached'.codeUnits),
+        key: key,
+      ),
     );
     expect(index.existsSync(), isTrue);
     await index.delete();
 
-    await Future<void>.delayed(const Duration(seconds: 4));
+    final recreated = support.watch().firstWhere((_) => index.existsSync());
+    clock.flushTimers();
+    await recreated.timeout(const Duration(seconds: 5));
 
     expect(index.existsSync(), isTrue);
     expect(FileStat.statSync(index.path).mode & 0x1FF, 0x180);
@@ -4494,6 +4566,31 @@ void main() {
       expect(FileStat.statSync(recovered.path).mode & 0x1FF, 0x180);
     },
   );
+
+  test('an unexpected index open failure keeps its redacted cause', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_unexpected_open');
+    addTearDown(() => root.delete(recursive: true));
+    _mockPathProvider(root, root);
+    final realFactory = indexStoreFactory;
+    addTearDown(() => indexStoreFactory = realFactory);
+    indexStoreFactory = (_) => throw StateError('unexpected token=secret123');
+    final repository = ownerOnlyCacheInfoRepositoryForTesting('unexpected');
+    await expectLater(
+      repository.open(),
+      throwsA(
+        isA<CacheOperationException>()
+            .having(
+              (e) => e.operation,
+              'operation',
+              CacheOperation.openCacheInfo,
+            )
+            .having((e) => e.cause.errorType, 'cause', 'StateError')
+            .having((e) => e.cause.message, 'message', contains('[REDACTED]')),
+      ),
+    );
+  });
 
   test(
     'a store whose first open fails does not stall the next request',
@@ -5089,7 +5186,7 @@ void main() {
   });
 
   test(
-    'a purge closes a widened index through the owner-only writer',
+    'a purge deletes a widened index without needing chmod',
     () async {
       if (!Platform.isLinux) return;
       const account = 'https://planka.example#purge-index';
@@ -5108,8 +5205,7 @@ void main() {
           .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
       final cached = cachedFiles();
       expect(cached, hasLength(1));
-      // Widen the live JSON file, then refuse chmod on that path. Closing the
-      // manager must replace it with an owner-only sibling before purge.
+      // Removal can unlink the owned index even if chmod is unavailable.
       await Process.run('chmod', ['644', fixture.index]);
       final realChmod = chmodProcess;
       addTearDown(() => chmodProcess = realChmod);
@@ -5124,6 +5220,7 @@ void main() {
 
       await fixture.cache.purgeAccount(account);
       expect(refusedIndexChmod, isFalse);
+      expect(File(fixture.index).existsSync(), isFalse);
       expect(cachedFiles(), isEmpty);
     },
   );
