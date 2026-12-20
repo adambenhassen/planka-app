@@ -1179,9 +1179,28 @@ void main() {
   });
 
   test('a macOS account purge removes only its SQLite index', () async {
-    if (!Platform.isMacOS) return;
+    if (!Platform.isMacOS && !Platform.isLinux) return;
     TestWidgetsFlutterBinding.ensureInitialized();
     databaseFactory = databaseFactoryFfi;
+    if (Platform.isLinux) {
+      final realPlatform = cachePlatformName;
+      final realFactory = indexStoreFactory;
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        indexStoreFactory = realFactory;
+        cacheOwnershipProcess = realOwnership;
+      });
+      cachePlatformName = () => 'macos';
+      indexStoreFactory = (path) =>
+          CacheObjectProvider(path: p.setExtension(path, '.db'));
+      cacheOwnershipProcess = (executable, arguments) => realOwnership(
+        executable,
+        executable == 'stat'
+            ? ['-c', '%u', '--', ...arguments.skip(2)]
+            : arguments,
+      );
+    }
     final root = await createCacheTestRoot('media_macos_index_purge');
     addTearDown(() => root.delete(recursive: true));
     final support = Directory(p.join(root.path, 'support'))..createSync();

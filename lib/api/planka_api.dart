@@ -1059,11 +1059,23 @@ class AccountImageCacheManager {
         fileService: accountFileService,
       );
     } else if (cachePermissionsApply || cacheLocation != null) {
+      Future<Directory> Function()? resolveSupport;
+      if (cacheLocation != null) {
+        resolveSupport = location.resolve;
+      } else if (cachePlatformName() == 'macos' &&
+          !lifecycle.isUsable(accountId)) {
+        resolveSupport = () async {
+          final support = await resolveCacheSupportLocation(
+            forMacOSIndexPurge: true,
+          );
+          return support.prepare();
+        };
+      }
       baseConfig = Config(
         namespace,
         repo: _OwnerOnlyCacheInfoRepository(
           namespace,
-          resolveSupport: cacheLocation == null ? null : location.resolve,
+          resolveSupport: resolveSupport,
         ),
         fileSystem: accountFileSystem,
         fileService: accountFileService,

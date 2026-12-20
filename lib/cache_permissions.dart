@@ -118,7 +118,9 @@ class CacheSupportLocation {
 /// Resolves the application support location without migrating cache data.
 /// On Linux, path_provider honours XDG_DATA_HOME, which can point into shared
 /// temporary storage; that location resolves to a private fallback instead.
-Future<CacheSupportLocation> resolveCacheSupportLocation() async {
+Future<CacheSupportLocation> resolveCacheSupportLocation({
+  bool forMacOSIndexPurge = false,
+}) async {
   final support = await _applicationSupportDirectoryWithoutSharedCreation();
   final resolvedSupport = Directory(await _resolveLinks(support.path));
   final supportOriginIsShared =
@@ -134,6 +136,12 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
     await _rememberCacheSupportRoot(support, resolvedSupport);
   }
   if (!supportOriginIsShared && !supportTargetIsShared) {
+    // A cold macOS purge opens a manager to enumerate and verify one account.
+    // Purge checks both roots directly, so it must not migrate other accounts
+    // just because a fallback also contains indexes.
+    if (forMacOSIndexPurge) {
+      return CacheSupportLocation._withoutPreparation(resolvedSupport);
+    }
     // Returning to an empty support directory after a restart would hide
     // boards and image indexes saved in the private fallback.
     if (cachePermissionsApply && (homeDirectory()?.isNotEmpty ?? false)) {
@@ -181,6 +189,9 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
   }
   _ownershipCheckedCacheSupportDirectories.add(resolvedSupport.path);
   final resolvedFallback = await resolvePrivateCacheSupportDirectory();
+  if (forMacOSIndexPurge) {
+    return CacheSupportLocation._withoutPreparation(resolvedFallback);
+  }
   return CacheSupportLocation._withPreparation(resolvedFallback, () async {
     debugPrint(
       'Cache support location is not private; using '
