@@ -22,6 +22,19 @@ import 'package:planka_app/cache_purge.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+AccountCacheLocationProvider _cacheLocationFor(Directory directory) =>
+    () async => CacheSupportLocation.forTestOverride(directory);
+
+AccountCacheRepositoryFactory _cacheRepositoryAt(
+  Directory directory, {
+  file.FileSystem? fileSystem,
+}) =>
+    (namespace) => JsonCacheInfoRepository.withFile(
+      (fileSystem ?? local.LocalFileSystem()).file(
+        p.join(directory.path, '$namespace.json'),
+      ),
+    );
+
 class _ControlledMediaCache implements BaseCacheManager {
   _ControlledMediaCache({
     this.writeGate,
@@ -1029,7 +1042,10 @@ void main() {
     () async {
       final directory = await Directory.systemTemp.createTemp('media_cache');
       addTearDown(() => directory.delete(recursive: true));
-      final cache = AccountImageCacheManager(directory: directory);
+      final cache = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(directory),
+        createRepository: _cacheRepositoryAt(directory),
+      );
       final managerA = cache.forAccount(accountA);
       final managerB = cache.forAccount(accountB);
       final keyA = plankaImageCacheKey(accountA, imageUrl);
@@ -1059,10 +1075,16 @@ void main() {
       );
       await cache.dispose();
 
-      final purge = AccountImageCacheManager(directory: directory);
+      final purge = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(directory),
+        createRepository: _cacheRepositoryAt(directory),
+      );
       await purge.purgeAccount(accountA);
 
-      final reconstructed = AccountImageCacheManager(directory: directory);
+      final reconstructed = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(directory),
+        createRepository: _cacheRepositoryAt(directory),
+      );
       final reconstructedA = reconstructed.forAccount(accountA);
       final reconstructedB = reconstructed.forAccount(accountB);
       expect(await reconstructedA.getFileFromCache(keyA), isNull);
@@ -1098,7 +1120,7 @@ void main() {
     );
     await seed.close();
     final cache = AccountImageCacheManager(
-      directory: namespace,
+      cacheLocation: _cacheLocationFor(namespace),
       createRepository: (_) => JsonCacheInfoRepository.withFile(index),
       fileService: _RecordingFileService(),
     );
@@ -1310,7 +1332,10 @@ void main() {
       const url = 'https://planka.example/media/image.png?token=$token';
       final directory = await Directory.systemTemp.createTemp('media_canary');
       addTearDown(() => directory.delete(recursive: true));
-      final cache = AccountImageCacheManager(directory: directory);
+      final cache = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(directory),
+        createRepository: _cacheRepositoryAt(directory),
+      );
       final manager = cache.forAccount(account, token: token);
       final key = plankaImageCacheKey(account, url);
 
@@ -1372,7 +1397,8 @@ void main() {
       final directory = await Directory.systemTemp.createTemp('media_query');
       final service = _RecordingFileService();
       final cache = AccountImageCacheManager(
-        directory: directory,
+        cacheLocation: _cacheLocationFor(directory),
+        createRepository: _cacheRepositoryAt(directory),
         fileService: service,
       );
       var disposed = false;
@@ -1468,7 +1494,7 @@ void main() {
       );
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
         fileService: service,
       );
@@ -1518,7 +1544,7 @@ void main() {
       await cache.dispose();
       final cold = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
       );
       addTearDown(cold.dispose);
@@ -1540,7 +1566,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (namespace) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$namespace.json')),
         ),
@@ -1593,7 +1619,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (ns) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$ns.json')),
         ),
@@ -1906,7 +1932,8 @@ void main() {
     const imageUrl = 'https://planka.example/media/sync-no-create.png';
     final key = plankaImageCacheKey(account, imageUrl);
     final cache = AccountImageCacheManager(
-      directory: root,
+      cacheLocation: _cacheLocationFor(root),
+      createRepository: _cacheRepositoryAt(root),
       fileService: _RecordingFileService(),
     );
     addTearDown(cache.dispose);
@@ -1933,7 +1960,8 @@ void main() {
       final root = await Directory.systemTemp.createTemp('media_sink_removal');
       addTearDown(() => root.delete(recursive: true));
       final cache = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         lifecycle: AccountCacheLifecycle(
           removalTimeout: const Duration(seconds: 1),
         ),
@@ -2105,7 +2133,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (ns) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$ns.json')),
         ),
@@ -2148,7 +2176,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (ns) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$ns.json')),
         ),
@@ -2840,7 +2868,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (ns) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$ns.json')),
         ),
@@ -3254,7 +3282,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -3293,7 +3321,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -3400,7 +3428,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -3446,7 +3474,7 @@ void main() {
         ),
       );
       final cache = AccountImageCacheManager(
-        cacheBaseDirectory: () async => base,
+        cacheLocation: _cacheLocationFor(base),
         createRepository: (name) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$name.json')),
         ),
@@ -3475,7 +3503,7 @@ void main() {
       final lifecycle = AccountCacheLifecycle();
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (namespace) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$namespace.json')),
         ),
@@ -3545,7 +3573,7 @@ void main() {
       final fileService = _RecordingFileService();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => failingSupport,
+        cacheLocation: _cacheLocationFor(failingSupport),
         createRepository: (_) => seedRepository,
         fileService: fileService,
       );
@@ -3595,7 +3623,7 @@ void main() {
       await Process.run('chmod', ['644', legacyFile.path]);
       AccountImageCacheManager createCache() => AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (name) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$name.json')),
         ),
@@ -3657,7 +3685,7 @@ void main() {
     );
     final cache = AccountImageCacheManager(
       lifecycle: AccountCacheLifecycle(),
-      cacheBaseDirectory: () async => root,
+      cacheLocation: _cacheLocationFor(root),
       createRepository: (name) => JsonCacheInfoRepository.withFile(
         File(p.join(metadata.path, '$name.json')),
       ),
@@ -3925,6 +3953,9 @@ void main() {
         )
         .toList();
     expect(archived, hasLength(1));
+    if (cachePermissionsApply) {
+      expect(FileStat.statSync(archived.single.path).mode & 0x1FF, 0x180);
+    }
     expect(
       archived.single.readAsStringSync(),
       '[{"key":"token=private-index-canary",}]',
@@ -4591,7 +4622,8 @@ void main() {
         ),
       );
       final first = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         fileService: _RecordingFileService(),
       );
       await first.forAccount(account).getSingleFile(imageUrl, key: key);
@@ -4602,7 +4634,8 @@ void main() {
 
       final service = _RecordingFileService();
       final relaunched = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         fileService: service,
       );
       addTearDown(relaunched.dispose);
@@ -4625,7 +4658,8 @@ void main() {
       const imageUrl = 'https://planka.example/attachments/80/cover.png';
       final service = _DelayedFileService();
       final cache = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         fileService: service,
         lifecycle: AccountCacheLifecycle(
           removalTimeout: const Duration(milliseconds: 20),
@@ -4744,7 +4778,7 @@ void main() {
         ..createSync(recursive: true);
       var baseDirectoryCalls = 0;
       final cache = AccountImageCacheManager(
-        cacheBaseDirectory: () async {
+        cacheLocation: () async {
           baseDirectoryCalls++;
           throw StateError('cache base unavailable');
         },
@@ -4890,7 +4924,7 @@ void main() {
       final metadata = Directory(p.join(root.path, 'metadata'))..createSync();
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: (namespace) => JsonCacheInfoRepository.withFile(
           File(p.join(metadata.path, '$namespace.json')),
         ),
@@ -4933,7 +4967,8 @@ void main() {
       final phases = _FilesystemPhases();
       final fileSystem = _PhasedFileSystem(phases);
       final cache = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root, fileSystem: fileSystem),
         fileSystem: fileSystem,
         lifecycle: AccountCacheLifecycle(),
       );
@@ -4980,7 +5015,8 @@ void main() {
       final phases = _FilesystemPhases();
       final fileSystem = _PhasedFileSystem(phases);
       final cache = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root, fileSystem: fileSystem),
         fileSystem: fileSystem,
         lifecycle: AccountCacheLifecycle(
           removalTimeout: const Duration(milliseconds: 20),
@@ -5025,7 +5061,10 @@ void main() {
       );
 
       await cache.dispose();
-      final cold = AccountImageCacheManager(directory: root);
+      final cold = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
+      );
       addTearDown(cold.dispose);
       expect(
         await cold
@@ -5055,7 +5094,8 @@ void main() {
       final phases = _FilesystemPhases();
       final fileSystem = _PhasedFileSystem(phases);
       final cache = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root, fileSystem: fileSystem),
         fileSystem: fileSystem,
         lifecycle: AccountCacheLifecycle(
           removalTimeout: const Duration(milliseconds: 20),
@@ -5111,7 +5151,10 @@ void main() {
         'B',
       );
       await cache.dispose();
-      final cold = AccountImageCacheManager(directory: root);
+      final cold = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
+      );
       addTearDown(cold.dispose);
       expect(
         await cold
@@ -5330,7 +5373,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
         fileService: _RecordingFileService(),
       );
@@ -5434,7 +5477,8 @@ void main() {
         final directory = await Directory.systemTemp.createTemp('media_status');
         addTearDown(() => directory.delete(recursive: true));
         final cache = AccountImageCacheManager(
-          directory: directory,
+          cacheLocation: _cacheLocationFor(directory),
+          createRepository: _cacheRepositoryAt(directory),
           lifecycle: AccountCacheLifecycle(
             removalTimeout: const Duration(milliseconds: 20),
           ),
@@ -5473,14 +5517,14 @@ void main() {
         );
 
     final cache = AccountImageCacheManager(
-      cacheBaseDirectory: () async => productionRoot,
+      cacheLocation: _cacheLocationFor(productionRoot),
       createRepository: createRepository,
     );
     await cache.purgeAccount(account);
     expect(await orphan.exists(), isFalse);
 
     final cold = AccountImageCacheManager(
-      cacheBaseDirectory: () async => productionRoot,
+      cacheLocation: _cacheLocationFor(productionRoot),
       createRepository: createRepository,
     );
     final handle = cold.forAccount(account);
@@ -5512,7 +5556,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
       );
       final handle = cache.forAccount(account);
@@ -5537,7 +5581,7 @@ void main() {
 
       await cache.purgeAccount(account);
       final cold = AccountImageCacheManager(
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
       );
       expect(
@@ -5571,7 +5615,7 @@ void main() {
             failure,
           );
       final cache = AccountImageCacheManager(
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
         fileService: _RecordingFileService(),
       );
@@ -5626,7 +5670,7 @@ void main() {
               failure,
             );
         final seed = AccountImageCacheManager(
-          cacheBaseDirectory: () async => root,
+          cacheLocation: _cacheLocationFor(root),
           createRepository: createRepository,
         );
         var seedDisposed = false;
@@ -5657,7 +5701,7 @@ void main() {
             lifecycle: AccountCacheLifecycle(
               removalTimeout: const Duration(milliseconds: 20),
             ),
-            cacheBaseDirectory: () async => root,
+            cacheLocation: _cacheLocationFor(root),
             createRepository: createRepository,
             fileService: service,
           );
@@ -5739,7 +5783,7 @@ void main() {
             disposed = true;
             await expectAStorageEmpty();
             final cold = AccountImageCacheManager(
-              cacheBaseDirectory: () async => root,
+              cacheLocation: _cacheLocationFor(root),
               createRepository: createRepository,
             );
             expect(
@@ -5787,7 +5831,7 @@ void main() {
       final lifecycle = AccountCacheLifecycle();
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
       );
       addTearDown(cache.dispose);
@@ -5832,7 +5876,7 @@ void main() {
       );
       await cache.dispose();
       final cold = AccountImageCacheManager(
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         createRepository: createRepository,
       );
       addTearDown(cold.dispose);
@@ -5867,7 +5911,7 @@ void main() {
       final lifecycle = AccountCacheLifecycle();
       final cache = AccountImageCacheManager(
         lifecycle: lifecycle,
-        cacheBaseDirectory: () async => root,
+        cacheLocation: _cacheLocationFor(root),
         fileService: _RecordingFileService(),
       );
       addTearDown(cache.dispose);
@@ -5933,7 +5977,7 @@ void main() {
         Directory(p.join(namespace, '.owner-only')).createSync(recursive: true);
         final cache = AccountImageCacheManager(
           lifecycle: AccountCacheLifecycle(),
-          cacheBaseDirectory: () async => root,
+          cacheLocation: _cacheLocationFor(root),
           createRepository: (name) => JsonCacheInfoRepository.withFile(
             File(p.join(root.path, '$name.json')),
           ),
@@ -5973,9 +6017,9 @@ void main() {
       var resolutions = 0;
       final cache = AccountImageCacheManager(
         lifecycle: AccountCacheLifecycle(),
-        cacheBaseDirectory: () async {
+        cacheLocation: () async {
           resolutions++;
-          return root;
+          return CacheSupportLocation.forTestOverride(root);
         },
         fileService: _RecordingFileService(),
       );

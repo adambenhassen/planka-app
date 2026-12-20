@@ -100,7 +100,12 @@ Future<CacheSupportLocation> resolveCacheSupportLocation() async {
           validatedFallback = await _validatePrivateCacheSupportDirectory(
             fallback,
           );
-        } on CachePermissionFailure {
+        } on CachePermissionFailure catch (error, stackTrace) {
+          logCacheFailure(
+            'cache fallback rejected path=${redactDiagnostic(fallback.path)}',
+            error: error,
+            stackTrace: stackTrace,
+          );
           // Keep the private XDG support location active when the fallback has
           // no board or image cache entries, even if it holds other app data.
           if (!await _fallbackHasBoardOrImageCacheEntries(fallback)) {
@@ -854,21 +859,57 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
   String? primaryGroup;
   while (true) {
     final stat = await FileStat.stat(existing);
-    if (stat.type != FileSystemEntityType.directory ||
-        (stat.mode & 0x2) != 0) {
+    if (stat.type != FileSystemEntityType.directory) {
+      _logCacheDirectoryPrivacyRejection(existing, 'ancestor is not a directory');
+      return true;
+    }
+    if ((stat.mode & 0x2) != 0) {
+      _logCacheDirectoryPrivacyRejection(existing, 'ancestor is world-writable');
       return true;
     }
     if ((stat.mode & 0x10) != 0) {
       primaryGroup ??= await _primaryGroupName();
-      if (primaryGroup == null) return true;
+      if (primaryGroup == null) {
+        _logCacheDirectoryPrivacyRejection(
+          existing,
+          'primary group could not be resolved',
+        );
+        return true;
+      }
       final directoryGroup = await _directoryGroupName(existing);
-      if (directoryGroup == null || directoryGroup != primaryGroup) return true;
-      if (!await _isPrivatePrimaryGroup(primaryGroup)) return true;
+      if (directoryGroup == null) {
+        _logCacheDirectoryPrivacyRejection(
+          existing,
+          'ancestor group could not be resolved',
+        );
+        return true;
+      }
+      if (directoryGroup != primaryGroup) {
+        _logCacheDirectoryPrivacyRejection(
+          existing,
+          'ancestor group does not match the primary group',
+        );
+        return true;
+      }
+      if (!await _isPrivatePrimaryGroup(primaryGroup)) {
+        _logCacheDirectoryPrivacyRejection(
+          existing,
+          'group-writable ancestor is not proven private',
+        );
+        return true;
+      }
     }
     final parent = p.dirname(existing);
     if (parent == existing) return false;
     existing = parent;
   }
+}
+
+void _logCacheDirectoryPrivacyRejection(String path, String reason) {
+  logCacheFailure(
+    'cache directory privacy check rejected '
+    'path=${redactDiagnostic(path)} reason=$reason',
+  );
 }
 
 /// A matching primary group is safe only when NSS reports no other accounts

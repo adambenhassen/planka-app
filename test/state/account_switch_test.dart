@@ -4,14 +4,17 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file/file.dart' as file;
+import 'package:file/local.dart' as local;
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:planka_app/api/envelope.dart';
 import 'package:planka_app/api/planka_api.dart';
 import 'package:planka_app/api/planka_socket.dart';
 import 'package:planka_app/auth/accounts.dart';
 import 'package:planka_app/auth/auth_providers.dart';
+import 'package:planka_app/cache_permissions.dart';
 import 'package:planka_app/state/board_state.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 import 'package:planka_app/state/notifications_state.dart';
@@ -171,7 +174,14 @@ void main() {
 
   test('cache disposal waits for repository initialization', () async {
     final directory = await Directory.systemTemp.createTemp('account_cache');
-    final images = AccountImageCacheManager(directory: directory);
+    final images = AccountImageCacheManager(
+      cacheLocation: () async => CacheSupportLocation.forTestOverride(directory),
+      createRepository: (namespace) => JsonCacheInfoRepository.withFile(
+        local.LocalFileSystem().file(
+          p.join(directory.path, '$namespace.json'),
+        ),
+      ),
+    );
     addTearDown(() async {
       await images.dispose();
       await directory.delete(recursive: true);
@@ -371,7 +381,6 @@ void main() {
     final cacheDir = await Directory.systemTemp.createTemp('board_switch');
     final evictedImages = <Object>[];
     final images = AccountImageCacheManager(
-      directory: cacheDir,
       createManager: (_) => _DeterministicCacheManager(),
       evictImageKey: (key) async => evictedImages.add(key),
     );

@@ -262,6 +262,7 @@ class _AccountFileServiceResponse implements FileServiceResponse {
     Future<void>? cancellation;
     var cancelled = false;
     var released = false;
+    var settlementFailureReported = false;
 
     void release() {
       if (released) return;
@@ -273,11 +274,22 @@ class _AccountFileServiceResponse implements FileServiceResponse {
       if (!sourceSettled.isCompleted) sourceSettled.complete();
     }
 
+    void reportSettlementFailure(Object error, StackTrace stackTrace) {
+      if (settlementFailureReported) return;
+      settlementFailureReported = true;
+      logCacheFailure(
+        'cache response source settlement failed during removal',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      lease?.reportRemovalFailure();
+    }
+
     Future<void> finishAfterSource() async {
       try {
         await sourceSettled.future;
-      } catch (_) {
-        lease?.reportRemovalFailure();
+      } catch (error, stackTrace) {
+        reportSettlementFailure(error, stackTrace);
       }
       if (!controller.isClosed) unawaited(controller.close());
       release();
@@ -297,8 +309,8 @@ class _AccountFileServiceResponse implements FileServiceResponse {
         if (!controller.isClosed) unawaited(controller.close());
         unawaited(finishAfterSource());
         return;
-      } catch (_) {
-        lease?.reportRemovalFailure();
+      } catch (error, stackTrace) {
+        reportSettlementFailure(error, stackTrace);
         if (!controller.isClosed) unawaited(controller.close());
         unawaited(finishAfterSource());
         return;
@@ -368,7 +380,7 @@ class _AccountFileServiceResponse implements FileServiceResponse {
 typedef AccountImageCacheFactory = BaseCacheManager Function(String accountId);
 typedef AccountCacheRepositoryFactory =
     CacheInfoRepository Function(String namespace);
-typedef AccountCacheDirectoryProvider = Future<Directory> Function();
+typedef AccountCacheLocationProvider = Future<CacheSupportLocation> Function();
 typedef AccountImageCacheEvictor = FutureOr<void> Function(Object key);
 
 /// Stable cache key for one authenticated media URL and one account.
@@ -413,7 +425,7 @@ List<Directory> Function() legacyLinuxImageCacheRoots = () => [
 
 /// Namespace preparations in flight. Failed legacy tree sweeps stay memoized
 /// for this process; other setup failures are discarded so they can be retried.
-final Map<String, Future<_PreparedCacheNamespace>> _imageNamespacePreparations =
+final Map<String, Future<_CacheNamespace>> _imageNamespacePreparations =
     {};
 
 /// Removes one legacy entry. Tests replace it to make a removal fail, which
@@ -535,10 +547,9 @@ void _logLegacyImageCachePurgeFailure(Object error, StackTrace stackTrace) {
 class AccountImageCacheManager {
   AccountImageCacheManager({
     AccountImageCacheFactory? createManager,
-    Directory? directory,
     AccountCacheLifecycle? lifecycle,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? cacheBaseDirectory,
+    @visibleForTesting AccountCacheLocationProvider? cacheLocation,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountImageCacheEvictor? evictImageKey,
@@ -546,17 +557,15 @@ class AccountImageCacheManager {
        _evictImageKey = evictImageKey ?? _evictFlutterImage,
        _usesDefaultCacheLayout =
            createManager == null &&
-           directory == null &&
+           cacheLocation == null &&
            createRepository == null &&
-           cacheBaseDirectory == null &&
            fileSystem == null {
     _createManager =
         createManager ??
         ((accountId) => _createDefaultManager(
           accountId,
-          directory,
+          cacheLocation,
           createRepository,
-          cacheBaseDirectory,
           fileService,
           fileSystem,
           _lifecycle,
@@ -801,7 +810,7 @@ class AccountImageCacheManager {
               await namespace.delete(recursive: true);
               forgetCacheTreePreparation(namespace.path);
               _imageNamespacePreparations.remove(namespace.path);
-              accountFileSystem.clearPreparationAfterPurge();
+              accountFileSystem._clearPreparationAfterPurge();
             }
           }
         } catch (e, s) {
@@ -1005,32 +1014,20 @@ class AccountImageCacheManager {
 
   static BaseCacheManager _createDefaultManager(
     String accountId,
-    Directory? directory,
+    AccountCacheLocationProvider? cacheLocation,
     AccountCacheRepositoryFactory? createRepository,
-    AccountCacheDirectoryProvider? cacheBaseDirectory,
     FileService? fileService,
     file.FileSystem? fileSystem,
     AccountCacheLifecycle lifecycle,
   ) {
     final namespace = _plankaImageCacheNamespace(accountId);
     final storageFileSystem = fileSystem ?? LocalFileSystem();
-    final location = _AccountImageCacheLocation(() async {
-      if (directory != null) {
-        // This path is only reached when a test injects a cache directory.
-        // ignore: invalid_use_of_visible_for_testing_member
-        return CacheSupportLocation.forTestOverride(directory);
-      }
-      final customProvider = cacheBaseDirectory;
-      if (customProvider != null) {
-        // This path is only reached when a test injects a cache directory.
-        // ignore: invalid_use_of_visible_for_testing_member
-        return CacheSupportLocation.forTestOverride(await customProvider());
-      }
-      if (cachePlatformName() == 'linux') {
-        return resolveCacheSupportLocation();
-      }
-      return resolveTemporaryCacheLocation();
-    });
+    final location = _AccountImageCacheLocation(
+      cacheLocation ??
+          () async => cachePlatformName() == 'linux'
+              ? resolveCacheSupportLocation()
+              : resolveTemporaryCacheLocation(),
+    );
     final accountFileSystem = _AccountDirectoryFileSystem(
       fileSystem: storageFileSystem,
       location: location,
@@ -1056,25 +1053,19 @@ class AccountImageCacheManager {
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
-    } else if (directory == null && cachePermissionsApply) {
+    } else if (cachePermissionsApply || cacheLocation != null) {
       baseConfig = Config(
         namespace,
-        repo: _OwnerOnlyCacheInfoRepository(namespace),
-        fileSystem: accountFileSystem,
-        fileService: accountFileService,
-      );
-    } else if (directory == null) {
-      baseConfig = Config(
-        namespace,
+        repo: _OwnerOnlyCacheInfoRepository(
+          namespace,
+          resolveSupport: location.resolve,
+        ),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
     } else {
       baseConfig = Config(
         namespace,
-        repo: JsonCacheInfoRepository.withFile(
-          storageFileSystem.file(p.join(directory.path, '$namespace.json')),
-        ),
         fileSystem: accountFileSystem,
         fileService: accountFileService,
       );
@@ -1096,7 +1087,7 @@ class AccountImageCacheManager {
   }
 
   /// Creates the namespace directory owner-only and records its marker.
-  static Future<_PreparedCacheNamespace> _accountDirectory(
+  static Future<_CacheNamespace> _accountDirectory(
     String namespace,
     _AccountImageCacheLocation location,
     file.FileSystem fileSystem,
@@ -1133,7 +1124,7 @@ class AccountImageCacheManager {
     }
   }
 
-  static Future<_PreparedCacheNamespace> _prepareAccountDirectory(
+  static Future<_CacheNamespace> _prepareAccountDirectory(
     Directory base,
     file.Directory namespaceDirectory,
     file.FileSystem fileSystem,
@@ -1145,13 +1136,13 @@ class AccountImageCacheManager {
     // so there is no marker to write. A marker write could fail on a full or
     // read-only disk and block reads that need nothing from it.
     if (!cachePermissionsApply) {
-      return _PreparedCacheNamespace(namespaceDirectory);
+      return _CacheNamespace(namespaceDirectory);
     }
     // Restricted on every preparation, even when the directory already exists:
     // a chmod that failed on an earlier attempt leaves it at the default mode.
     await restrictCacheDirectory(namespaceDirectory.path);
     await restrictCacheTreeOnce(Directory(namespaceDirectory.path));
-    return _PreparedCacheNamespace(namespaceDirectory);
+    return _CacheNamespace(namespaceDirectory);
   }
 
   Future<void> _waitForPending(
@@ -1412,6 +1403,7 @@ final class _OwnerOnlyJsonCacheInfoRepository extends CacheInfoRepository {
         ) !=
         FileSystemEntityType.notFound);
     await _file.rename(archived.path);
+    await restrictCacheFile(archived.path);
   }
 
   @override
@@ -1691,9 +1683,13 @@ CacheOperationException _cacheInfoOpenFailure([RedactedCacheCause? cause]) {
 /// Files created later sit in the owner-only directory, so other local users
 /// cannot reach them.
 class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
-  _OwnerOnlyCacheInfoRepository(this._namespace);
+  _OwnerOnlyCacheInfoRepository(
+    this._namespace, {
+    Future<Directory> Function()? resolveSupport,
+  }) : _resolveSupport = resolveSupport ?? prepareCacheSupportDirectory;
 
   final String _namespace;
+  final Future<Directory> Function() _resolveSupport;
   _IndexStoreState _storeState = const _IndexStoreAbsent();
 
   _IndexStoreReady? get _readyStore {
@@ -1729,7 +1725,7 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
   }
 
   Future<_IndexStoreReady> _createStore() async {
-    final support = await prepareCacheSupportDirectory();
+    final support = await _resolveSupport();
     await support.create(recursive: true);
     await restrictCacheDirectory(support.path);
     final index = p.join(
@@ -2466,12 +2462,24 @@ class _AccountCacheHandle implements BaseCacheManager {
     // cancellation. A cache backend may still be committing a file after its
     // subscription is cancelled; the purge must wait for source completion.
     controller.onCancel = () {};
+    var settlementFailureReported = false;
+    void reportSettlementFailure(Object error, StackTrace stackTrace) {
+      if (settlementFailureReported) return;
+      settlementFailureReported = true;
+      logCacheFailure(
+        'image cache source settlement failed during removal',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      lease.reportRemovalFailure();
+    }
+
     Future<void> finishAfterSource() async {
       try {
         await sourceSettled.future;
         await settleBackend();
-      } catch (_) {
-        lease.reportRemovalFailure();
+      } catch (error, stackTrace) {
+        reportSettlementFailure(error, stackTrace);
       }
       if (!controller.isClosed) unawaited(controller.close());
       release();
@@ -2496,8 +2504,8 @@ class _AccountCacheHandle implements BaseCacheManager {
         if (!controller.isClosed) unawaited(controller.close());
         unawaited(finishAfterSource());
         return;
-      } catch (_) {
-        lease.reportRemovalFailure();
+      } catch (error, stackTrace) {
+        reportSettlementFailure(error, stackTrace);
         if (!controller.isClosed) unawaited(controller.close());
         unawaited(finishAfterSource());
         return;
@@ -3286,9 +3294,9 @@ class _AccountImageCacheLocation {
   Future<Directory> prepare() => resolve();
 }
 
-/// A namespace handle returned only after its owner-only preparation succeeds.
-final class _PreparedCacheNamespace {
-  _PreparedCacheNamespace(this._directory);
+/// A namespace handle returned after its directory has been prepared.
+final class _CacheNamespace {
+  _CacheNamespace(this._directory);
 
   final file.Directory _directory;
 
@@ -3316,7 +3324,7 @@ final class _CacheDeleteNamespace {
 
   Stream<_CacheDeleteTarget> filesForDeletion({
     bool recursive = false,
-    bool followLinks = true,
+    bool followLinks = false,
   }) async* {
     await for (final entry in _directory.list(
       recursive: recursive,
@@ -3355,15 +3363,15 @@ class _AccountDirectoryFileSystem implements FileSystem {
   final file.FileSystem _fileSystem;
   final _AccountImageCacheLocation _location;
   final String _namespace;
-  Future<_PreparedCacheNamespace>? _prepared;
+  Future<_CacheNamespace>? _prepared;
   final String _accountId;
   final AccountCacheLifecycle _lifecycle;
   final int _generation;
 
-  /// Makes the owner-only namespace directory ready. Failed setup is discarded
-  /// so a later request can retry. Account removal can still use existing paths
-  /// through [prepareExisting].
-  Future<_PreparedCacheNamespace> prepare() async {
+  /// Makes the namespace directory ready. Failed setup is discarded so a later
+  /// request can retry. Account removal can still use existing paths through
+  /// [prepareExisting].
+  Future<_CacheNamespace> prepare() async {
     var existing = _prepared;
     if (existing != null) {
       try {
@@ -3392,11 +3400,11 @@ class _AccountDirectoryFileSystem implements FileSystem {
     }
   }
 
-  void _clearTransientPreparation(Future<_PreparedCacheNamespace> attempt) {
+  void _clearTransientPreparation(Future<_CacheNamespace> attempt) {
     if (identical(_prepared, attempt)) _prepared = null;
   }
 
-  void clearPreparationAfterPurge() {
+  void _clearPreparationAfterPurge() {
     _prepared = null;
   }
 
@@ -3404,7 +3412,7 @@ class _AccountDirectoryFileSystem implements FileSystem {
     final existing = _prepared;
     var preparationFailed = false;
     if (existing != null) {
-      _PreparedCacheNamespace? namespace;
+      _CacheNamespace? namespace;
       try {
         namespace = await existing;
       } catch (error, stackTrace) {

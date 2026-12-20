@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:file/file.dart' as file;
+import 'package:file/local.dart' as local;
 import 'package:file/memory.dart' as file_memory;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
@@ -25,6 +26,14 @@ import 'package:planka_app/state/board_state.dart';
 import 'package:planka_app/state/envelope_cache.dart';
 import 'package:planka_app/state/projects_state.dart';
 import 'package:planka_app/state/user_socket.dart';
+
+AccountCacheLocationProvider _cacheLocationFor(Directory directory) =>
+    () async => CacheSupportLocation.forTestOverride(directory);
+
+AccountCacheRepositoryFactory _cacheRepositoryAt(Directory directory) =>
+    (namespace) => JsonCacheInfoRepository.withFile(
+      local.LocalFileSystem().file(p.join(directory.path, '$namespace.json')),
+    );
 
 class FakeStorage extends SecureKeyValueStore implements TemporaryFileCleaner {
   final Map<String, String> data = {};
@@ -517,7 +526,8 @@ void main() {
         );
       }
       final seedImages = AccountImageCacheManager(
-        directory: support,
+        cacheLocation: _cacheLocationFor(support),
+        createRepository: _cacheRepositoryAt(support),
         lifecycle: seedLifecycle,
       );
       for (final account in [accountA, accountB]) {
@@ -2495,7 +2505,8 @@ void main() {
       final imageKeyA = plankaImageCacheKey(accountA.id, imageUrl);
       final imageKeyB = plankaImageCacheKey(accountB.id, imageUrl);
       final seedImages = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         lifecycle: seedLifecycle,
       );
       await seedImages
@@ -2512,7 +2523,8 @@ void main() {
         lifecycle: firstLifecycle,
       );
       final firstImages = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         lifecycle: firstLifecycle,
       );
       final firstContainer = ProviderContainer(
@@ -2554,7 +2566,8 @@ void main() {
         lifecycle: secondLifecycle,
       );
       final secondImages = AccountImageCacheManager(
-        directory: root,
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
         lifecycle: secondLifecycle,
       );
       final secondContainer = ProviderContainer(
@@ -2621,7 +2634,10 @@ void main() {
       expect((await coldEnvelopes.get(envelopeKeyB))!.raw, {
         'item': {'id': 'b', 'value': 'B'},
       });
-      final coldImages = AccountImageCacheManager(directory: root);
+      final coldImages = AccountImageCacheManager(
+        cacheLocation: _cacheLocationFor(root),
+        createRepository: _cacheRepositoryAt(root),
+      );
       expect(
         await coldImages
             .forAccount(accountA.id)

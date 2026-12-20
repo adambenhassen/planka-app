@@ -1076,6 +1076,71 @@ void main() {
     },
   );
 
+  test(
+    'an unsafe empty fallback is logged before XDG support is selected',
+    () async {
+      if (!Platform.isLinux) return;
+      resetCachePermissionProcessStateForTesting();
+      addTearDown(resetCachePermissionProcessStateForTesting);
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final home = Directory(p.join(pathFixtures.path, 'empty-fallback-home'))
+        ..createSync();
+      final dataHome = Directory(p.join(home.path, '.local', 'share'))
+        ..createSync(recursive: true);
+      final support = Directory(
+        p.join(dataHome.path, 'app.planka.planka_app'),
+      );
+      final writableParent = Directory(
+        p.join(pathFixtures.path, 'token=unsafe-fallback-secret'),
+      )..createSync();
+      await Process.run('chmod', ['777', writableParent.path]);
+      final fallback = Directory(
+        p.join(writableParent.path, 'app.planka.planka_app'),
+      )..createSync();
+
+      final realPlatform = cachePlatformName;
+      final realDataHome = linuxXdgDataHomePath;
+      final realHome = homeDirectory;
+      final realFallback = cacheFallbackDirectory;
+      addTearDown(() {
+        cachePlatformName = realPlatform;
+        linuxXdgDataHomePath = realDataHome;
+        homeDirectory = realHome;
+        cacheFallbackDirectory = realFallback;
+      });
+      cachePlatformName = () => 'linux';
+      linuxXdgDataHomePath = () => dataHome.path;
+      homeDirectory = () => home.path;
+      cacheFallbackDirectory = (_) async => fallback;
+
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = realDebugPrint);
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final location = await resolveCacheSupportLocation();
+
+      expect(await location.matchesPath(support.path), isTrue);
+      expect(
+        messages,
+        contains(contains('cache fallback rejected path=')),
+      );
+      expect(messages.join('\n'), isNot(contains('unsafe-fallback-secret')));
+      expect(messages.join('\n'), contains('[REDACTED]'));
+    },
+  );
+
   test('a fallback below a writable parent is refused', () async {
     if (!Platform.isLinux) return;
     final sharedDataHome = Directory(p.join(pathFixtures.path, 'shared-xdg'))
@@ -1203,7 +1268,11 @@ void main() {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
       final home = Directory(
-        p.join(pathFixtures.path, 'shared-primary-group-home'),
+        p.join(
+          pathFixtures.path,
+          'shared-primary-group-home',
+          'token=group-private-canary',
+        ),
       )..createSync();
       await Process.run('chmod', ['775', home.path]);
       final dataHome = Directory(p.join(home.path, '.local', 'share'))
@@ -1235,6 +1304,12 @@ void main() {
       cacheFallbackDirectory = (_) async => fallback;
       cacheNsswitchConfiguration = () async =>
           'passwd: files\ngroup: files\n';
+      final messages = <String>[];
+      final realDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) messages.add(message);
+      };
+      addTearDown(() => debugPrint = realDebugPrint);
       cachePrimaryGroupProcess = (executable, arguments) async {
         if (executable == 'id') {
           return ProcessResult(
@@ -1277,6 +1352,14 @@ void main() {
 
       expect(resolved.path, fallback.path);
       expect(support.existsSync(), isFalse);
+      expect(
+        messages,
+        contains(
+          contains('reason=group-writable ancestor is not proven private'),
+        ),
+      );
+      expect(messages.join('\n'), isNot(contains('group-private-canary')));
+      expect(messages.join('\n'), contains('[REDACTED]'));
     },
   );
 
