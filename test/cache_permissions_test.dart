@@ -2167,7 +2167,7 @@ void main() {
   );
 
   test(
-    'custom XDG support is not used when private root tracking is unavailable',
+    'untracked XDG support preserves A offline and purges B after a switch',
     () async {
       if (!Platform.isLinux) return;
       TestWidgetsFlutterBinding.ensureInitialized();
@@ -2231,16 +2231,65 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
       final fallback = await cacheFallbackDirectory('app.planka.planka_app');
-      expect((await prepareCacheSupportDirectory()).path, fallback.path);
-      const account = 'https://planka.example#untracked';
-      const key = '$account-projects';
-      await EnvelopeCache(lifecycle: AccountCacheLifecycle()).put(
-        key,
-        Envelope.parse({
-          'item': {'id': 'board-1', 'name': 'offline'},
-        }),
-      );
-      expect(firstSupport.existsSync(), isFalse);
+      const accountA = 'https://planka.example#existing';
+      const accountB = 'https://planka.example#untracked';
+      const url = 'https://planka.example/media/offline.png';
+
+      Future<void> cacheAccount(String account, {Directory? seedRoot}) async {
+        final lifecycle = AccountCacheLifecycle();
+        await EnvelopeCache(directory: seedRoot, lifecycle: lifecycle).put(
+          '$account-projects',
+          Envelope.parse({
+            'item': {'id': account, 'name': 'offline $account'},
+          }),
+        );
+        final images = AccountImageCacheManager(
+          lifecycle: lifecycle,
+          cacheLocation: seedRoot == null
+              ? null
+              : () async => CacheSupportLocation.forTestOverride(seedRoot),
+        );
+        await images.forAccount(account).putFile(
+          url,
+          Uint8List.fromList(utf8.encode(account)),
+          key: plankaImageCacheKey(account, url),
+        );
+        await images.dispose();
+      }
+
+      Future<void> expectOffline(String account) async {
+        final lifecycle = AccountCacheLifecycle();
+        final board = await EnvelopeCache(
+          lifecycle: lifecycle,
+        ).get('$account-projects');
+        expect(board?.item['name'], 'offline $account');
+        final images = AccountImageCacheManager(lifecycle: lifecycle);
+        final image = await images.forAccount(account).getFileFromCache(
+          plankaImageCacheKey(account, url),
+          ignoreMemCache: true,
+        );
+        expect(await image?.file.readAsString(), account);
+        await images.dispose();
+      }
+
+      void expectCache(Directory base, String account, bool present) {
+        final hash = sha256.convert(utf8.encode(account));
+        final bucket = Directory(
+          p.join(base.path, 'envelope_cache', 'account-$hash'),
+        );
+        final namespace = Directory(p.join(base.path, 'planka-images-$hash'));
+        expect(bucket.existsSync(), present, reason: bucket.path);
+        expect(namespace.existsSync(), present, reason: namespace.path);
+        expect(File('${namespace.path}.json').existsSync(), present);
+      }
+
+      await cacheAccount(accountA, seedRoot: firstSupport);
+      expectCache(firstSupport, accountA, true);
+      resetCachePermissionProcessStateForTesting();
+      await expectOffline(accountA);
+      await cacheAccount(accountB);
+      expectCache(firstSupport, accountB, false);
+      expectCache(fallback, accountB, true);
 
       linuxXdgDataHomePath = () => secondDataHome.path;
       activeSupport = Directory(
@@ -2248,14 +2297,22 @@ void main() {
       );
       resetCachePermissionProcessStateForTesting();
       expect((await prepareCacheSupportDirectory()).path, fallback.path);
-      final cold = EnvelopeCache(lifecycle: AccountCacheLifecycle());
-      expect((await cold.get(key))?.item['name'], 'offline');
-      await cold.purgeAccount(account);
+      await expectOffline(accountB);
+      final lifecycle = AccountCacheLifecycle();
+      await EnvelopeCache(lifecycle: lifecycle).purgeAccount(accountB);
+      final images = AccountImageCacheManager(lifecycle: lifecycle);
+      await images.purgeAccount(accountB);
+      await images.dispose();
+      for (final base in [firstSupport, activeSupport, fallback]) {
+        expectCache(base, accountB, false);
+      }
       expect(
-        await EnvelopeCache(lifecycle: AccountCacheLifecycle()).get(key),
+        await EnvelopeCache(
+          lifecycle: AccountCacheLifecycle(),
+        ).get('$accountB-projects'),
         isNull,
       );
-      expect(firstSupport.existsSync(), isFalse);
+      await expectOffline(accountA);
       expect(activeSupport.existsSync(), isFalse);
     },
   );

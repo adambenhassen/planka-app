@@ -130,21 +130,13 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
   final supportTargetIsShared = await _isSharedOrWritableCacheDirectory(
     resolvedSupport.path,
   );
-  if (cachePlatformName() == 'linux' &&
-      !supportOriginIsShared &&
-      !supportTargetIsShared) {
-    final tracked = await _rememberCacheSupportRoot(support, resolvedSupport);
-    // Keep an existing offline cache readable when registration fails. Start
-    // new caches in the fallback that purge can find even after an XDG change.
-    if (!tracked &&
-        (!await resolvedSupport.exists() ||
-            !await _hasBoardOrImageCacheEntries(resolvedSupport))) {
-      return CacheSupportLocation._withoutPreparation(
-        await resolvePrivateCacheSupportDirectory(),
-      );
-    }
-  }
-  if (!supportOriginIsShared && !supportTargetIsShared) {
+  final supportIsShared = supportOriginIsShared || supportTargetIsShared;
+  // An unregistered XDG root cannot be found by purge after an XDG change.
+  // Migrate its existing offline data before admitting writes to the fallback.
+  final needsFallback = supportIsShared ||
+      (cachePlatformName() == 'linux' &&
+          !await _rememberCacheSupportRoot(support, resolvedSupport));
+  if (!needsFallback) {
     // A cold macOS purge opens a manager to enumerate and verify one account.
     // Purge checks both roots directly, so it must not migrate other accounts
     // just because a fallback also contains indexes.
@@ -196,20 +188,24 @@ Future<CacheSupportLocation> resolveCacheSupportLocation({
     }
     return CacheSupportLocation._withoutPreparation(resolvedSupport);
   }
-  _ownershipCheckedCacheSupportDirectories.add(resolvedSupport.path);
+  if (supportIsShared) {
+    _ownershipCheckedCacheSupportDirectories.add(resolvedSupport.path);
+  }
   final resolvedFallback = await resolvePrivateCacheSupportDirectory();
   if (forMacOSIndexPurge) {
     return CacheSupportLocation._withoutPreparation(resolvedFallback);
   }
   return CacheSupportLocation._withPreparation(resolvedFallback, () async {
-    debugPrint(
-      'Cache support location is not private; using '
-      '${redactDiagnostic(resolvedFallback.path)}',
-    );
+    if (supportIsShared) {
+      debugPrint(
+        'Cache support location is not private; using '
+        '${redactDiagnostic(resolvedFallback.path)}',
+      );
+    }
     await _migrateSharedSupportOnce(
       resolvedSupport,
       resolvedFallback,
-      sourceIsShared: true,
+      sourceIsShared: supportIsShared,
     );
   });
 }
