@@ -4818,7 +4818,8 @@ void main() {
           ),
       throwsA(isA<CacheOperationException>()),
     );
-    int openDescriptors() => Directory('/proc/self/fd').listSync().length;
+    int openDescriptors() =>
+        Directory('/proc/self/fd').listSync(followLinks: false).length;
 
     await attempt(50);
     final before = openDescriptors();
