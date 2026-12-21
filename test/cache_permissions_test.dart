@@ -4,7 +4,6 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,12 +20,9 @@ int _mode(String path) => FileStat.statSync(path).mode & 0x1FF;
 
 void _useSqliteIndex() {
   databaseFactory = databaseFactoryFfi;
-  if (Platform.isMacOS) return;
-  // Exercise the macOS SQLite store on a Linux test host too.
-  final realFactory = indexStoreFactory;
-  addTearDown(() => indexStoreFactory = realFactory);
-  indexStoreFactory = (path) =>
-      CacheObjectProvider(path: p.setExtension(path, '.db'));
+  final realPlatform = cachePlatformName;
+  addTearDown(() => cachePlatformName = realPlatform);
+  cachePlatformName = () => 'macos';
 }
 
 void _forceTemporaryMode(int mode) {
@@ -587,9 +583,7 @@ void main() {
     () async {
       if (!posix) return;
       TestWidgetsFlutterBinding.ensureInitialized();
-      final realPlatform = cachePlatformName;
-      addTearDown(() => cachePlatformName = realPlatform);
-      cachePlatformName = () => 'macos';
+      _useSqliteIndex();
       final support = Directory(
         p.join(pathFixtures.path, 'shared-sweep-support'),
       )..createSync(recursive: true);
@@ -651,13 +645,6 @@ void main() {
         '$account-board',
         Envelope(item: const {}, items: const [], included: Included(null)),
       );
-      if (Platform.isMacOS) {
-        final previousIndexStoreFactory = indexStoreFactory;
-        indexStoreFactory = (index) => JsonCacheInfoRepository.withFile(
-          File(index),
-        );
-        addTearDown(() => indexStoreFactory = previousIndexStoreFactory);
-      }
       final mediaCache = AccountImageCacheManager(lifecycle: lifecycle);
       addTearDown(mediaCache.dispose);
       const imageUrl = 'https://planka.example/media/shared-sweep.png';
@@ -921,13 +908,9 @@ void main() {
   test('macOS restart reads and purges the private fallback', () async {
     if (!posix) return;
     TestWidgetsFlutterBinding.ensureInitialized();
-    final realPlatform = cachePlatformName;
+    _useSqliteIndex();
     final realFallback = cacheFallbackDirectory;
-    addTearDown(() {
-      cachePlatformName = realPlatform;
-      cacheFallbackDirectory = realFallback;
-    });
-    cachePlatformName = () => 'macos';
+    addTearDown(() => cacheFallbackDirectory = realFallback);
     final fallback = Directory(p.join(pathFixtures.path, 'macos-fallback'))
       ..createSync(recursive: true);
     cacheFallbackDirectory = (appName) async => fallback;
@@ -976,7 +959,6 @@ void main() {
       }),
     );
     expect(boardBucket.existsSync(), isTrue);
-    _useSqliteIndex();
     const url = 'https://planka.example/media/offline.png';
     final key = plankaImageCacheKey(account, url);
     final seed = AccountImageCacheManager(lifecycle: AccountCacheLifecycle());

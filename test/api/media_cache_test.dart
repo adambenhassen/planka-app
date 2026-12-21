@@ -1202,16 +1202,12 @@ void main() {
     databaseFactory = databaseFactoryFfi;
     if (Platform.isLinux) {
       final realPlatform = cachePlatformName;
-      final realFactory = indexStoreFactory;
       final realOwnership = cacheOwnershipProcess;
       addTearDown(() {
         cachePlatformName = realPlatform;
-        indexStoreFactory = realFactory;
         cacheOwnershipProcess = realOwnership;
       });
       cachePlatformName = () => 'macos';
-      indexStoreFactory = (path) =>
-          CacheObjectProvider(path: p.setExtension(path, '.db'));
       cacheOwnershipProcess = (executable, arguments) => realOwnership(
         executable,
         executable == 'stat'
@@ -5032,56 +5028,65 @@ void main() {
     },
   );
 
-  test('the macOS metadata database and its sidecars are owner-only', () async {
-      if (!Platform.isMacOS) return;
-      TestWidgetsFlutterBinding.ensureInitialized();
-      // The host test run has no native sqflite plugin, so the metadata
-      // database needs the FFI factory before CacheObjectProvider can open it.
-      databaseFactory = databaseFactoryFfi;
-      final root = await createCacheTestRoot('media_macos_index');
-      addTearDown(() => root.delete(recursive: true));
-      final support = Directory(p.join(root.path, 'support'))..createSync();
-      await Process.run('chmod', ['755', support.path]);
-      const account = 'https://planka.example#macos-index';
-      final namespace = 'planka-images-${sha256.convert(utf8.encode(account))}';
-      const channel = MethodChannel('plugins.flutter.io/path_provider');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        return switch (call.method) {
-          'getApplicationSupportDirectory' => support.path,
-          _ => null,
-        };
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      final cache = AccountImageCacheManager(
-        lifecycle: AccountCacheLifecycle(),
-        cacheLocation: _cacheLocationFor(support),
-        fileService: _RecordingFileService(),
-      );
-      addTearDown(cache.dispose);
-      const imageUrl = 'https://planka.example/attachments/6/cover.png';
+  for (final wal in [false, true]) {
+    final store = wal ? 'existing WAL' : 'new';
+    test(
+      'macOS metadata database and sidecars are owner-only ($store)',
+      () async {
+        if (!Platform.isMacOS && !Platform.isLinux) return;
+        useMacOSIndex();
+        final root = await createCacheTestRoot('media_macos_index');
+        addTearDown(() => root.delete(recursive: true));
+        final support = Directory(p.join(root.path, 'support'))..createSync();
+        _mockPathProvider(support, root);
+        const account = 'https://planka.example#macos-index';
+        final namespace =
+            'planka-images-${sha256.convert(utf8.encode(account))}';
+        final database = File(p.join(support.path, '$namespace.db'));
+        if (wal) {
+          // WAL persists across opens and keeps both sidecars live after a write.
+          final db = await databaseFactoryFfi.openDatabase(database.path);
+          try {
+            await db.rawQuery('PRAGMA journal_mode = WAL');
+          } finally {
+            await db.close();
+          }
+          expect(
+            (await Process.run('chmod', ['644', database.path])).exitCode,
+            0,
+          );
+        }
+        expect((await Process.run('chmod', ['755', support.path])).exitCode, 0);
 
-      await cache
-          .forAccount(account)
-          .getSingleFile(imageUrl, key: plankaImageCacheKey(account, imageUrl));
-
-      final database = File(p.join(support.path, '$namespace.db'));
-      expect(database.existsSync(), isTrue);
-      expect(FileStat.statSync(support.path).mode & 0x1FF, 0x1C0);
-      expect(FileStat.statSync(database.path).mode & 0x1FF, 0x180);
-      // SQLite creates -wal and -shm only in WAL journal mode, which the
-      // store does not select, so a sidecar is checked only when present.
-      for (final suffix in const ['-wal', '-shm']) {
-        final sidecar = File('${database.path}$suffix');
-        if (!sidecar.existsSync()) continue;
-        expect(
-          FileStat.statSync(sidecar.path).mode & 0x1FF,
-          0x180,
-          reason: suffix,
+        const imageUrl = 'https://planka.example/attachments/6/cover.png';
+        final key = plankaImageCacheKey(account, imageUrl);
+        final cache = AccountImageCacheManager(
+          lifecycle: AccountCacheLifecycle(),
+          fileService: _RecordingFileService(),
         );
-      }
-  });
+        try {
+          await cache.forAccount(account).getSingleFile(imageUrl, key: key);
+
+          expect(support.statSync().mode & 0x1FF, 0x1C0);
+          expect(database.statSync().mode & 0x1FF, 0x180);
+          for (final suffix in const ['-journal', '-wal', '-shm']) {
+            final sidecar = File('${database.path}$suffix');
+            final required = wal && suffix != '-journal';
+            if (required || sidecar.existsSync()) {
+              expect(sidecar.statSync().mode & 0x1FF, 0x180, reason: suffix);
+            }
+          }
+        } finally {
+          await cache.dispose();
+        }
+
+        final index = CacheObjectProvider(path: database.path);
+        expect(await index.open(), isTrue);
+        addTearDown(index.close);
+        expect(await index.get(key), isNotNull);
+      },
+    );
+  }
 
   test(
     'an absent macOS cache base is created owner-only before its namespace',
