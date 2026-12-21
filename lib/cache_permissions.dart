@@ -1599,29 +1599,7 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
     }
     if ((stat.mode & 0x10) != 0) {
       primaryGroup ??= await _primaryGroupName();
-      if (primaryGroup == null) {
-        _logCacheDirectoryPrivacyRejection(
-          existing,
-          'primary group could not be resolved',
-        );
-        return true;
-      }
-      final directoryGroup = await _directoryGroupName(existing);
-      if (directoryGroup == null) {
-        _logCacheDirectoryPrivacyRejection(
-          existing,
-          'ancestor group could not be resolved',
-        );
-        return true;
-      }
-      if (directoryGroup != primaryGroup) {
-        _logCacheDirectoryPrivacyRejection(
-          existing,
-          'ancestor group does not match the primary group',
-        );
-        return true;
-      }
-      final reason = await _primaryGroupRejection(primaryGroup);
+      final reason = await _directoryGroupRejection(existing, primaryGroup);
       if (reason != null) {
         _logCacheDirectoryPrivacyRejection(existing, reason);
         return true;
@@ -1631,6 +1609,19 @@ Future<bool> _directoryIsWritableByOthers(String path) async {
     if (parent == existing) return false;
     existing = parent;
   }
+}
+
+Future<String?> _directoryGroupRejection(
+  String path,
+  String? primaryGroup,
+) async {
+  if (primaryGroup == null) return 'primary group could not be resolved';
+  final directoryGroup = await _directoryGroupName(path);
+  if (directoryGroup == null) return 'ancestor group could not be resolved';
+  if (directoryGroup != primaryGroup) {
+    return 'ancestor group does not match the primary group';
+  }
+  return _primaryGroupRejection(primaryGroup);
 }
 
 void _logCacheDirectoryPrivacyRejection(String path, String reason) {
@@ -1968,6 +1959,7 @@ Future<void> _migrateSharedSupportOnce(
           from,
           to,
           moveIndexSiblings: moveIndexSiblings,
+          sharedSource: sharedSource,
         );
         if (!result.boardsComplete) {
           logCacheFailure(
@@ -2111,6 +2103,7 @@ Future<_SharedSupportMigrationResult> _migrateSharedSupport(
   Directory from,
   Directory to, {
   required bool moveIndexSiblings,
+  required bool sharedSource,
 }) async {
   var sourceRoot = from.path;
   try {
@@ -2135,6 +2128,12 @@ Future<_SharedSupportMigrationResult> _migrateSharedSupport(
     // Created owner-only here, so the directories beneath it are not made under
     // a base that was left at the default mode.
     await _createRestrictedDirectory(to.path);
+    if (!sharedSource) {
+      await _restrictPrivateGroupCacheDirectory(
+        source.path,
+        ownershipVerified: false,
+      );
+    }
     final entries = await source.list(followLinks: false).toList();
     var boardsComplete = true;
     var imagesComplete = true;
@@ -2930,6 +2929,28 @@ Future<Set<String>?> _entriesOwnedByCurrentUser(
   return owned;
 }
 
+/// Older Linux installs may have created app directories with a 0002 umask.
+/// Only repair an owned directory with a verified single-user group. Never
+/// change the permissions of TMPDIR itself.
+Future<void> _restrictPrivateGroupCacheDirectory(
+  String path, {
+  required bool ownershipVerified,
+}) async {
+  if (cachePlatformName() != 'linux') return;
+  final mode = (await FileStat.stat(path)).mode;
+  if ((mode & 0x10) == 0 || (mode & 0x2) != 0) return;
+  if (!ownershipVerified) {
+    final owned = await _entriesOwnedByCurrentUser([path]);
+    if (owned == null || !owned.contains(path)) return;
+  }
+  final reason = await _directoryGroupRejection(
+    path,
+    await _primaryGroupName(),
+  );
+  if (reason != null) return;
+  await restrictCacheDirectory(path);
+}
+
 /// A writable parent lets other users replace an entry between the ownership
 /// check and deletion. The sticky bit protects our entries only when the
 /// directory itself belongs to us or root.
@@ -3023,6 +3044,7 @@ Future<void> _deleteOwnedLegacyCacheEntry(
           path,
         );
       }
+      await _restrictPrivateGroupCacheDirectory(path, ownershipVerified: true);
       await _checkLegacyDeletionParent(path, ownershipVerified: true);
       final children = await Directory(path).list(followLinks: false).toList();
       final childPaths = children.map((child) => child.path).toList();

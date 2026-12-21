@@ -1372,6 +1372,128 @@ void main() {
     );
   });
 
+  group('Linux private group cache upgrades', () {
+    var sharedGroup = false;
+
+    setUp(() {
+      if (!Platform.isLinux) return;
+      sharedGroup = false;
+      final realGroupProcess = cachePrimaryGroupProcess;
+      final realNsswitch = cacheNsswitchConfiguration;
+      addTearDown(() {
+        cachePrimaryGroupProcess = realGroupProcess;
+        cacheNsswitchConfiguration = realNsswitch;
+        resetCachePermissionProcessStateForTesting();
+      });
+      resetCachePermissionProcessStateForTesting();
+      cacheNsswitchConfiguration = () async => 'group: files\npasswd: files\n';
+      cachePrimaryGroupProcess = (executable, arguments) async {
+        final output = switch ((executable, arguments.first)) {
+          ('id', '-gn') || ('stat', '-c') => 'private',
+          ('id', '-u') => '1000',
+          ('getent', 'group') => 'private:x:1000:${sharedGroup ? 'other' : ''}',
+          ('getent', 'passwd') => 'user:x:1000:1000::/home/user:/bin/sh',
+          _ => throw StateError('Unexpected group query'),
+        };
+        return ProcessResult(0, 0, output, '');
+      };
+    });
+
+    test('a 0775 XDG support directory migrates offline boards', () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const app = 'app.planka.planka_app';
+      final support = Directory(p.join(linuxXdgDataHomePath()!, app))
+        ..createSync(recursive: true);
+      final fallback = await cacheFallbackDirectory(app);
+      await fallback.create(recursive: true);
+      expect((await Process.run('chmod', ['0700', fallback.path])).exitCode, 0);
+      const key = 'https://planka.example#upgrade-projects';
+      await EnvelopeCache(directory: support).put(
+        key,
+        Envelope.parse({
+          'item': {'id': 'offline'},
+        }),
+      );
+      final boards = Directory(p.join(support.path, 'envelope_cache'));
+      expect(boards.existsSync(), isTrue);
+      expect((await Process.run('chmod', ['0775', support.path])).exitCode, 0);
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return call.method == 'getApplicationSupportDirectory'
+            ? support.path
+            : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final offline = await EnvelopeCache().get(key);
+
+      expect(offline?.item['id'], 'offline');
+      expect(_mode(support.path), 0x1C0);
+      expect(boards.existsSync(), isFalse);
+      final migrated = Directory(p.join(fallback.path, 'envelope_cache'));
+      expect(migrated.existsSync(), isTrue);
+    });
+
+    test('a 0775 legacy image directory is private before cleanup', () async {
+      if (!Platform.isLinux) return;
+      final images = Directory(p.join(root.path, 'planka-images-${'a' * 64}'))
+        ..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('legacy');
+      expect((await Process.run('chmod', ['1777', root.path])).exitCode, 0);
+      expect((await Process.run('chmod', ['0775', images.path])).exitCode, 0);
+      final realOwnership = cacheOwnershipProcess;
+      addTearDown(() => cacheOwnershipProcess = realOwnership);
+      int? modeAtChildCheck;
+      cacheOwnershipProcess = (executable, arguments) {
+        if (arguments.contains(image.path)) {
+          modeAtChildCheck = _mode(images.path);
+        }
+        return realOwnership(executable, arguments);
+      };
+
+      await removeLegacyImageCache(root);
+
+      expect(modeAtChildCheck, 0x1C0);
+      expect(images.existsSync(), isFalse);
+      expect(root.statSync().mode & 0x3FF, 0x3FF);
+    });
+
+    test('a shared group prevents repair of a 0775 image directory', () async {
+      if (!Platform.isLinux) return;
+      sharedGroup = true;
+      final images = Directory(p.join(root.path, 'planka-images-${'b' * 64}'))
+        ..createSync();
+      final image = File(p.join(images.path, 'image.bin'))
+        ..writeAsStringSync('keep');
+      expect((await Process.run('chmod', ['0775', images.path])).exitCode, 0);
+
+      await expectLater(
+        removeLegacyImageCache(root),
+        throwsA(isA<CachePurgeException>()),
+      );
+      expect(_mode(images.path), 0x1FD);
+      expect(image.readAsStringSync(), 'keep');
+    });
+
+    test('cleanup never restricts a 0775 temporary parent', () async {
+      if (!Platform.isLinux) return;
+      final images = Directory(p.join(root.path, 'planka-images-${'c' * 64}'))
+        ..createSync();
+      expect((await Process.run('chmod', ['0775', root.path])).exitCode, 0);
+
+      await expectLater(
+        removeLegacyImageCache(root),
+        throwsA(isA<CachePurgeException>()),
+      );
+      expect(_mode(root.path), 0x1FD);
+      expect(images.existsSync(), isTrue);
+    });
+  });
+
   test(
     'a group-writable home owned by the primary group keeps offline cache available',
     () async {
