@@ -1349,11 +1349,13 @@ class AccountImageCacheManager {
   }
 }
 
+bool get _usesSqliteIndex => cachePlatformName() == 'macos';
+
 /// JSON cache metadata needs its own delayed writer so an index recreated after
 /// removal still receives owner-only permissions. Tests replace this factory
 /// to simulate a store whose open fails.
 CacheInfoRepository Function(String index) indexStoreFactory = (index) {
-  if (Platform.isMacOS) return CacheObjectProvider(path: index);
+  if (_usesSqliteIndex) return CacheObjectProvider(path: index);
   if (cachePermissionsApply) {
     return _OwnerOnlyJsonCacheInfoRepository(File(index));
   }
@@ -1899,10 +1901,10 @@ class _OwnerOnlyCacheInfoRepository implements CacheInfoRepository {
     await restrictCacheDirectory(support.path);
     final index = p.join(
       support.path,
-      Platform.isMacOS ? '$_namespace.db' : '$_namespace.json',
+      _usesSqliteIndex ? '$_namespace.db' : '$_namespace.json',
     );
     await restrictCacheIndex(index);
-    if (!Platform.isMacOS) {
+    if (!_usesSqliteIndex) {
       await serializeCacheSupportMutation('image-index-create', () async {
         final file = File(index);
         if (!await file.exists()) await writeCacheFile(file, '[]');
