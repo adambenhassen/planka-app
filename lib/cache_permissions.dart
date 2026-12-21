@@ -110,10 +110,16 @@ class CacheSupportLocation {
       p.equals(await _resolveLinks(path), _directory.path);
 
   /// The parent is already resolved. Do not follow a link at the entry itself.
-  bool overlapsLegacyEntry(String path) =>
-      p.equals(path, _directory.path) ||
-      p.isWithin(_directory.path, path) ||
-      p.isWithin(path, _directory.path);
+  bool overlapsLegacyEntry(String path) {
+    final support = _directory.path;
+    if (p.equals(path, support) || p.isWithin(path, support)) return true;
+    if (!p.isWithin(support, path)) return false;
+    // TMPDIR may be a separate directory under support. Only the live
+    // board and image trees need protection there.
+    final root = p.split(p.relative(path, from: support)).first;
+    return _boardCacheRoots.contains(root) ||
+        _legacyImageNamespace.hasMatch(root);
+  }
 
   Future<Directory> _prepareLocation() async {
     await _prepare?.call();
@@ -323,7 +329,10 @@ Future<bool> _rememberCacheSupportRoot(
     }
     final contents = jsonEncode({'source': source, 'resolved': resolved});
     if (_recordedCacheSupportRootPaths.contains(contents)) return true;
-    final registry = await _cacheSupportRootRegistryDirectory(create: true);
+    final registry = await _localShareRegistry(
+      _cacheSupportRootRegistryName,
+      create: true,
+    );
     if (registry == null) {
       throw CachePermissionFailure(
         'Cache support root registry is unavailable',
@@ -412,27 +421,61 @@ Future<void> retryLegacyImageDeletes(
   CacheSupportLocation activeSupport,
   Set<String> failedThisLaunch,
 ) async {
-  final fallback = await resolvePrivateCacheSupportDirectory();
-  if (failedThisLaunch.isNotEmpty && !await fallback.parent.exists()) {
-    await _createRestrictedDirectory(fallback.parent.path);
+  const name = '.planka-pending-image-deletes';
+  final unrecorded = failedThisLaunch.toSet();
+  Future<Directory?> cacheRegistry() async {
+    final fallback = await resolvePrivateCacheSupportDirectory();
+    if (unrecorded.isNotEmpty && !await fallback.parent.exists()) {
+      await _createRestrictedDirectory(fallback.parent.path);
+    }
+    return _validatedRootRegistry(
+      fallback.parent,
+      name,
+      create: unrecorded.isNotEmpty,
+    );
   }
-  final registry = await _validatedRootRegistry(
-    fallback.parent,
-    '.planka-pending-image-deletes',
-    create: failedThisLaunch.isNotEmpty,
-  );
-  if (registry == null) return;
-  for (final path in failedThisLaunch) {
+
+  // A shared ~/.cache cannot hold trusted records. Check both locations on
+  // every launch, even if ~/.cache has since become private again.
+  Future<Directory?> dataRegistry() =>
+      _localShareRegistry(name, create: unrecorded.isNotEmpty);
+
+  for (final open in [cacheRegistry, dataRegistry]) {
     try {
-      await _writeSupportRootRecord(registry, path);
+      final registry = await open();
+      if (registry == null) continue;
+      for (final path in unrecorded.toList()) {
+        try {
+          await _writeSupportRootRecord(registry, path);
+          unrecorded.remove(path);
+        } catch (error, stackTrace) {
+          logCacheFailure(
+            'legacy image cache retry could not be recorded',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
+      }
+      await _retryRecordedImageDeletes(
+        registry,
+        activeSupport,
+        failedThisLaunch,
+      );
     } catch (error, stackTrace) {
       logCacheFailure(
-        'legacy image cache retry could not be recorded',
+        'legacy image cache retry registry unavailable',
         error: error,
         stackTrace: stackTrace,
       );
     }
   }
+}
+
+Future<void> _retryRecordedImageDeletes(
+  Directory registry,
+  CacheSupportLocation activeSupport,
+  Set<String> failedThisLaunch,
+) async {
   await for (final marker in registry.list(followLinks: false)) {
     if (!_cacheSupportRootMarkerName.hasMatch(p.basename(marker.path))) continue;
     try {
@@ -474,7 +517,10 @@ Stream<_SupportRootRecord> _cacheSupportRootRecords({
   if (pendingRegistry != null) {
     registries.add((directory: pendingRegistry, legacy: false));
   } else {
-    final registry = await _cacheSupportRootRegistryDirectory(create: false);
+    final registry = await _localShareRegistry(
+      _cacheSupportRootRegistryName,
+      create: false,
+    );
     if (registry != null) registries.add((directory: registry, legacy: false));
     final legacyRegistry = await _legacyCacheSupportRootRegistryForPurge();
     if (legacyRegistry != null) {
@@ -695,7 +741,8 @@ bool _isKnownApplicationSupportRoot(String path) {
   return appNames.contains(p.basename(path));
 }
 
-Future<Directory?> _cacheSupportRootRegistryDirectory({
+Future<Directory?> _localShareRegistry(
+  String name, {
   required bool create,
 }) async {
   final home = homeDirectory();
@@ -707,11 +754,7 @@ Future<Directory?> _cacheSupportRootRegistryDirectory({
   final dataRoot = Directory(
     await _resolveLinks(p.join(resolvedHome, '.local', 'share')),
   );
-  return _validatedRootRegistry(
-    dataRoot,
-    _cacheSupportRootRegistryName,
-    create: create,
-  );
+  return _validatedRootRegistry(dataRoot, name, create: create);
 }
 
 Future<Directory?> _validatedRootRegistry(

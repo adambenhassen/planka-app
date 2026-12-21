@@ -4401,6 +4401,47 @@ void main() {
     },
   );
 
+  test('startup removes a legacy copy under a nested TMPDIR', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_nested_tmpdir');
+    addTearDown(() => root.delete(recursive: true));
+    final namespace = 'planka-images-${'a' * 64}';
+    final support = Directory(p.join(root.path, namespace, 'support'))
+      ..createSync(recursive: true);
+    final tmp = Directory(p.join(support.path, 'tmp'))..createSync();
+    final legacy = Directory(p.join(tmp.path, namespace))..createSync();
+    File(p.join(legacy.path, 'image.bin')).writeAsStringSync('legacy');
+    final live = File(p.join(support.path, namespace, 'image.bin'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('live');
+    _mockPathProvider(support, tmp);
+    _useLegacyImageCacheRoots([root]);
+
+    await purgeLegacyLinuxImageCache();
+
+    expect(live.readAsStringSync(), 'live');
+    expect(legacy.existsSync(), isFalse);
+  });
+
+  test('startup preserves entries inside active cache trees', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final support = await createCacheTestRoot('media_cache_subtrees');
+    addTearDown(() => support.delete(recursive: true));
+    final namespace = 'planka-images-${'a' * 64}';
+    for (final name in [namespace, 'envelope_cache']) {
+      final tmp = Directory(p.join(support.path, name, 'tmp'))
+        ..createSync(recursive: true);
+      final live = File(p.join(tmp.path, namespace, 'data'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('live');
+      _mockPathProvider(support, tmp);
+      await purgeLegacyLinuxImageCache();
+      expect(live.readAsStringSync(), 'live');
+    }
+  });
+
   test('retries a failed custom TMPDIR entry after switching paths', () async {
     if (!Platform.isLinux) return;
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -4464,6 +4505,66 @@ void main() {
     await purgeLegacyLinuxImageCache();
     expect(entry.existsSync(), isTrue);
   });
+
+  for (final restorePrivacy in [false, true]) {
+    test('retries a changed TMPDIR with shared ~/.cache '
+        '(privacy restored: $restorePrivacy)', () async {
+      if (!Platform.isLinux) return;
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final root = await createCacheTestRoot('media_shared_cache_retry');
+      addTearDown(() => root.delete(recursive: true));
+      final cache = Directory(p.join(root.path, '.cache'))..createSync();
+      expect((await Process.run('chmod', ['777', cache.path])).exitCode, 0);
+      final data = Directory(p.join(root.path, 'xdg'))..createSync();
+      final support = Directory(p.join(data.path, 'app.planka.planka_app'))
+        ..createSync();
+      final first = Directory(p.join(root.path, 'first'))..createSync();
+      final next = Directory(p.join(root.path, 'next'))..createSync();
+      final entry = Directory(p.join(first.path, 'planka-images-${'a' * 64}'))
+        ..createSync();
+      final image = File(p.join(entry.path, 'image.bin'))
+        ..writeAsStringSync('old');
+      final realHome = homeDirectory;
+      final realXdg = linuxXdgDataHomePath;
+      final realFallback = cacheFallbackDirectory;
+      final realDelete = legacyEntryDelete;
+      addTearDown(() {
+        homeDirectory = realHome;
+        linuxXdgDataHomePath = realXdg;
+        cacheFallbackDirectory = realFallback;
+        legacyEntryDelete = realDelete;
+        resetCachePermissionProcessStateForTesting();
+      });
+      homeDirectory = () => root.path;
+      linuxXdgDataHomePath = () => data.path;
+      cacheFallbackDirectory = originalFallbackDirectory;
+      _mockPathProvider(support, first);
+      legacyEntryDelete = (entry) async => throw FileSystemException('busy');
+      await purgeLegacyLinuxImageCache();
+      expect(image.readAsStringSync(), 'old');
+      expect(cache.listSync(), isEmpty);
+      final registry = Directory(
+        p.join(root.path, '.local', 'share', '.planka-pending-image-deletes'),
+      );
+      final marker = registry.listSync().single;
+      expect(registry.statSync().mode & 0x1FF, 0x1C0);
+      expect(marker.statSync().mode & 0x1FF, 0x180);
+
+      legacyEntryDelete = realDelete;
+      final unrelated = Directory(
+        p.join(first.path, 'planka-images-${'b' * 64}'),
+      )..createSync();
+      if (restorePrivacy) {
+        expect((await Process.run('chmod', ['700', cache.path])).exitCode, 0);
+      }
+      resetCachePermissionProcessStateForTesting();
+      _mockPathProvider(support, next);
+      await purgeLegacyLinuxImageCache();
+      expect(entry.existsSync(), isFalse);
+      expect(marker.existsSync(), isFalse);
+      expect(unrelated.existsSync(), isTrue);
+    });
+  }
 
   test('startup purge removes old shared cache after TMPDIR changes', () async {
       if (!Platform.isLinux) return;
