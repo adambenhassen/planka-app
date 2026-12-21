@@ -2825,14 +2825,17 @@ Future<void> _createRestrictedDirectory(String path) async {
   await restrictCacheDirectory(path);
 }
 
-/// The entries that the current user owns. Dart does not expose an owner, so
-/// `stat` reports it. A failed check is unknown, not unowned, so callers keep
-/// the legacy root for a later retry.
 // Keep each ownership subprocess bounded by path count and argument size.
 const _ownershipBatchSize = 64;
 const _ownershipBatchMaxPathBytes = 32 * 1024;
 
-Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
+/// Returns entries owned by the current user, or null if verification failed.
+/// Only a deletion parent can also belong to root. Cache entries themselves
+/// must always belong to the current user.
+Future<Set<String>?> _entriesOwnedByCurrentUser(
+  List<String> paths, {
+  bool allowRoot = false,
+}) async {
   final owned = <String>{};
   if (paths.isEmpty) return owned;
   final idArguments = ['-u'];
@@ -2918,11 +2921,40 @@ Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
       return null;
     }
     for (var index = 0; index < batch.length; index++) {
-      if (owners[index] == uid) owned.add(batch[index]);
+      if (owners[index] == uid || (allowRoot && owners[index] == '0')) {
+        owned.add(batch[index]);
+      }
     }
     batchStart = batchEnd;
   }
   return owned;
+}
+
+/// A writable parent lets other users replace an entry between the ownership
+/// check and deletion. The sticky bit protects our entries only when the
+/// directory itself belongs to us or root.
+Future<void> _checkLegacyDeletionParent(
+  String directory, {
+  required bool ownershipVerified,
+}) async {
+  const groupOrOtherWrite = 0x12;
+  const sticky = 0x200;
+  final stat = await FileStat.stat(directory);
+  if (stat.type != FileSystemEntityType.directory ||
+      await FileSystemEntity.type(directory, followLinks: false) !=
+          FileSystemEntityType.directory ||
+      ((stat.mode & groupOrOtherWrite) != 0 && (stat.mode & sticky) == 0)) {
+    _logLegacyCacheEntryRejection(directory, 'unsafe parent directory');
+    throw FileSystemException('Unsafe legacy cache parent', directory);
+  }
+  if (ownershipVerified) return;
+  final trusted = await _entriesOwnedByCurrentUser([
+    directory,
+  ], allowRoot: true);
+  if (trusted == null || !trusted.contains(directory)) {
+    _logLegacyCacheEntryRejection(directory, 'untrusted parent owner');
+    throw FileSystemException('Untrusted legacy cache parent', directory);
+  }
 }
 
 /// Deletes a legacy cache entry only when each node is owned by this user.
@@ -2932,7 +2964,14 @@ Future<Set<String>?> _entriesOwnedByCurrentUser(List<String> paths) async {
 Future<void> deleteOwnedLegacyCacheEntry(
   String path, {
   bool allowDirectory = true,
-}) => _deleteOwnedLegacyCacheEntry(path, allowDirectory: allowDirectory);
+}) async {
+  if (await FileSystemEntity.type(path, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    return;
+  }
+  await _checkLegacyDeletionParent(p.dirname(path), ownershipVerified: false);
+  await _deleteOwnedLegacyCacheEntry(path, allowDirectory: allowDirectory);
+}
 
 Future<void> _deleteOwnedLegacyCacheEntry(
   String path, {
@@ -2984,6 +3023,7 @@ Future<void> _deleteOwnedLegacyCacheEntry(
           path,
         );
       }
+      await _checkLegacyDeletionParent(path, ownershipVerified: true);
       final children = await Directory(path).list(followLinks: false).toList();
       final childPaths = children.map((child) => child.path).toList();
       final ownedChildren = await _entriesOwnedByCurrentUser(childPaths);

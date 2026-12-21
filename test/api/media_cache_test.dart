@@ -2517,7 +2517,7 @@ void main() {
 
       expect(legacy.existsSync(), isTrue);
       expect(image.readAsStringSync(), 'keep');
-      expect(checkedPaths, [legacy.path]);
+      expect(checkedPaths, [tmp.path, legacy.path]);
       expect(messages, contains(startsWith('legacy cache entry not removed')));
     },
   );
@@ -4400,6 +4400,113 @@ void main() {
       expect(oldNamespace.existsSync(), isFalse);
     },
   );
+
+  test('startup defers cleanup until a shared TMPDIR is sticky', () async {
+    if (!Platform.isLinux) return;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final root = await createCacheTestRoot('media_sticky_tmpdir');
+    addTearDown(() => root.delete(recursive: true));
+    final tmp = Directory(p.join(root.path, 'tmp'))..createSync();
+    final next = Directory(p.join(root.path, 'next'))..createSync();
+    final support = Directory(p.join(root.path, 'support'))..createSync();
+    final namespace = Directory(p.join(tmp.path, 'planka-images-${'a' * 64}'))
+      ..createSync();
+    final image = File(p.join(namespace.path, 'image.bin'))
+      ..writeAsStringSync('keep');
+    final loose = File(p.join(tmp.path, 'planka-images-${'b' * 64}'))
+      ..writeAsStringSync('keep');
+    final realFallback = cacheFallbackDirectory;
+    final realDebugPrint = debugPrint;
+    addTearDown(() {
+      cacheFallbackDirectory = realFallback;
+      debugPrint = realDebugPrint;
+      resetCachePermissionProcessStateForTesting();
+    });
+    cacheFallbackDirectory = (name) async =>
+        Directory(p.join(root.path, '.cache', name));
+    final messages = <String>[];
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    _mockPathProvider(support, tmp);
+    expect((await Process.run('chmod', ['0777', tmp.path])).exitCode, 0);
+
+    await purgeLegacyLinuxImageCache();
+
+    expect(namespace.existsSync(), isTrue);
+    expect(image.readAsStringSync(), 'keep');
+    expect(loose.readAsStringSync(), 'keep');
+    expect(messages, contains(startsWith('legacy cache entry not removed')));
+
+    resetCachePermissionProcessStateForTesting();
+    _mockPathProvider(support, next);
+    await purgeLegacyLinuxImageCache();
+    expect(image.readAsStringSync(), 'keep');
+    expect(loose.readAsStringSync(), 'keep');
+
+    expect((await Process.run('chmod', ['1777', tmp.path])).exitCode, 0);
+    resetCachePermissionProcessStateForTesting();
+    await purgeLegacyLinuxImageCache();
+    expect(namespace.existsSync(), isFalse);
+    expect(loose.existsSync(), isFalse);
+  });
+
+  test('sticky TMPDIR must belong to root or the current user', () async {
+    if (!Platform.isLinux) return;
+    final tmp = await createCacheTestRoot('media_sticky_owner');
+    addTearDown(() => tmp.delete(recursive: true));
+    final namespace = Directory(p.join(tmp.path, 'planka-images-${'a' * 64}'))
+      ..createSync();
+    final image = File(p.join(namespace.path, 'image.bin'))
+      ..writeAsStringSync('keep');
+    expect((await Process.run('chmod', ['1777', tmp.path])).exitCode, 0);
+    final realOwnership = cacheOwnershipProcess;
+    addTearDown(() => cacheOwnershipProcess = realOwnership);
+    var parentUid = '1002';
+    var entryUid = '1001';
+    cacheOwnershipProcess = (executable, arguments) async {
+      if (executable == 'id') return ProcessResult(0, 0, '1001', '');
+      final owners = arguments.skip(3).map((path) {
+        return path == tmp.path ? parentUid : entryUid;
+      });
+      return ProcessResult(0, 0, owners.join('\n'), '');
+    };
+
+    await expectLater(
+      removeLegacyImageCache(tmp),
+      throwsA(isA<CachePurgeException>()),
+    );
+    expect(image.readAsStringSync(), 'keep');
+
+    parentUid = '0';
+    entryUid = '0';
+    await expectLater(
+      removeLegacyImageCache(tmp),
+      throwsA(isA<CachePurgeException>()),
+    );
+    expect(image.readAsStringSync(), 'keep');
+
+    entryUid = '1001';
+    await removeLegacyImageCache(tmp);
+    expect(namespace.existsSync(), isFalse);
+  });
+
+  test('cleanup defers files inside a writable legacy namespace', () async {
+    if (!Platform.isLinux) return;
+    final tmp = await createCacheTestRoot('media_writable_namespace');
+    addTearDown(() => tmp.delete(recursive: true));
+    final namespace = Directory(p.join(tmp.path, 'planka-images-${'a' * 64}'))
+      ..createSync();
+    final image = File(p.join(namespace.path, 'image.bin'))
+      ..writeAsStringSync('keep');
+    expect((await Process.run('chmod', ['0777', namespace.path])).exitCode, 0);
+
+    await expectLater(
+      removeLegacyImageCache(tmp),
+      throwsA(isA<CachePurgeException>()),
+    );
+    expect(image.readAsStringSync(), 'keep');
+  });
 
   test('startup removes a legacy copy under a nested TMPDIR', () async {
     if (!Platform.isLinux) return;
