@@ -31,8 +31,8 @@ jobs:
           flutter test --dart-define=ENABLE_IN_APP_UPDATER=false \
             test/update/store_flavor_updater_test.dart
 
-  # The owner-only copies code has macOS-only branches (the stat owner lookup,
-  # the EAGAIN lock errno, the caches base) that the Linux job never reaches.
+  # Cache and attachment-copy code has macOS-only branches that the Ubuntu
+  # test job never reaches. Run their tests on a macOS runner.
   test-macos:
     runs-on: macos-latest
     steps:
@@ -45,6 +45,11 @@ jobs:
       - run: flutter pub get
       - run: flutter test test/attachment_copies_test.dart
       - run: flutter test test/ui/card_sheet_download_location_test.dart
+      - name: Test owner-only cache paths on macOS
+        run: |
+          flutter test test/cache_permissions_test.dart \
+            test/api/media_cache_test.dart \
+            test/state/envelope_cache_test.dart
 
   test-windows:
     runs-on: windows-latest

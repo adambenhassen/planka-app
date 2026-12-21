@@ -53,12 +53,15 @@ dependencies:
   url_launcher: ^6.3.2
   flutter_markdown_plus: ^1.0.11
   path_provider: ^2.1.6
+  ffi: ^2.2.0
   open_filex: ^4.7.0
   path: ^1.9.1
+  pool: ^1.5.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  fake_async: ^1.3.3
   # Test-only: fake the native file dialog in attachment widget tests.
   file_selector_platform_interface: ^2.7.0
   # Screenshot driver: crops and rounds README captures.
@@ -76,6 +79,7 @@ dev_dependencies:
   json_serializable: ^6.14.0
   integration_test:
     sdk: flutter
+  sqflite_common_ffi: ^2.4.8
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

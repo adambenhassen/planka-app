@@ -480,13 +480,10 @@ void main() {
     final api = _FakeApi();
     final events = StreamController<SocketEvent>.broadcast();
     final connected = StreamController<bool>.broadcast();
-    final cacheDir = await Directory.systemTemp.createTemp('projects_realtime');
     final container = ProviderContainer(overrides: [
       apiProvider.overrideWithValue(api),
       currentAccountProvider.overrideWith(_TestAccountNotifier.new),
-      envelopeCacheProvider.overrideWithValue(
-        EnvelopeCache(directory: cacheDir),
-      ),
+      envelopeCacheProvider.overrideWithValue(_MemoryEnvelopeCache()),
       userSocketProvider.overrideWithValue(null),
       userEventsProvider.overrideWithValue(events.stream),
       userConnectedProvider.overrideWithValue(connected.stream),
@@ -498,7 +495,6 @@ void main() {
     addTearDown(projectsSubscription.close);
     addTearDown(usersSubscription.close);
     addTearDown(container.dispose);
-    addTearDown(() => cacheDir.delete(recursive: true));
     addTearDown(events.close);
     addTearDown(connected.close);
     await container.read(projectsProvider.future);

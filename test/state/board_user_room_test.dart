@@ -433,6 +433,22 @@ void main() {
     expect(_stateOf(container).customFields.map((f) => f.id),
         isNot(contains(_baseFieldId)));
 
+    // The fake counts a fetch on entry; wait for the state notification too
+    // so the request count cannot race the recovery's async install.
+    final recoveryPublished = Completer<BoardState>();
+    final subscription = container.listen(
+      boardProvider(_boardId),
+      (_, next) {
+        final value = next.value;
+        if (api.boardFetches >= 2 &&
+            value != null &&
+            !recoveryPublished.isCompleted) {
+          recoveryPublished.complete(value);
+        }
+      },
+    );
+    addTearDown(subscription.close);
+
     // Hold the recovery's board refetch open so the pre-recovery assertions
     // below read state the recovery has not written yet; releasing the gate
     // lets it settle before the post-recovery ones run.
@@ -445,17 +461,18 @@ void main() {
     expect(_groupNames(_stateOf(container)), ['Base', 'BG', 'CG']);
 
     api.gate!.complete();
-    await pumpEventQueue();
+    final s = await recoveryPublished.future.timeout(
+      const Duration(seconds: 5),
+    );
 
     expect(api.boardFetches, greaterThanOrEqualTo(2)); // recovery settled
-    expect(_stateOf(container).customFields.map((f) => f.id),
+    expect(s.customFields.map((f) => f.id),
         isNot(contains(_baseFieldId)), reason: 'stale cache must not feed it');
 
     // The failure path must carry base-derived state forward, not regress:
     // the template's name stays on the instantiated group and the deleted
     // field stays gone. The value below is present because the board fixture
     // still lists it — its field definition is gone, so nothing renders it.
-    final s = _stateOf(container);
     expect(_groupNames(s), ['Base', 'BG', 'CG']);
     expect(s.customFieldValueOf(_cardId, _basedGroupId, _baseFieldId)?.content,
         'based');

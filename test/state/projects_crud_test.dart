@@ -56,8 +56,8 @@ class _FailingDeleteEnvelopeCache extends EnvelopeCache {
 
   @override
   Future<void> delete(String key) => Future<void>.error(
-    CachePurgeException(
-      'envelopes',
+    CachePurgeException.withCause(
+      CacheName.envelopes,
       StateError('cache cleanup failed'),
       StackTrace.current,
     ),
